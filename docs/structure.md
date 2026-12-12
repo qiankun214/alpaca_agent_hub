@@ -135,6 +135,48 @@ sequenceDiagram
 
 关键判定：**任务是否完成以 `task.complete` 为准，不以轮次结束为准**。轮次结束只说明 worker 停下来等指令，任务仍是 `running`；超时则由调度器 `cancel` 后改派。
 
+## 权限与人工确认
+
+worker 在跑工具时可能被拦（`session/request_permission`），也可能要问人（elicitation，Agent 向客户端索取信息）。hub 是 ACP 客户端，必须应答；但它不是人，所以分三档处理。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as worker（Agent）
+    participant H as hub
+    participant L as lead（Agent）
+    participant U as 用户
+
+    W->>H: ACP session/request_permission(工具、命令、路径、选项)
+    alt 命中放行规则
+        H-->>W: allow_once
+    else 命中拒绝规则或不可升级
+        H-->>W: reject_once
+    else 需要人判断
+        H->>L: 待决策（任务号、工具、命令、路径、选项、剩余秒数）
+        L->>U: 转述摘要并给出选项
+        U-->>L: 允许一次 / 拒绝 / 记住此路径
+        L->>H: MCP ask.answer(question_id, decision)
+        H-->>W: allow_once 或 reject_once
+    end
+```
+
+三档规则：
+
+- **自动放行**：工具名加路径前缀命中配置文件里的放行清单（例如读仓库内文件、跑测试命令），直接 `allow_once`，不打扰人。
+- **自动拒绝**：命中拒绝规则（仓库外路径、危险命令、联网），或该 Agent 的权限模式是 `deny`，直接 `reject_once`；worker 收到后换方案，换不了就把任务交成 `blocked`。
+- **升级给人**：需要人拍板的（越出任务工作目录的写、`git push`、首次出现的工具），hub 不猜，转给 lead。lead 是唯一面向用户的通道，它把 hub 给的结构化摘要转述给用户，拿到选择后调 `ask.answer`，hub 再把决定翻译成 ACP 的选项回给 worker。
+
+askuser 与权限走同一条通道：worker 用 elicitation 要信息时，hub 同样转 lead、由用户回答，再把答案回填给 elicitation。区别只在答案形态——权限是枚举选项，elicitation 是文本或表单；hub 只搬运，不解释、不改写。
+
+规则：
+
+- **用户只和 lead 对话**，worker 永远不直接触达用户。lead 空闲时 hub 用 ACP 推送待决策，lead 忙着就进收件箱，等它下次调工具时顺带取。
+- **只传结构化摘要**：worker 的自由文本不进用户视野，lead 必须重述成「工具、命令、路径、为什么」；防止 worker 借提示注入让用户替它执行操作。
+- **超时按拒绝**：默认 120 秒无人应答，hub 拒绝并 `session/cancel`，任务置 `blocked` 而不是 `failed`，因为缺的是人的决定，不是执行失败；lead 补完信息可以让它重新排队。
+- **记住只在会话内**：用户选「记住」只进当前会话的内存白名单，hub 重启即失效；长期放行只能改配置文件，改完重启对应 Agent。
+- **必留审计**：自动放行、人工决策、超时拒绝都写事件，带任务号、工具、命令前缀、决策来源。
+
 ## 看板（浏览器与桌面）
 
 约束来自运行环境：可能跑在公共跳板机上，不能假设能占端口。所以看板不监听任何端口——hub 只把状态写成文件，两个查看器各自读文件。
@@ -176,7 +218,7 @@ sequenceDiagram
 | 区域 | 内容 | 数据来源 |
 | --- | --- | --- |
 | Agent 卡片 | 名称、能力标签、在线或忙闲、当前任务、进程号与已运行时长、最近事件 | 注册表 |
-| 任务看板 | 按 `queued` / `running` / `done` / `failed` / `cancelled` 分列，卡片显示目标、截止时间、占用者、重试次数 | 任务账本 |
+| 任务看板 | 按 `queued` / `running` / `blocked` / `done` / `failed` / `cancelled` 分列，卡片显示目标、截止时间、占用者、重试次数 | 任务账本 |
 | 进程表 | 进程号、命令行、启动时间、退出码、重启次数、stdio 是否在握 | 进程管理写进注册表的状态 |
 | 时间线 | 最近 200 条事件（派活、进度、交结果、重启、失败），可按任务号过滤 | 任务账本与 events.jsonl |
 
@@ -196,6 +238,9 @@ stateDiagram-v2
     queued --> cancelled: lead 撤回
     running --> done: task.complete
     running --> failed: 进程异常退出或超时耗尽重试
+    running --> blocked: 待决策超时或人工拒绝
+    blocked --> queued: 补充信息后重排
+    blocked --> cancelled: lead 放弃
     running --> cancelled: lead 撤回或改派
     done --> [*]
     failed --> [*]
@@ -234,6 +279,13 @@ stateDiagram-v2
 | `peer.inbox` | worker | `timeout_s`、`task_id`（可选） | 长轮询取未读消息与剩余未读数；超时返回空列表，不阻塞轮次 |
 | `peer.reply` | worker | `message_id`、`text` | 回复一条 `request` 消息，回执进入原发送方收件箱 |
 
+人工决策工具：
+
+| 工具 | 调用方 | 参数 | 返回与副作用 |
+| --- | --- | --- | --- |
+| `ask.pending` | lead | `task_id`（可选） | 待决策清单：任务号、工具、命令、路径、选项、剩余秒数 |
+| `ask.answer` | lead | `question_id`、`decision`（`allow_once` / `reject` / `allow_always`）、`text` | 回填给 worker 的 ACP 应答；`allow_always` 只进本会话白名单；重复回答幂等 |
+
 工具面默认 stdio；启用 HTTP 传输时只绑 `127.0.0.1`。所有工具返回都带任务状态快照与未读消息计数，worker 不需要额外查询接口。
 
 ## ACP 调用面
@@ -246,7 +298,8 @@ stateDiagram-v2
 | hub 发起 | `session/cancel` | 中断当前轮次（超时、改派、lead 撤回） |
 | hub 发起 | `session/close` | 回收会话与进程 |
 | hub 接收 | `session/update` | 流式进度：文本增量、工具调用、计划 |
-| hub 接收 | `session/request_permission` | 权限协商，默认拒绝，按工具名与路径前缀白名单放行 |
+| hub 接收 | `session/request_permission` | 权限协商：先查放行与拒绝规则，判不了的升级给 lead，默认拒绝 |
+| hub 接收 | `elicitation` | Agent 向客户端要信息（askuser），同样升级给 lead，答案回填 |
 | 可选 | `session/load`、`session/resume` | 仅当握手声明支持时使用，否则退化为「新轮次 + 任务摘要上下文」 |
 
 注意 `session/new` 这一行：每个 Agent（lead 与所有 worker）都通过 `mcpServers` 挂到 hub 的 MCP 工具面，所以「谁都能调工具、谁都能被 @ 到」在协议层是同一件事——挂载点只有一个。
@@ -255,11 +308,11 @@ stateDiagram-v2
 
 - 内存：注册表（身份、能力、忙闲）、每个 worker 的当前任务与轮次句柄、各 Agent 的收件箱索引。
 - 持久：SQLite 存任务、消息、事件、结果；重启以库为准，内存重建。
-- 凭据缺失启动即报错，不静默降级；进程异常退出把任务置 `failed` 并按策略改派；hub 崩溃时子进程随 stdio 关闭退出，重启后从库里恢复未完成任务与待投递消息；peer 消息投递不到不静默丢弃，回执发送方；权限请求默认拒绝；Agent 输出只当数据，绝不进系统指令。
+- 凭据缺失启动即报错，不静默降级；进程异常退出把任务置 `failed` 并按策略改派；hub 崩溃时子进程随 stdio 关闭退出，重启后从库里恢复未完成任务与待投递消息；peer 消息投递不到不静默丢弃，回执发送方；权限请求默认拒绝，待决策超时或无人应答也按拒绝并 cancel，任务置 blocked；Agent 输出只当数据，绝不进系统指令。
 
 ## 当前实现
 
-已实现：配置加载、领域模型、日志。占位：注册表、调度器、任务状态机、MCP 工具面（含 `peer.*`）、ACP 客户端、进程管理、SQLite 存储、看板导出与两种查看器、运行时装配与 `run` 命令。工具与方法的签名以上表为准，实现时不得私自改名。
+已实现：配置加载、领域模型、日志。占位：注册表、调度器、任务状态机、MCP 工具面（含 `peer.*`、`ask.*`）、ACP 客户端、进程管理、SQLite 存储、看板导出与两种查看器、运行时装配与 `run` 命令。工具与方法的签名以上表为准，实现时不得私自改名。
 
 ## 推迟项
 

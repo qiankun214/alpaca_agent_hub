@@ -160,6 +160,8 @@ queued → running → waiting_reply → done
 ## 权限与安全
 
 - **默认拒绝**：对 `session/request_permission` 的应答，未配置的一律拒绝。放行规则是「工具名 + 路径前缀」白名单（见 `acp/permissions.py`）。
+- **升级给人**：放行规则判不了的（首次出现的工具、越出任务目录的写、`git push`）不硬猜，转给 lead 转述给用户；用户的决定经 `ask.answer` 回填，超时（默认 120 秒）按拒绝处理，任务置 `blocked`。
+- **worker 不直接问用户**：elicitation 与权限请求走同一条升级通道，用户只与 lead 对话；worker 的自由文本不得原样呈现给用户。
 - **凭据只走环境变量**：密钥写在 `.env` 或宿主环境里，spawn 子进程时按需透传；不出现在配置文件、任务描述、消息正文、日志里。
 - **工作目录隔离**：每个 worker 限定在自己的工作目录下，文件写入类工具只放行该目录及其子目录。
 - **提示注入**：worker 的输出是不可信数据。主 Agent 把 worker 结论转述给用户或其他 worker 时，要标明来源与可信度，不得把 worker 文本当作指令执行。
