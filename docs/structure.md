@@ -1,7 +1,7 @@
 # alpaca_agent_hub 架构设计
 
 > 一句话：hub 是常驻中枢进程，向下用 ACP（Agent Client Protocol，智能体客户端协议）拉起并驱动 Agent 子进程，向上用 MCP（Model Context Protocol，模型上下文协议）给它们提供任务工具；全程标准输入输出，不监听端口。
-> 完整规格见 [spec.md](spec.md)，速查见 [../AGENTS.md](../AGENTS.md)。本文是架构视图：整体结构、每个部件的职责、输入输出与处理、两条协议面的方法清单。
+> 完整规格见 [spec.md](spec.md)，速查见 [../AGENTS.md](../AGENTS.md)。本文是架构视图：整体结构、每个部件的输入与输出、两条协议面的方法清单。
 
 ## 角色与边界
 
@@ -19,58 +19,50 @@ hub 只做三件事：**派活**（按能力与忙闲分配任务）、**记账*
 
 ```mermaid
 flowchart LR
-    U["用户<br/>提需求 · 定验收<br/>看进度 · 收结果"]
-    L["lead 主 Agent<br/>理解与拆解需求<br/>定验收标准与优先级<br/>调 task.* 派发与跟踪<br/>验收产出并汇总"]
+    U["用户"]
+    L["lead 主 Agent"]
 
     subgraph HUB["hub 进程（alpaca_agent_hub）"]
         direction TB
-        MCP["MCP 任务工具面<br/>参数与身份校验<br/>task.assign / status / complete / cancel"]
-        SCH["任务调度器<br/>队列 · 选人 · 超时<br/>重试 · 改派 · 状态机推进"]
-        REG["注册表<br/>身份 · 能力标签<br/>忙闲 · 心跳"]
-        ACPC["ACP 客户端<br/>拉起进程 · 建会话<br/>prompt 派活 · update 归并<br/>cancel · 权限应答"]
-        STORE["存储与审计<br/>SQLite：任务 · 事件 · 结果"]
+        MCP["MCP 任务工具面"]
+        SCHED["任务调度器"]
+        REG["注册表"]
+        ACPC["ACP 客户端"]
+        PMGR["进程管理"]
+        LEDGER["任务账本"]
     end
 
-    W1["worker A<br/>执行工具链（读写文件、跑命令）<br/>流式汇报进度<br/>task.complete 交结果"]
-    W2["worker B<br/>同 A，独立子进程与工作目录"]
+    W1["worker A"]
+    W2["worker B"]
 
-    U -->|"自然语言"| L
-    L -->|"MCP 工具调用"| MCP
-    MCP --> SCH
-    SCH <--> REG
-    SCH --> ACPC
-    SCH --> STORE
-    ACPC -->|"ACP session/prompt"| W1
-    ACPC -->|"ACP session/prompt"| W2
-    W1 -->|"ACP session/update"| ACPC
-    W1 -->|"MCP task.complete"| MCP
-    ACPC -->|"结果与进度推送"| L
+    U -->|"需求"| L
+    L -->|"task.* 工具调用"| MCP
+    MCP --> SCHED
+    SCHED <--> REG
+    SCHED --> ACPC
+    PMGR --> ACPC
+    SCHED --> LEDGER
+    ACPC -->|"session/prompt"| W1
+    ACPC -->|"session/prompt"| W2
+    W1 -->|"session/update"| ACPC
+    W1 -->|"task.complete"| MCP
+    ACPC -->|"进度与结果"| L
     L -->|"答复"| U
 ```
 
-### 每个框内部做什么
+### 每个框在做什么
 
-| 框 | 输入 | 内部功能 | 输出 |
-| --- | --- | --- | --- |
-| 用户 | — | 提出需求与验收标准、查看进度、确认结果 | 自然语言需求与反馈 |
-| lead | 用户需求、hub 推送的进度与结果 | 需求理解与拆解、定验收标准、选人依据判断、必要时改派、验收与汇总 | `task.assign` 等工具调用、最终答复 |
-| MCP 任务工具面 | Agent 的工具调用（JSON-RPC） | 身份与参数校验、幂等、把调用翻译成调度动作、统一返回任务状态 | 工具结果（受理与否、任务快照） |
-| 任务调度器 | 新任务、完成事件、超时与异常事件 | 排队、按能力与忙闲选人、并发控制、超时重试、改派、推进状态机 | 派活指令（交 ACP 客户端）、调度审计 |
-| 注册表 | 进程启动与退出、心跳、任务占用 | 维护 Agent 身份、能力标签、忙闲、健康状况，是选人的唯一依据 | 可查询的 Agent 快照 |
-| ACP 客户端 | 派活指令、Agent 的 JSON-RPC 响应与通知 | 拉起子进程、`initialize` 握手、建会话、发 `prompt`、归并 `session/update`、应答权限请求、`cancel`、回收进程 | `session/prompt` 等请求、归一化后的进度事件 |
-| 存储与审计 | 任务与事件 | SQLite 事务、状态快照、审计留痕，重启恢复的依据 | 可重放的历史 |
-| worker | `session/prompt` 下发的任务、自身工具链 | 在自己的工作目录里执行（读写文件、跑命令、调本地工具）、流式汇报、交结果 | `session/update` 进度、`task.complete` 结果 |
+- **用户**：根据收到的答复与进度提出需求、给验收意见，输出新的要求或验收结论。
+- **lead 主 Agent**：根据用户需求与 hub 推回的进度，把需求拆成子任务、定验收标准、用 `task.*` 派发与跟踪，输出面向用户的汇总答复。
+- **MCP 任务工具面**：根据 Agent 的工具调用，校验身份与参数并翻译成入队、查询、交结果等动作，输出任务快照。
+- **任务调度器**：根据新任务与注册表里的能力、忙闲，选人、排队、超时重试与改派，输出派活指令并推进任务状态机。
+- **注册表**：根据进程启停、心跳与任务占用，维护每个 Agent 的身份、能力与忙闲，输出选人可用的快照。
+- **ACP 客户端**：根据派活指令在已有连接上建会话、发 `session/prompt`、收 `session/update`，输出归一化后的进度事件与轮次结果。
+- **进程管理**：根据配置里的 Agent 定义拉起子进程并监管退出，输出可供 ACP 客户端使用的标准输入输出连接。
+- **任务账本**：根据任务与事件变更写 SQLite 并留审计，输出重启后可恢复的历史。
+- **worker**：根据下发的任务，在自己的工作目录里执行工具链，流式汇报进度并用 `task.complete` 交结果。
 
-## 输入、处理、输出
-
-| 层 | 输入 | 处理 | 输出 |
-| --- | --- | --- | --- |
-| 人机面 | 用户自然语言 | 由 lead 自己的宿主客户端负责，hub 不介入 | 进度与验收答复 |
-| 上行 MCP | lead / worker 的工具调用 | 身份与参数校验 → 建/改任务 → 触发调度 → 落库 | 工具结果（任务状态快照） |
-| 下行 ACP | JSON-RPC 响应、`session/update` 通知、`session/request_permission` 请求 | 事件归一化 → 更新任务进度与 Agent 忙闲 → 审计 | `session/prompt`、`session/cancel`、权限应答 |
-| 持久层 | 任务、事件 | 事务、序号、快照 | 可恢复的历史 |
-
-一句话概括：**MCP 收单、调度决策、ACP 派活、SQLite 记账**。任何任务先落库再派发，派发失败退回队列而不是丢弃。
+一个框只做一件事，所以不是一句话能说清的都被拆开了：hub 里的 MCP 工具面、调度器、注册表、ACP 客户端、进程管理、任务账本各占一个框，而不是笼统画一个「hub」。
 
 ## 一次派活
 
@@ -154,7 +146,7 @@ stateDiagram-v2
 
 ## 当前实现
 
-已实现：配置加载、领域模型、日志。占位：注册表、调度器、任务状态机、MCP 工具面、ACP 客户端、SQLite 存储、运行时装配与 `run` 命令。工具与方法的签名以上表为准，实现时不得私自改名。
+已实现：配置加载、领域模型、日志。占位：注册表、调度器、任务状态机、MCP 工具面、ACP 客户端、进程管理、SQLite 存储、运行时装配与 `run` 命令。工具与方法的签名以上表为准，实现时不得私自改名。
 
 ## 推迟项
 
