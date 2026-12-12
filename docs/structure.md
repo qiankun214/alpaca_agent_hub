@@ -158,48 +158,68 @@ sequenceDiagram
 
 ## worker 之间的通信
 
+worker 之间不直连：消息一律经 hub 的 MCP 工具面中转、落任务账本，再按收件箱规则送到对方手里。
+
 ```mermaid
 sequenceDiagram
     autonumber
     participant A as worker A
-    participant H as hub
+    participant M as MCP 工具面
+    participant R as 注册表
+    participant K as 任务账本
     participant B as worker B
 
-    A->>H: peer.send(to=B, kind=request, task_id, text)
-    H->>H: 校验身份与寻址，落收件箱并写审计
-    H-->>A: 投递回执（已入箱 / 目标不可达）
-    B->>H: peer.inbox(timeout_s, task_id)
-    H-->>B: 未读消息 + 其余未读数
-    B->>H: peer.reply(message_id, text)
-    H-->>A: 回执作为一条 receive 消息进入 A 的收件箱
+    A->>M: MCP peer.send(task_id, to=B, kind=request, body)
+    M->>R: 查 B 是否在线、是否在同一任务
+    alt B 可达
+        R-->>M: 在线，收件箱可投
+        M->>K: 落消息（发送方、接收方、任务号、时间）并写审计
+        M-->>A: 投递回执：已入 B 收件箱
+    else B 已退出或不在同一任务
+        R-->>M: 不可达
+        M-->>A: undeliverable（附原因），建议转 lead 改派
+    end
+    B->>M: 任意工具调用，或 peer.inbox(task_id)
+    M->>K: 取 B 的未读
+    K-->>M: 1 条 request + 剩余未读计数
+    M-->>B: 结果里附带未读（挂到下一次工具调用，不打断轮次）
+    B->>M: MCP peer.reply(message_id, text)
+    M->>K: 标记原消息已答复，落回执
+    M-->>B: 回执
+    Note over K,A: 回执进 A 的收件箱，A 下次调工具或 peer.inbox 时取到
 ```
 
 规则：
 
 - **只经 hub 中转**：worker 没有监听端口，不能直连彼此；每条消息记录发送方、接收方、所属任务与时间。
 - **点对点、有向**：`peer.send` 一次一个接收方；没有广播，也不做群聊（推迟项）。
-- **不打断正在跑的 worker**：hub 不往运行中的轮次里插话，消息只落收件箱；worker 调 `peer.inbox` 或任意工具时，返回里带未读计数，提示它去拉。
+- **不打断正在跑的 worker**：hub 不往运行中的轮次里插话，消息只落收件箱；worker 调 `peer.inbox` 或任意工具时，返回里带未读，提示它去拉。
 - **生命周期跟随任务**：消息绑定 `task_id`；目标 worker 已退出，或超过阈值仍未读，hub 给发送方回 `undeliverable`，由发送方转交 lead 改派或换人。
 - **必要时升级**：跨任务、需要新增人手的沟通不靠 peer 消息，走 `task.assign` 交给调度器，避免 worker 之间私下拉出旁路流程。
 
 ## 订阅与直通
 
-「worker 订阅某类事件、来了就立刻拿到」这个需求，在当前协议约束下**不需要新通道**，只需要订阅语义——它落在长轮询上。
+worker 要「事件一来立刻知道」，协议上不需要新通道，只需要订阅语义——把它落在长轮询上：worker 挂起一次工具调用，hub 有匹配消息就立刻应答。
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant B as worker B（订阅方）
-    participant H as hub
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as worker A（发送方）
 
-    B->>H: peer.inbox(timeout_s=30, filter=task_id/kind/from)
-    H->>H: 挂起调用，登记订阅条件
-    alt 期间来了新消息
-        H-->>B: 立即返回消息
-    else 超时
-        H-->>B: 空列表 + 未读计数
+    B->>M: MCP peer.inbox(timeout_s=30, filter={task_id, kind, from})
+    M->>M: 登记挂起与过滤条件（内存表，不进库）
+    alt 期间有匹配消息
+        A->>M: MCP peer.send(...)
+        M->>K: 落库并写事件
+        M-->>B: 立即应答：消息 + 剩余未读
+    else 到超时
+        M-->>B: 空列表 + 剩余未读计数
     end
-    B->>H: 再发起一次（下一轮订阅）
+    B->>M: 下一轮 peer.inbox（重新订阅）
+    Note over M: hub 重启则挂起表消失，未读消息仍在账本里
 ```
 
 为什么不开新通道：
@@ -223,26 +243,40 @@ worker 在跑工具时可能被拦（`session/request_permission`），也可能
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as worker（Agent）
-    participant H as hub
-    participant L as lead（Agent）
+    participant W as worker
+    participant A as ACP 客户端
+    participant K as 任务账本
+    participant L as lead
     participant U as 用户
+    participant S as 任务调度器
 
-    W->>H: ACP session/request_permission(工具、命令、路径、选项)
-    alt 命中放行规则
-        H-->>W: allow_once（来源=规则）
+    W->>A: ACP session/request_permission(工具、命令、路径、选项)
+    A->>A: 规则判定：放行清单 / 硬性拒绝清单 / 是否属 lead 自治类别
+    alt 命中放行清单
+        A->>K: 审计 decision_source=rule
+        A-->>W: allow_once
     else 命中硬性拒绝清单
-        H-->>W: reject_once（来源=规则）
-    else lead 自治类别，且 lead 判断可放行
-        H->>L: 待决策摘要
-        L->>H: ask.answer(decision)（来源=lead）
-        H-->>W: allow_once 或 reject_once
-    else 需要用户拍板
-        H->>L: 待决策摘要 + lead 的建议与理由
-        L->>U: 转述并给建议
-        U-->>L: 允许一次 / 拒绝 / 记住此路径
-        L->>H: ask.answer(decision)（来源=用户）
-        H-->>W: allow_once 或 reject_once
+        A->>K: 审计（拒绝原因）
+        A-->>W: reject_once
+    else 需要升级
+        A->>L: 待决策摘要（任务号、工具、路径、选项）
+        L->>L: 按任务目标与验收标准判断
+        alt lead 能定（落在 lead_autonomy 类别）
+            L-->>A: ask.answer(decision, 理由一句)
+            A->>K: 审计 decision_source=lead
+            A-->>W: allow_once 或 reject_once
+        else 超出自治，转用户
+            L->>U: 转述：工具、命令、路径、建议与理由
+            U-->>L: 允许一次 / 拒绝 / 记住此路径
+            L-->>A: ask.answer(decision)
+            A->>K: 审计 decision_source=user
+            A-->>W: allow_once 或 reject_once
+        end
+    end
+    opt 超时无人应答
+        A-->>W: reject_once + session/cancel
+        A->>S: 权限超时事件
+        S->>K: 任务置 blocked，通知 lead 补充信息
     end
 ```
 
@@ -281,23 +315,12 @@ timeout_s = 180                                        # 从升级起算，含 l
 
 约束来自运行环境：可能跑在公共跳板机上，不能假设能占端口。所以看板不监听任何端口——hub 只把状态写成文件，两个查看器各自读文件。
 
-```mermaid
-sequenceDiagram
-    participant H as hub
-    participant F as 状态目录
-    participant B as 浏览器页
-    participant D as 桌面窗口
+看板的数据流很短，不画时序图：
 
-    loop 每 2 秒，或状态变更时
-        H->>F: 原子写 state.json / state.js / events.jsonl
-    end
-    B->>F: script src="state.js?_=时间戳"
-    F-->>B: 快照（JS 赋值）
-    D->>F: 读 state.json
-    F-->>D: 快照（JSON）
-```
-
-浏览器页用 `<script src>` 而不是 `fetch` 读状态，是因为 `file://` 下 `fetch` 会被同源策略拦住，而脚本可以跨目录加载；每次把地址带一个新时间戳即可绕过缓存。
+- **看板导出**：根据注册表快照与任务账本事件，原子写出 `state.json`、`state.js`、`events.jsonl` 到状态目录；默认每 2 秒一次，状态变更时立即补写。
+- **浏览器页**：用 `<script src="state.js?_=时间戳">` 加载快照，每次换地址绕过缓存；`file://` 下 `fetch` 会被同源策略拦住，脚本可以跨目录加载。
+- **桌面窗口**：读 `state.json`，每 1 秒重读；没有图形环境时退回 `--text`，在终端打印一屏快照。
+- 三者都不监听端口、不修改状态：看板只读，写操作（暂停、重派、重启）推迟到读视图稳定之后。
 
 导出的文件：
 
