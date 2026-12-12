@@ -212,10 +212,12 @@ flowchart TB
 
 - 参与者取自整体架构与设计结构：`receive_call`、公共流水线、各工具处理器、注册表、任务账本、任务调度器、进程管理、ACP 客户端、事件入口、挂起表、审计日志，以及发起调用的 lead / worker。
 - **除公共流水线（`bind_context` / `check_role` / `dedup_lookup` / `validate_args` / `inject_unread` / `emit_audit`，每张图都一样）折叠为一个参与者外，参与本次调用的元素一个都不能省**；箭头标注数据类型与数据。
-- 每张图配有序列表，逐步说明：调用哪个函数、输入什么、做什么、输出什么。
+- 每张图先说明「这是什么过程、谁调用、输入什么、输出什么」，再给有序列表；**列表编号与图中 `autonumber` 的编号一一对应**（`Note` 不占编号）。
 - 所有架构元素在各图中的出现位置见 3.15 的覆盖表，不出现「没有任何图用到」的函数。
 
 ### 3.1 agent.list
+
+过程：一次 `agent.list` 调用；调用方：lead 或 worker；输入：`AgentQuery`；输出：`ToolResultEnvelope(AgentPage)`。
 
 ```mermaid
 sequenceDiagram
@@ -238,14 +240,19 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(AgentPage, unread_peer, unread_event)
 ```
 
-1. lead / worker 调 `receive_call`，输入 MCP 请求 `agent.list` 与 `AgentQuery`。
-2. `bind_context` 绑定连接身份，输出 `ToolContext`。
-3. `check_role` 校验角色放行，`dedup_lookup` 查重未命中，`validate_args` 校验并规范化 `AgentQuery`。
-4. `dispatch_tool` 选中 `agent_list`，输入 `AgentQuery`。
-5. `agent_list` 调注册表 `page(AgentQuery)`，输出 `AgentPage`。
-6. `inject_unread` 填未读计数，`emit_audit` 写 `AuditRecord`，返回 `ToolResultEnvelope(AgentPage)`。
+1. 调用方把 `agent.list` 与 `AgentQuery` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输入连接，输出 `ToolContext`。
+3. 公共流水线依次 `check_role` 放行、`dedup_lookup` 查重未命中、`validate_args` 规范化 `AgentQuery`。
+4. `dispatch_tool` 按工具名选中 `agent_list`，输入规范化后的 `AgentQuery`。
+5. `agent_list` 调注册表 `page(AgentQuery)`。
+6. 注册表返回 `AgentPage`。
+7. `agent_list` 把 `AgentPage` 交回公共流水线。
+8. `emit_audit` 写一条 `AuditRecord`（`layer=mcp`、`method=agent.list`）。
+9. `inject_unread` 填未读计数，返回 `ToolResultEnvelope(AgentPage, unread_peer, unread_event)`。
 
 ### 3.2 task.assign
+
+过程：一次 `task.assign` 调用及其异步派发；调用方：lead；输入：`TaskSpec`；输出：`ToolResultEnvelope(TaskReceipt)`，随后异步继续派活。
 
 ```mermaid
 sequenceDiagram
@@ -284,15 +291,27 @@ sequenceDiagram
     A->>W: session/prompt(TaskSpec)
 ```
 
-1. lead 调 `receive_call`，输入 `task.assign` 与 `TaskSpec`。
-2. `bind_context` 绑定身份输出 `ToolContext`；`check_role` 放行，`dedup_lookup` 未命中，`validate_args` 规范化 `TaskSpec`。
-3. `dispatch_tool` 选中 `task_assign`，输入 `TaskSpec`。
-4. `task_assign` 调账本 `create_task(TaskSpec)`，输出 `Task(queued)`。
-5. 调调度器 `submit(TaskSpec)`，输出 `TaskReceipt`；`inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(TaskReceipt)`。
-6. 异步继续：调度器 `get` / `occupy` 注册表拿占用；点名模板时 `spawn(AgentTemplate)` 经进程管理拉起并 `register`。
-7. 调度器调 ACP 客户端 `prompt(SessionId, TaskSpec)`，ACP 客户端向 worker 发 `session/prompt(TaskSpec)`。
+1. lead 把 `task.assign` 与 `TaskSpec` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行（仅 lead）、`dedup_lookup` 未命中、`validate_args` 规范化 `TaskSpec`。
+4. `dispatch_tool` 选中 `task_assign`，输入 `TaskSpec`。
+5. `task_assign` 调账本 `create_task(TaskSpec)`。
+6. 账本返回 `Task(task_id, queued)`。
+7. `task_assign` 调调度器 `submit(TaskSpec)`。
+8. 调度器返回 `TaskReceipt`。
+9. `task_assign` 把 `TaskReceipt` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(TaskReceipt)`，工具调用到此结束。
+12. 异步继续：调度器调注册表 `get(assignee)`，拿到 `AgentDescriptor`。
+13. 调度器调注册表 `occupy(agent_id, task_id)`，返回 `true` 表示占用成功。
+14. 点名模板时，调度器调进程管理 `spawn(AgentTemplate)`，返回 `ProcessInfo`。
+15. 进程管理调注册表 `register(AgentDescriptor)` 登记身份与能力。
+16. 调度器调 ACP 客户端 `prompt(SessionId, TaskSpec)`。
+17. ACP 客户端向 worker 发 `session/prompt(TaskSpec)`，worker 开始执行。
 
 ### 3.3 task.status
+
+过程：一次 `task.status` 调用；调用方：lead 或 worker；输入：`TaskId`；输出：`ToolResultEnvelope(TaskView)`。
 
 ```mermaid
 sequenceDiagram
@@ -315,14 +334,19 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskView)
 ```
 
-1. 调用方（lead 或 worker）调 `receive_call`，输入 `task.status` 与 `TaskId`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行（worker 只能查自己的任务），`dedup_lookup` 未命中，`validate_args` 校验 `TaskId`。
-3. `dispatch_tool` 选中 `task_status`，输入 `TaskId`。
-4. `task_status` 调账本 `task(TaskId)` 与 `events(TaskId)`，输出 `TaskView`。
-5. `inject_unread` 填计数，`emit_audit` 写 `AuditRecord`。
-6. 返回 `ToolResultEnvelope(TaskView)`。
+1. 调用方把 `task.status` 与 `TaskId` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行（worker 只能查自己的任务）、`dedup_lookup` 未命中、`validate_args` 校验 `TaskId`。
+4. `dispatch_tool` 选中 `task_status`，输入 `TaskId`。
+5. `task_status` 调账本 `task(TaskId)` 与 `events(TaskId)`。
+6. 账本返回 `TaskView`。
+7. `task_status` 把 `TaskView` 交回公共流水线。
+8. `emit_audit` 写 `AuditRecord`。
+9. `inject_unread` 后返回 `ToolResultEnvelope(TaskView)`。
 
 ### 3.4 task.list
+
+过程：一次 `task.list` 调用；调用方：lead 或 worker；输入：`TaskFilter`；输出：`ToolResultEnvelope(TaskListPage)`。
 
 ```mermaid
 sequenceDiagram
@@ -345,14 +369,19 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskListPage)
 ```
 
-1. 调用方调 `receive_call`，输入 `task.list` 与 `TaskFilter`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行，`dedup_lookup` 未命中，`validate_args` 校验并把 `worker` 过滤强制为自己（worker 场景）。
-3. `dispatch_tool` 选中 `task_list`，输入 `TaskFilter`。
-4. `task_list` 调账本 `page(TaskFilter)`，输出 `TaskListPage`。
-5. `inject_unread` 与 `emit_audit` 处理。
-6. 返回 `ToolResultEnvelope(TaskListPage)`。
+1. 调用方把 `task.list` 与 `TaskFilter` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验 `TaskFilter`（worker 的 `worker` 过滤被强制为自己）。
+4. `dispatch_tool` 选中 `task_list`，输入 `TaskFilter`。
+5. `task_list` 调账本 `page(TaskFilter)`。
+6. 账本返回 `TaskListPage`。
+7. `task_list` 把 `TaskListPage` 交回公共流水线。
+8. `emit_audit` 写 `AuditRecord`。
+9. `inject_unread` 后返回 `ToolResultEnvelope(TaskListPage)`。
 
 ### 3.5 task.complete
+
+过程：一次 `task.complete` 调用及异步释放；调用方：worker；输入：`TaskResult`；输出：`ToolResultEnvelope(Ack)`。
 
 ```mermaid
 sequenceDiagram
@@ -379,14 +408,20 @@ sequenceDiagram
     S->>G: release(agent_id) → Ack
 ```
 
-1. worker 调 `receive_call`，输入 `task.complete` 与 `TaskResult`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行（仅 worker），`dedup_lookup` 未命中，`validate_args` 校验摘要与 `refs` 长度。
-3. `dispatch_tool` 选中 `task_complete`，输入 `TaskResult`。
-4. `task_complete` 调账本 `attach_result(TaskResult)`，输出 `TaskEvent(running → done)`。
-5. `inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(Ack)`。
-6. 异步收尾：调度器调注册表 `release(agent_id)` 释放占用。
+1. worker 把 `task.complete` 与 `TaskResult` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行（仅 worker）、`dedup_lookup` 未命中、`validate_args` 校验摘要与 `refs`。
+4. `dispatch_tool` 选中 `task_complete`，输入 `TaskResult`。
+5. `task_complete` 调账本 `attach_result(TaskResult)`。
+6. 账本返回 `TaskEvent(running → done)`。
+7. `task_complete` 把 `Ack` 交回公共流水线。
+8. `emit_audit` 写 `AuditRecord`。
+9. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
+10. 异步收尾：调度器调注册表 `release(agent_id)`，返回 `Ack`。
 
 ### 3.6 task.cancel
+
+过程：一次 `task.cancel` 调用，含中断轮次与释放占用；调用方：lead；输入：`TaskId` 与 `reason`；输出：`ToolResultEnvelope(Ack)`。
 
 ```mermaid
 sequenceDiagram
@@ -419,15 +454,25 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. lead 调 `receive_call`，输入 `task.cancel`、`TaskId` 与 `reason`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行（仅 lead），`dedup_lookup` 未命中，`validate_args` 校验任务号与原因长度。
-3. `dispatch_tool` 选中 `task_cancel`，输入 `TaskId` 与 `reason`。
-4. `task_cancel` 调调度器 `cancel(TaskId, reason)`。
-5. 调度器调 ACP 客户端 `session/cancel(SessionId)`，ACP 客户端通知 worker，回 `Ack`。
-6. `task_cancel` 调账本 `transition(cancelled)`，输出 `TaskEvent(running → cancelled)`。
-7. `inject_unread`、`emit_audit`，返回 `ToolResultEnvelope(Ack)`；调度器顺带调注册表 `release(agent_id)`。
+1. lead 把 `task.cancel`、`TaskId` 与 `reason` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行（仅 lead）、`dedup_lookup` 未命中、`validate_args` 校验任务号与原因长度。
+4. `dispatch_tool` 选中 `task_cancel`，输入 `TaskId` 与 `reason`。
+5. `task_cancel` 调调度器 `cancel(TaskId, reason)`。
+6. 调度器调 ACP 客户端 `session/cancel(SessionId)`。
+7. ACP 客户端向 worker 发取消通知。
+8. ACP 客户端回调度器 `Ack`。
+9. 调度器回 `task_cancel` `Ack`。
+10. `task_cancel` 调账本 `transition(TaskId, cancelled)`。
+11. 账本返回 `TaskEvent(running → cancelled)`。
+12. `task_cancel` 把 `Ack` 交回公共流水线。
+13. 调度器调注册表 `release(agent_id)`，返回 `Ack`。
+14. `emit_audit` 写 `AuditRecord`。
+15. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
 
 ### 3.7 peer.send
+
+过程：一次 `peer.send` 调用；调用方：lead 或 worker；输入：`PeerMessage`；输出：`ToolResultEnvelope(PeerDelivery)`。
 
 ```mermaid
 sequenceDiagram
@@ -452,14 +497,20 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(PeerDelivery)
 ```
 
-1. 调用方调 `receive_call`，输入 `peer.send` 与 `PeerMessage`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行，`dedup_lookup` 未命中，`validate_args` 校验正文长度与接收方。
-3. `dispatch_tool` 选中 `peer_send`，输入 `PeerMessage`。
-4. `peer_send` 调注册表 `get(recipient)`，输出 `AgentDescriptor`（判断可达性）。
-5. 调账本写入收件箱，输出 `PeerDelivery`（`delivered` / `queued` / `undeliverable`）。
-6. `inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(PeerDelivery)`。
+1. 调用方把 `peer.send` 与 `PeerMessage` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验正文与接收方。
+4. `dispatch_tool` 选中 `peer_send`，输入 `PeerMessage`。
+5. `peer_send` 调注册表 `get(recipient)`。
+6. `peer_send` 调账本写入收件箱，输入 `PeerMessage`。
+7. 账本返回 `PeerDelivery`（`delivered` / `queued` / `undeliverable`）。
+8. `peer_send` 把 `PeerDelivery` 交回公共流水线。
+9. `emit_audit` 写 `AuditRecord`。
+10. `inject_unread` 后返回 `ToolResultEnvelope(PeerDelivery)`。
 
 ### 3.8 peer.inbox
+
+过程：一次 `peer.inbox` 调用，含无消息时的挂起等待；调用方：worker；输入：`InboxQuery`；输出：`ToolResultEnvelope(InboxPage)`。
 
 ```mermaid
 sequenceDiagram
@@ -489,14 +540,22 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(InboxPage)
 ```
 
-1. worker 调 `receive_call`，输入 `peer.inbox` 与 `InboxQuery`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行，`dedup_lookup` 未命中，`validate_args` 校验游标与 `timeout_s`（夹到 1..60）。
-3. `dispatch_tool` 选中 `peer_inbox`，输入 `InboxQuery`。
-4. `peer_inbox` 调账本查未读，输出消息列表或空。
-5. 有消息直接组装 `InboxPage`；无消息且允许等待时调挂起表 `poll_register(PendingPoll)`，等 `poll_wake` 唤醒或超时，输出 `InboxPage`。
-6. `inject_unread`、`emit_audit`，返回 `ToolResultEnvelope(InboxPage)`。
+1. worker 把 `peer.inbox` 与 `InboxQuery` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验游标与 `timeout_s`（夹到 1..60）。
+4. `dispatch_tool` 选中 `peer_inbox`，输入 `InboxQuery`。
+5. `peer_inbox` 调账本查未读（`recipient`、`since_seq`）。
+6. 账本返回消息列表或空。
+7. 有消息分支：`peer_inbox` 把 `InboxPage` 交回公共流水线。
+8. 无消息且允许等待分支：`peer_inbox` 调挂起表 `poll_register(PendingPoll)`，得到 `poll_id`。
+9. 挂起表在消息到达时 `poll_wake(InboxPage)`，或到点超时返回空页。
+10. `peer_inbox` 把 `InboxPage` 交回公共流水线。
+11. `emit_audit` 写 `AuditRecord`。
+12. `inject_unread` 后返回 `ToolResultEnvelope(InboxPage)`。
 
 ### 3.9 peer.reply
+
+过程：一次 `peer.reply` 调用；调用方：worker；输入：`MessageId` 与回复正文；输出：`ToolResultEnvelope(Ack)`。
 
 ```mermaid
 sequenceDiagram
@@ -519,13 +578,19 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. worker 调 `receive_call`，输入 `peer.reply`、`MessageId` 与正文。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行，`dedup_lookup` 查重（同 `message_id` + 正文可短路），`validate_args` 校验长度。
-3. `dispatch_tool` 选中 `peer_reply`，输入 `MessageId` 与正文。
-4. `peer_reply` 调账本校验原消息是否 `request`、是否已回复，并标记已回复，输出 `Ack`。
-5. `inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(Ack)`。
+1. worker 把 `peer.reply`、`MessageId` 与正文交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行、`dedup_lookup` 查重、`validate_args` 校验正文长度。
+4. `dispatch_tool` 选中 `peer_reply`，输入 `MessageId` 与正文。
+5. `peer_reply` 调账本校验原消息类型并标记已回复。
+6. 账本返回 `Ack`。
+7. `peer_reply` 把 `Ack` 交回公共流水线。
+8. `emit_audit` 写 `AuditRecord`。
+9. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
 
 ### 3.10 ask.pending
+
+过程：一次 `ask.pending` 调用；调用方：lead；输入：可选 `TaskId`；输出：`ToolResultEnvelope(PendingPage)`。
 
 ```mermaid
 sequenceDiagram
@@ -548,13 +613,19 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(PendingPage)
 ```
 
-1. lead 调 `receive_call`，输入 `ask.pending` 与可选 `TaskId`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行（仅 lead），`dedup_lookup` 未命中，`validate_args` 校验任务号。
-3. `dispatch_tool` 选中 `ask_pending`。
-4. `ask_pending` 调 ACP 客户端列待决策，输出 `PendingPage`（含 `remaining_s`）。
-5. `inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(PendingPage)`。
+1. lead 把 `ask.pending` 与 `TaskId` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行（仅 lead）、`dedup_lookup` 未命中、`validate_args` 校验任务号。
+4. `dispatch_tool` 选中 `ask_pending`，输入 `TaskId`。
+5. `ask_pending` 调 ACP 客户端列待决策（`PendingQuery`）。
+6. ACP 客户端返回 `PendingPage`。
+7. `ask_pending` 把 `PendingPage` 交回公共流水线。
+8. `emit_audit` 写 `AuditRecord`。
+9. `inject_unread` 后返回 `ToolResultEnvelope(PendingPage)`。
 
 ### 3.11 ask.answer
+
+过程：一次 `ask.answer` 调用；调用方：lead；输入：`DecisionAnswer`；输出：`ToolResultEnvelope(Ack)`。
 
 ```mermaid
 sequenceDiagram
@@ -577,13 +648,19 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. lead 调 `receive_call`，输入 `ask.answer` 与 `DecisionAnswer`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行（仅 lead），`dedup_lookup` 查重（已回答的 `question_id` 直接返回），`validate_args` 校验答案。
-3. `dispatch_tool` 选中 `ask_answer`，输入 `DecisionAnswer`。
-4. `ask_answer` 调 ACP 客户端 `resolve(question_id, decision)`，把答复交给等待方，输出 `Ack`。
-5. `inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(Ack)`。
+1. lead 把 `ask.answer` 与 `DecisionAnswer` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行（仅 lead）、`dedup_lookup` 查重（已答直接返回）、`validate_args` 校验答案。
+4. `dispatch_tool` 选中 `ask_answer`，输入 `DecisionAnswer`。
+5. `ask_answer` 调 ACP 客户端 `resolve(QuestionId, PermissionDecision)`。
+6. ACP 客户端把答复交给等待方，返回 `Ack`。
+7. `ask_answer` 把 `Ack` 交回公共流水线。
+8. `emit_audit` 写 `AuditRecord`。
+9. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
 
 ### 3.12 event.inbox
+
+过程：一次 `event.inbox` 调用，含挂起等待与外部事件写入；调用方：worker；输入：`EventQuery`；输出：`ToolResultEnvelope(EventPage)`。
 
 ```mermaid
 sequenceDiagram
@@ -616,15 +693,23 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(EventPage)
 ```
 
-1. worker 调 `receive_call`，输入 `event.inbox` 与 `EventQuery`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行，`dedup_lookup` 未命中，`validate_args` 校验类型与 `timeout_s`。
-3. `dispatch_tool` 选中 `event_inbox`，输入 `EventQuery`。
-4. `event_inbox` 调账本取事件，输出事件列表或空。
-5. 有事件直接返回 `EventPage`；无事件且允许等待时调挂起表 `poll_register(PendingPoll)`。
-6. 外部事件到达：事件入口 `ingest(RawEvent)` 归一化并写账本 `ExternalEvent(seq)`，唤醒挂起项，输出 `EventPage`。
-7. `inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(EventPage)`。
+1. worker 把 `event.inbox` 与 `EventQuery` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验类型与 `timeout_s`。
+4. `dispatch_tool` 选中 `event_inbox`，输入 `EventQuery`。
+5. `event_inbox` 调账本取事件（`since_seq`、`types`）。
+6. 账本返回事件列表或空。
+7. 有事件分支：`event_inbox` 把 `EventPage` 交回公共流水线。
+8. 无事件且允许等待分支：`event_inbox` 调挂起表 `poll_register(PendingPoll)`，得到 `poll_id`。
+9. 外部事件到达：事件入口调账本写入 `ExternalEvent(seq)`（归一化后落库）。
+10. 挂起表被唤醒 `poll_wake(EventPage)`，或到点超时返回空页。
+11. `event_inbox` 把 `EventPage` 交回公共流水线。
+12. `emit_audit` 写 `AuditRecord`。
+13. `inject_unread` 后返回 `ToolResultEnvelope(EventPage)`。
 
 ### 3.13 event.list
+
+过程：一次 `event.list` 调用；调用方：worker；输入：`EventQuery`；输出：`ToolResultEnvelope(EventPage)`。
 
 ```mermaid
 sequenceDiagram
@@ -647,13 +732,19 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(EventPage)
 ```
 
-1. worker 调 `receive_call`，输入 `event.list` 与 `EventQuery`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行，`dedup_lookup` 未命中，`validate_args` 校验类型、游标与 `limit`。
-3. `dispatch_tool` 选中 `event_list`，输入 `EventQuery`。
-4. `event_list` 调账本按游标查事件，输出 `EventPage`。
-5. `inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(EventPage)`。
+1. worker 把 `event.list` 与 `EventQuery` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验类型、游标与 `limit`。
+4. `dispatch_tool` 选中 `event_list`，输入 `EventQuery`。
+5. `event_list` 调账本查事件（`since_seq`、`limit`）。
+6. 账本返回 `EventPage`。
+7. `event_list` 把 `EventPage` 交回公共流水线。
+8. `emit_audit` 写 `AuditRecord`。
+9. `inject_unread` 后返回 `ToolResultEnvelope(EventPage)`。
 
 ### 3.14 task.progress
+
+过程：一次 `task.progress` 调用；调用方：lead；输入：`TaskId` 与 `since_seq`；输出：`ToolResultEnvelope(TaskProgressPage)`。
 
 ```mermaid
 sequenceDiagram
@@ -676,11 +767,15 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskProgressPage)
 ```
 
-1. lead 调 `receive_call`，输入 `task.progress`、`TaskId` 与 `since_seq`。
-2. `bind_context` 输出 `ToolContext`；`check_role` 放行（worker 限本任务），`dedup_lookup` 未命中，`validate_args` 校验游标与 `limit`。
-3. `dispatch_tool` 选中 `task_progress`，输入任务号与游标。
-4. `task_progress` 调账本 `progress(TaskId, since_seq, limit)`，输出 `TaskProgressPage`。
-5. `inject_unread` 与 `emit_audit` 后返回 `ToolResultEnvelope(TaskProgressPage)`。
+1. lead 把 `task.progress`、`TaskId` 与 `since_seq` 交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
+3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验游标与 `limit`。
+4. `dispatch_tool` 选中 `task_progress`，输入任务号与游标。
+5. `task_progress` 调账本 `progress(TaskId, since_seq, limit)`。
+6. 账本返回 `TaskProgressPage`。
+7. `task_progress` 把 `TaskProgressPage` 交回公共流水线。
+8. `emit_audit` 写 `AuditRecord`。
+9. `inject_unread` 后返回 `ToolResultEnvelope(TaskProgressPage)`。
 
 ### 3.15 架构元素覆盖表
 
