@@ -22,7 +22,7 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 
 ## 2. 设计结构
 
-数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十三个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
+数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十四个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
 
 ```mermaid
 flowchart TB
@@ -76,6 +76,9 @@ flowchart TB
     subgraph Z13["event.list 执行区"]
         T13["event_list<br/>列外部事件"]
     end
+    subgraph Z14["task.progress 执行区"]
+        T14["task_progress<br/>查执行进度"]
+    end
 
     BIND["bind_context(conn)<br/>绑定身份与角色"]
     ROLE["check_role(ctx, tool)<br/>权限判定"]
@@ -126,6 +129,7 @@ flowchart TB
     DISPATCH --"分派"--> T11
     DISPATCH --"分派"--> T12
     DISPATCH --"分派"--> T13
+    DISPATCH --"分派"--> T14
 
     T1 --"AgentQuery"--> REG
     REG --"AgentPage"--> T1
@@ -147,6 +151,8 @@ flowchart TB
     T12 --"EventQuery"--> LED
     T12 --"PendingPoll"--> P1
     T13 --"EventQuery"--> LED
+    T14 --"since_seq"--> LED
+    LED --"TaskProgressPage"--> T14
 
     T1 --"结果"--> UNREAD
     T2 --"结果"--> UNREAD
@@ -159,6 +165,7 @@ flowchart TB
     T10 --"结果"--> UNREAD
     T11 --"结果"--> UNREAD
     T13 --"结果"--> UNREAD
+    T14 --"结果"--> UNREAD
     P1 --"挂起项"--> P2
     CANCEL --"poll_id"--> P3
     P3 --"取消信号"--> P2
@@ -189,7 +196,7 @@ flowchart TB
 | `poll_register(poll)` | 登记一个长轮询挂起项 | `PendingPoll` | `poll_id` |
 | `poll_wake(kind, seq)` | 新消息或新事件到达时唤醒匹配项 | 类型、序号 | 被唤醒的 `poll_id` 列表 |
 | `poll_cancel(poll_id)` | 取消挂起并让其返回空结果 | `poll_id` | `Ack` |
-| 十三个工具处理器 | 见第 7 节的工具规格 | 见各工具参数表 | `ToolResultEnvelope` |
+| 十四个工具处理器 | 见第 8 节的工具规格 | 见各工具参数表 | `ToolResultEnvelope` |
 
 调用规则（设计约束）：
 
@@ -199,329 +206,11 @@ flowchart TB
 - 长轮询处理器（`peer_inbox`、`event_inbox`）必须走 `poll_register`，不得自行 `sleep` 轮询。
 - 所有请求必须先经 `receive_call`，不允许任何函数绕过传输层直接调用处理器；`dispatch_tool` 只能从 `SPECS` 表取处理器，不在代码里写分支。
 
-## 3. 依赖与调用方向
-
-| 依赖 | 用途 | 方向 |
-| --- | --- | --- |
-| 注册表 | 查在册 Agent、能力、忙闲；占用与释放 | 同步调用 |
-| 任务账本 | 建任务、写状态变化、查任务与事件 | 同步调用 |
-| 任务调度器 | 提交派活、取消、查询在飞 | 同步调用 |
-| 审计日志 | 每次调用写一条记录 | 入队即返回 |
-| 事件订阅表 | `event.inbox` 的挂起与唤醒 | 回调注册 |
-| 收件箱索引 | `peer.inbox` 的未读与游标 | 回调注册 |
-| ACP 客户端 | `ask.*` 的待决策挂起与答复回填 | 回调注册 |
-
-工具面自身不持有业务状态，只持有两类运行时结构：**挂起的长轮询**与**幂等去重表**。
-
-## 4. 运行时结构
-
-### 4.1 ToolContext
-
-每次 `tools/call` 由传输层构造，贯穿一次调用；**不来自请求参数**，防止伪造身份。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `agent_id` | `AgentId` | 由 MCP 连接绑定的调用者，建会话时写入 | 无 |
-| `role` | `AgentRole` | `lead` 或 `worker`，决定可用工具集 | 无 |
-| `session_id` | `SessionId` | 当前 ACP 会话，审计与排障用 | 无 |
-| `trace_id` | `TraceId` | 本次调用的追踪号，缺省时由工具面生成 | `None` |
-| `client_request_id` | `str \| None` | 调用方给的幂等键 | `None` |
-| `received_at` | `Timestamp` | 收到请求的时间，用于耗时统计 | 无 |
-
-### 4.2 AgentRole
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `LEAD` | `str` | 主 Agent，可派活、取消、答复待决策 | `"lead"` |
-| `WORKER` | `str` | 执行 Agent，只能交结果、收发同侪消息、读事件 | `"worker"` |
-
-### 4.3 ToolResultEnvelope
-
-所有工具的返回都包在这一层里，MCP 侧放在 `structuredContent`。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `ok` | `bool` | 业务是否成功 | 无 |
-| `data` | `object \| None` | 成功时的结果对象，类型由工具决定 | `None` |
-| `error` | `ErrorEnvelope \| None` | 失败时的错误码与说明 | `None` |
-| `unread_peer` | `int` | 调用者收件箱未读数 | `0` |
-| `unread_event` | `int` | 调用者未取走的外部事件数 | `0` |
-| `hint` | `str \| None` | 给 Agent 的提示，如「暂无新消息，建议先做本地工作」 | `None` |
-
-### 4.4 PendingPoll
-
-长轮询挂起表的一行。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `poll_id` | `str` | 挂起编号，取消时定位 | 无 |
-| `agent_id` | `AgentId` | 谁在等 | 无 |
-| `kind` | `str` | `peer` 或 `event`，两类分开唤醒 | 无 |
-| `filter` | `dict[str, object]` | 任务号、类型、来源等过滤条件 | `{}` |
-| `since_seq` | `Seq` | 游标，只返回更大的序号 | `0` |
-| `deadline` | `Timestamp` | 到点返回空结果 | 无 |
-| `future` | `object` | 内部等待句柄，唤醒时填充 | 无 |
-
-### 4.5 IdempotencyKey
-
-去重表的一行，保留 24 小时。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `actor` | `AgentId` | 调用者 | 无 |
-| `tool` | `str` | 工具名 | 无 |
-| `client_request_id` | `str` | 调用方给的键 | 无 |
-| `result_hash` | `Sha256` | 首次结果的摘要，用于确认返回同一结果 | 无 |
-| `result` | `ToolResultEnvelope` | 首次结果，重复调用直接返回 | 无 |
-| `expires_at` | `Timestamp` | 过期时间，默认 24 小时后 | 无 |
-
-## 5. 协议层约定
-
-### 5.1 MCP 方法
-
-| 方法 | 用途 | 本组件的处理 |
-| --- | --- | --- |
-| `initialize` | 握手与能力协商 | 返回工具清单版本与服务名，不做业务 |
-| `tools/list` | 列工具 | 按 `ToolContext.role` 过滤，worker 看不到 `task.assign` 等 |
-| `tools/call` | 调用工具 | 身份 → 权限 → 校验 → 幂等 → 执行 → 写审计 |
-| `notifications/cancelled` | 取消长轮询 | 按 `poll_id` 唤醒并返回 `timeout` |
-
-### 5.2 传输
-
-- 默认 stdio：每个 Agent 子进程一条连接，身份在建会话时绑定，连接断开即视为 Agent 离线。
-- 可选 Streamable HTTP：只绑 `127.0.0.1`，令牌从请求头取，映射到已注册的 Agent。
-- 同一 Agent 允许多条连接，但长轮询并发上限 2；超出返回 `unavailable` 并提示先取消旧请求。
-
-### 5.3 错误分层
-
-| 层 | 表现 | 例子 |
-| --- | --- | --- |
-| JSON-RPC 协议错 | `error.code` 为负数 | `-32601` 方法不存在、`-32602` JSON 结构不合法 |
-| 业务错 | `result.structuredContent.ok = false` + `error.code` | `conflict` 任务已终态、`denied` 越权 |
-| 参数语义错 | 业务错里的 `invalid_argument` | 字段超长、`deadline` 已过 |
-
-规则：**结构不合法**才用 JSON-RPC 错；参数结构正确但业务不成立，一律走业务错，保证 Agent 能读到错误码。
-
-## 6. 身份与权限
-
-### 6.1 身份来源
-
-- 连接建立时由传输层绑定 `agent_id` 与 `role`，写入 `ToolContext`。
-- 请求参数里出现的 `actor`、`agent_id` 字段一律忽略并记审计（可能是伪造尝试）。
-- `trace_id` 可由调用方提供，缺省由工具面生成；写审计时两者都用同一个值。
-
-### 6.2 权限矩阵
-
-| 工具 | lead | worker | 说明 |
-| --- | --- | --- | --- |
-| `agent.list` | ✅ | ✅ | worker 需要它找同侪 |
-| `task.assign` | ✅ | ❌ | 派活是 lead 的职责 |
-| `task.status` | ✅ | ✅ | worker 只能查自己的任务 |
-| `task.list` | ✅ | ✅ | worker 只能看到自己的任务 |
-| `task.complete` | ❌ | ✅ | lead 不交结果 |
-| `task.cancel` | ✅ | ❌ | 撤回属于 lead |
-| `peer.send` | ✅ | ✅ | — |
-| `peer.inbox` | ✅ | ✅ | — |
-| `peer.reply` | ✅ | ✅ | — |
-| `ask.pending` | ✅ | ❌ | 只看 lead |
-| `ask.answer` | ✅ | ❌ | 只看 lead |
-| `event.inbox` | ✅ | ✅ | — |
-| `event.list` | ✅ | ✅ | — |
-
-越权一律返回 `denied`，并在审计里标 `result=denied` 与目标工具名。
-
-## 7. 工具规格
-
-每个工具给「参数表（名称/类型/功能/默认值）+ 返回 + 错误 + 幂等」。参数表沿用 top design 的字段表格式。
-
-### 7.1 agent.list
-
-列在册 Agent 与可拉起模板，供 lead 选人、worker 寻址。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `capability` | `Capability \| None` | 只返回具备该能力的 Agent | `None` |
-
-- 返回：`AgentPage`（`agents` + `templates`）。
-- 错误：`invalid_argument`（能力标签非字符串）。
-- 幂等：天然幂等，不入去重表。
-- 备注：结果不做缓存，注册表变化要立即可见。
-
-### 7.2 task.assign
-
-lead 点名派活。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `goal` | `str` | 任务目标，≤ 8 KiB | 无 |
-| `acceptance` | `str` | 验收标准，≤ 2 KiB | 无 |
-| `deadline` | `Timestamp` | 截止时间，必须晚于当前时间 | 无 |
-| `worker` | `str` | 在册名或模板名，lead 点名 | 无 |
-| `capabilities` | `tuple[Capability, ...]` | 要求的能力标签 | `()` |
-
-- 返回：`TaskReceipt`（`task_id` + `queued`），**不等待执行**。
-- 错误：`invalid_argument`（超长、`deadline` 已过、`worker` 为空）、`conflict`（同 `client_request_id` 但参数不同）、`unavailable`（账本或调度器不可用）。
-- 幂等：按 `client_request_id` 去重；重复提交返回首次的 `TaskReceipt`。
-- 备注：`worker` 不在册不在这里报错——那是调度器派发时的 `not_found`/`conflict`，工具面只校验非空。
-
-### 7.3 task.status
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId` | 要查的任务 | 无 |
-| `since_seq` | `Seq` | 进度增量游标，只返回更大的序号 | `0` |
-| `limit` | `int` | 进度条数上限，1..200 | `50` |
-
-- 返回：`TaskView`（任务 + 最近状态变化 + 增量进度 + `next_seq`）。
-- 错误：`not_found`（任务不存在或不属于该 worker）。
-- 幂等：天然幂等。
-- 备注：状态与进度一次取回；进度只读不改状态，数据来自 ACP 客户端归一化 `session/update` 后写入的进度行。
-
-### 7.4 task.list
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `state` | `TaskState \| None` | 只看某状态 | `None` |
-| `worker` | `AgentId \| None` | 只看某 worker；worker 调用时被强制为自己的 id | `None` |
-| `limit` | `int` | 返回上限，1..200 | `50` |
-
-- 返回：`TaskListPage`。
-- 错误：`invalid_argument`（`limit` 超界、状态值非法）。
-- 备注：worker 传别人的 `worker` 不报错，直接忽略并改成自己，审计里记一次 `args_changed`。
-
-### 7.5 task.complete
-
-worker 交结果。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId` | 所属任务 | 无 |
-| `summary` | `str` | 结果摘要，≤ 16 KiB | 无 |
-| `refs` | `tuple[str, ...]` | 证据引用，≤ 32 项 | `()` |
-| `usage` | `dict[str, int] \| None` | token 或调用次数 | `None` |
-
-- 返回：`Ack`。
-- 错误：`not_found`、`conflict`（任务非 `running`，或不是该 worker 持有）、`invalid_argument`（超长）。
-- 幂等：同一 `task_id` 重复提交返回首次结果，不重复推进状态机。
-- 备注：这是唯一的完成判定入口，轮次结束不触发。
-
-### 7.6 task.cancel
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId` | 要取消的任务 | 无 |
-| `reason` | `str` | 取消原因，≤ 512 B，进审计 | 无 |
-
-- 返回：`Ack`。
-- 错误：`not_found`、`conflict`（已终态）。
-- 备注：取消会同时释放 worker 占用；正在执行的轮次由 ACP 客户端 `session/cancel` 中断，工具面不直接触达 worker。
-
-### 7.7 peer.send
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId` | 消息所属任务 | 无 |
-| `recipient` | `AgentId` | 单播接收方 | 无 |
-| `kind` | `PeerKind` | `inform` / `request` / `reply` | `PeerKind.INFORM` |
-| `body` | `str` | 正文，≤ 4 KiB | 无 |
-| `refs` | `tuple[str, ...]` | 引用 | `()` |
-
-- 返回：`PeerDelivery`（`delivered` / `queued` / `undeliverable`）。
-- 错误：`invalid_argument`（正文超长）、`not_found`（收件人不在册）、`conflict`（收件人不在该任务）。
-- 备注：`undeliverable` 是**业务结果而不是错误**，发送方据此决定转 lead 改派。
-
-### 7.8 peer.inbox
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId \| None` | 只取某任务的消息 | `None` |
-| `since_seq` | `Seq \| None` | 游标，只返回更大的序号 | `None` |
-| `timeout_s` | `int` | 长轮询秒数，1..60 | `30` |
-
-- 返回：`InboxPage`（消息 + `next_seq` + `remaining`）。
-- 错误：`timeout` 由返回值表达（`events` 为空），不走错误码；`invalid_argument`（`timeout_s` 越界被夹到边界并写审计）。
-- 备注：挂起期间收到 `notifications/cancelled` 立即返回空页；连续空轮询超过 5 次时 `hint` 提示先做本地工作。
-
-### 7.9 peer.reply
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `message_id` | `MessageId` | 要回复的消息 | 无 |
-| `body` | `str` | 回复正文，≤ 4 KiB | 无 |
-
-- 返回：`Ack`。
-- 错误：`not_found`、`conflict`（该消息不是 `request` 或已被回复）。
-- 幂等：同一 `(message_id, body)` 重复调用返回成功，不重复投递。
-
-### 7.10 ask.pending
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId \| None` | 只看某任务的待决策 | `None` |
-
-- 返回：`PendingPage`（含 `remaining_s`）。
-- 错误：`invalid_argument`。
-
-### 7.11 ask.answer
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `question_id` | `QuestionId` | 回答哪个问题 | 无 |
-| `decision` | `PermissionDecision` | 放行一次 / 本会话放行 / 拒绝 | 无 |
-| `text` | `str` | 权限时是理由、elicitation 时是答案，≤ 4 KiB | 无 |
-
-- 返回：`Ack`。
-- 错误：`not_found`、`conflict`（已答或已超时）、`invalid_argument`。
-- 幂等：同一 `question_id` 重复调用返回首次结果。
-- 备注：工具面只把答复交给 ACP 客户端的等待方，不自行翻译成 ACP 选项（那是 ACP 客户端的职责）。
-
-### 7.12 event.inbox
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `types` | `tuple[EventType, ...]` | 只取这些类型，空表示全部 | `()` |
-| `task_id` | `TaskId \| None` | 只取某任务相关事件 | `None` |
-| `since_seq` | `Seq \| None` | 游标 | `None` |
-| `timeout_s` | `int` | 长轮询秒数，0 表示只取当前 | `30` |
-
-- 返回：`EventPage`。
-- 错误：`invalid_argument`（类型值非法）。
-- 备注：与 `peer.inbox` 共用挂起表但 `kind` 不同，唤醒时按类型过滤。
-
-### 7.13 event.list
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `types` | `tuple[EventType, ...]` | 过滤类型 | `()` |
-| `task_id` | `TaskId \| None` | 过滤任务 | `None` |
-| `since_seq` | `Seq \| None` | 游标 | `None` |
-| `limit` | `int` | 返回上限，1..200 | `50` |
-
-- 返回：`EventPage`。
-- 备注：`event.list` 不等待，`event.inbox` 才长轮询。
-
-### 7.15 lead 的观察与打断路径
-
-| 想知道 / 想做什么 | 调什么 | 结果 |
-| --- | --- | --- |
-| 现在谁在线、谁忙、在做什么任务 | `agent.list` | 每个 Agent 的忙闲、当前 task_id、进程号 |
-| 某个任务在哪个阶段 | `task.status` | 状态机当前值 + 最近状态变化 |
-| 某个任务具体做到哪一步 | `task.status`（带 `since_seq`） | 增量进度：文本、工具调用、状态变化 |
-| 盘点在飞与积压 | `task.list` | 按状态或 worker 过滤的任务清单 |
-| 紧急制止一个任务 | `task.cancel` | 取消轮次并把任务置 `cancelled`，worker 释放 |
-| 追加要求但不打断 | `peer.send`（`request` / `inform`） | 进 worker 收件箱，它下次调工具时取到 |
-| 换人重派 | `task.cancel` 后 `task.assign`，`refs` 指回旧任务 | 新任务、旧历史保留 |
-
-两条边界：
-
-- **打断是终态的**：`task.cancel` 之后任务不能续跑，lead 只能重派新任务并用 `refs` 指回。没有「暂停再恢复」。
-- **不能插话进运行中的轮次**：`peer.send` 只是投递，hub 不会把消息塞进 worker 正在进行的轮次；要立刻停下只有 `task.cancel`。
-
-## 8. 各工具的调用时序
+## 3. 各工具的调用时序
 
 下面按工具逐个画执行时序。**公共流水线（收包、身份绑定、权限、幂等、参数校验、未读注入）在每张图里相同，已省略**，从处理器开始画；完整链路见第 9 节的处理流程图。每张图最后一步都是写审计。
 
-### 8.1 agent.list
+### 3.1 agent.list
 
 ```mermaid
 sequenceDiagram
@@ -538,7 +227,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=agent.list, result=ok)
 ```
 
-### 8.2 task.assign
+### 3.2 task.assign
 
 ```mermaid
 sequenceDiagram
@@ -558,7 +247,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=task.assign, result=ok)
 ```
 
-### 8.3 task.status
+### 3.3 task.status
 
 ```mermaid
 sequenceDiagram
@@ -575,7 +264,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=task.status, result=ok)
 ```
 
-### 8.4 task.list
+### 3.4 task.list
 
 ```mermaid
 sequenceDiagram
@@ -592,7 +281,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=task.list, result=ok)
 ```
 
-### 8.5 task.complete
+### 3.5 task.complete
 
 ```mermaid
 sequenceDiagram
@@ -609,7 +298,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=task.complete, result=ok)
 ```
 
-### 8.6 task.cancel
+### 3.6 task.cancel
 
 ```mermaid
 sequenceDiagram
@@ -633,7 +322,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=task.cancel, result=ok)
 ```
 
-### 8.7 peer.send
+### 3.7 peer.send
 
 ```mermaid
 sequenceDiagram
@@ -653,7 +342,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=peer.send, result=delivered)
 ```
 
-### 8.8 peer.inbox
+### 3.8 peer.inbox
 
 ```mermaid
 sequenceDiagram
@@ -675,7 +364,7 @@ sequenceDiagram
     end
 ```
 
-### 8.9 peer.reply
+### 3.9 peer.reply
 
 ```mermaid
 sequenceDiagram
@@ -692,7 +381,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=peer.reply, result=ok)
 ```
 
-### 8.10 ask.pending
+### 3.10 ask.pending
 
 ```mermaid
 sequenceDiagram
@@ -709,7 +398,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=ask.pending, result=ok)
 ```
 
-### 8.11 ask.answer
+### 3.11 ask.answer
 
 ```mermaid
 sequenceDiagram
@@ -726,7 +415,7 @@ sequenceDiagram
     M->>A: AuditRecord(method=ask.answer, result=ok)
 ```
 
-### 8.12 event.inbox
+### 3.12 event.inbox
 
 ```mermaid
 sequenceDiagram
@@ -748,7 +437,7 @@ sequenceDiagram
     end
 ```
 
-### 8.13 event.list
+### 3.13 event.list
 
 ```mermaid
 sequenceDiagram
@@ -765,6 +454,356 @@ sequenceDiagram
     M->>A: AuditRecord(method=event.list, result=ok)
 ```
 
+### 3.14 task.progress
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as lead
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as 审计日志
+
+    L->>M: task.progress(task_id, since_seq, limit)
+    M->>K: progress(task_id, since_seq, limit)
+    K-->>M: ProgressEvent 列表 + next_seq + task_state
+    M-->>L: ToolResultEnvelope(TaskProgressPage)
+    M->>A: AuditRecord(method=task.progress, result=ok)
+```
+
+## 4. 依赖与调用方向
+
+| 依赖 | 用途 | 方向 |
+| --- | --- | --- |
+| 注册表 | 查在册 Agent、能力、忙闲；占用与释放 | 同步调用 |
+| 任务账本 | 建任务、写状态变化、查任务与事件 | 同步调用 |
+| 任务调度器 | 提交派活、取消、查询在飞 | 同步调用 |
+| 审计日志 | 每次调用写一条记录 | 入队即返回 |
+| 事件订阅表 | `event.inbox` 的挂起与唤醒 | 回调注册 |
+| 收件箱索引 | `peer.inbox` 的未读与游标 | 回调注册 |
+| ACP 客户端 | `ask.*` 的待决策挂起与答复回填 | 回调注册 |
+
+工具面自身不持有业务状态，只持有两类运行时结构：**挂起的长轮询**与**幂等去重表**。
+
+## 5. 运行时结构
+
+### 5.1 ToolContext
+
+每次 `tools/call` 由传输层构造，贯穿一次调用；**不来自请求参数**，防止伪造身份。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `agent_id` | `AgentId` | 由 MCP 连接绑定的调用者，建会话时写入 | 无 |
+| `role` | `AgentRole` | `lead` 或 `worker`，决定可用工具集 | 无 |
+| `session_id` | `SessionId` | 当前 ACP 会话，审计与排障用 | 无 |
+| `trace_id` | `TraceId` | 本次调用的追踪号，缺省时由工具面生成 | `None` |
+| `client_request_id` | `str \| None` | 调用方给的幂等键 | `None` |
+| `received_at` | `Timestamp` | 收到请求的时间，用于耗时统计 | 无 |
+
+### 5.2 AgentRole
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `LEAD` | `str` | 主 Agent，可派活、取消、答复待决策 | `"lead"` |
+| `WORKER` | `str` | 执行 Agent，只能交结果、收发同侪消息、读事件 | `"worker"` |
+
+### 5.3 ToolResultEnvelope
+
+所有工具的返回都包在这一层里，MCP 侧放在 `structuredContent`。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `ok` | `bool` | 业务是否成功 | 无 |
+| `data` | `object \| None` | 成功时的结果对象，类型由工具决定 | `None` |
+| `error` | `ErrorEnvelope \| None` | 失败时的错误码与说明 | `None` |
+| `unread_peer` | `int` | 调用者收件箱未读数 | `0` |
+| `unread_event` | `int` | 调用者未取走的外部事件数 | `0` |
+| `hint` | `str \| None` | 给 Agent 的提示，如「暂无新消息，建议先做本地工作」 | `None` |
+
+### 5.4 PendingPoll
+
+长轮询挂起表的一行。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `poll_id` | `str` | 挂起编号，取消时定位 | 无 |
+| `agent_id` | `AgentId` | 谁在等 | 无 |
+| `kind` | `str` | `peer` 或 `event`，两类分开唤醒 | 无 |
+| `filter` | `dict[str, object]` | 任务号、类型、来源等过滤条件 | `{}` |
+| `since_seq` | `Seq` | 游标，只返回更大的序号 | `0` |
+| `deadline` | `Timestamp` | 到点返回空结果 | 无 |
+| `future` | `object` | 内部等待句柄，唤醒时填充 | 无 |
+
+### 5.5 IdempotencyKey
+
+去重表的一行，保留 24 小时。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `actor` | `AgentId` | 调用者 | 无 |
+| `tool` | `str` | 工具名 | 无 |
+| `client_request_id` | `str` | 调用方给的键 | 无 |
+| `result_hash` | `Sha256` | 首次结果的摘要，用于确认返回同一结果 | 无 |
+| `result` | `ToolResultEnvelope` | 首次结果，重复调用直接返回 | 无 |
+| `expires_at` | `Timestamp` | 过期时间，默认 24 小时后 | 无 |
+
+## 6. 协议层约定
+
+### 6.1 MCP 方法
+
+| 方法 | 用途 | 本组件的处理 |
+| --- | --- | --- |
+| `initialize` | 握手与能力协商 | 返回工具清单版本与服务名，不做业务 |
+| `tools/list` | 列工具 | 按 `ToolContext.role` 过滤，worker 看不到 `task.assign` 等 |
+| `tools/call` | 调用工具 | 身份 → 权限 → 校验 → 幂等 → 执行 → 写审计 |
+| `notifications/cancelled` | 取消长轮询 | 按 `poll_id` 唤醒并返回 `timeout` |
+
+### 6.2 传输
+
+- 默认 stdio：每个 Agent 子进程一条连接，身份在建会话时绑定，连接断开即视为 Agent 离线。
+- 可选 Streamable HTTP：只绑 `127.0.0.1`，令牌从请求头取，映射到已注册的 Agent。
+- 同一 Agent 允许多条连接，但长轮询并发上限 2；超出返回 `unavailable` 并提示先取消旧请求。
+
+### 6.3 错误分层
+
+| 层 | 表现 | 例子 |
+| --- | --- | --- |
+| JSON-RPC 协议错 | `error.code` 为负数 | `-32601` 方法不存在、`-32602` JSON 结构不合法 |
+| 业务错 | `result.structuredContent.ok = false` + `error.code` | `conflict` 任务已终态、`denied` 越权 |
+| 参数语义错 | 业务错里的 `invalid_argument` | 字段超长、`deadline` 已过 |
+
+规则：**结构不合法**才用 JSON-RPC 错；参数结构正确但业务不成立，一律走业务错，保证 Agent 能读到错误码。
+
+## 7. 身份与权限
+
+### 7.1 身份来源
+
+- 连接建立时由传输层绑定 `agent_id` 与 `role`，写入 `ToolContext`。
+- 请求参数里出现的 `actor`、`agent_id` 字段一律忽略并记审计（可能是伪造尝试）。
+- `trace_id` 可由调用方提供，缺省由工具面生成；写审计时两者都用同一个值。
+
+### 7.2 权限矩阵
+
+| 工具 | lead | worker | 说明 |
+| --- | --- | --- | --- |
+| `agent.list` | ✅ | ✅ | worker 需要它找同侪 |
+| `task.assign` | ✅ | ❌ | 派活是 lead 的职责 |
+| `task.status` | ✅ | ✅ | worker 只能查自己的任务 |
+| `task.list` | ✅ | ✅ | worker 只能看到自己的任务 |
+| `task.complete` | ❌ | ✅ | lead 不交结果 |
+| `task.cancel` | ✅ | ❌ | 撤回属于 lead |
+| `task.progress` | ✅ | ✅ | worker 只能查自己任务的进度 |
+| `peer.send` | ✅ | ✅ | — |
+| `peer.inbox` | ✅ | ✅ | — |
+| `peer.reply` | ✅ | ✅ | — |
+| `ask.pending` | ✅ | ❌ | 只看 lead |
+| `ask.answer` | ✅ | ❌ | 只看 lead |
+| `event.inbox` | ✅ | ✅ | — |
+| `event.list` | ✅ | ✅ | — |
+
+越权一律返回 `denied`，并在审计里标 `result=denied` 与目标工具名。
+
+## 8. 工具规格
+
+每个工具给「参数表（名称/类型/功能/默认值）+ 返回 + 错误 + 幂等」。参数表沿用 top design 的字段表格式。
+
+### 8.1 agent.list
+
+列在册 Agent 与可拉起模板，供 lead 选人、worker 寻址。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `capability` | `Capability \| None` | 只返回具备该能力的 Agent | `None` |
+
+- 返回：`AgentPage`（`agents` + `templates`）。
+- 错误：`invalid_argument`（能力标签非字符串）。
+- 幂等：天然幂等，不入去重表。
+- 备注：结果不做缓存，注册表变化要立即可见。
+
+### 8.2 task.assign
+
+lead 点名派活。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `goal` | `str` | 任务目标，≤ 8 KiB | 无 |
+| `acceptance` | `str` | 验收标准，≤ 2 KiB | 无 |
+| `deadline` | `Timestamp` | 截止时间，必须晚于当前时间 | 无 |
+| `worker` | `str` | 在册名或模板名，lead 点名 | 无 |
+| `capabilities` | `tuple[Capability, ...]` | 要求的能力标签 | `()` |
+
+- 返回：`TaskReceipt`（`task_id` + `queued`），**不等待执行**。
+- 错误：`invalid_argument`（超长、`deadline` 已过、`worker` 为空）、`conflict`（同 `client_request_id` 但参数不同）、`unavailable`（账本或调度器不可用）。
+- 幂等：按 `client_request_id` 去重；重复提交返回首次的 `TaskReceipt`。
+- 备注：`worker` 不在册不在这里报错——那是调度器派发时的 `not_found`/`conflict`，工具面只校验非空。
+
+### 8.3 task.status
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 要查的任务 | 无 |
+| `since_seq` | `Seq` | 进度增量游标，只返回更大的序号 | `0` |
+| `limit` | `int` | 进度条数上限，1..200 | `50` |
+
+- 返回：`TaskView`（任务 + 最近状态变化 + 增量进度 + `next_seq`）。
+- 错误：`not_found`（任务不存在或不属于该 worker）。
+- 幂等：天然幂等。
+- 备注：状态与进度一次取回；进度只读不改状态，数据来自 ACP 客户端归一化 `session/update` 后写入的进度行。
+
+### 8.4 task.list
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `state` | `TaskState \| None` | 只看某状态 | `None` |
+| `worker` | `AgentId \| None` | 只看某 worker；worker 调用时被强制为自己的 id | `None` |
+| `limit` | `int` | 返回上限，1..200 | `50` |
+
+- 返回：`TaskListPage`。
+- 错误：`invalid_argument`（`limit` 超界、状态值非法）。
+- 备注：worker 传别人的 `worker` 不报错，直接忽略并改成自己，审计里记一次 `args_changed`。
+
+### 8.5 task.complete
+
+worker 交结果。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 所属任务 | 无 |
+| `summary` | `str` | 结果摘要，≤ 16 KiB | 无 |
+| `refs` | `tuple[str, ...]` | 证据引用，≤ 32 项 | `()` |
+| `usage` | `dict[str, int] \| None` | token 或调用次数 | `None` |
+
+- 返回：`Ack`。
+- 错误：`not_found`、`conflict`（任务非 `running`，或不是该 worker 持有）、`invalid_argument`（超长）。
+- 幂等：同一 `task_id` 重复提交返回首次结果，不重复推进状态机。
+- 备注：这是唯一的完成判定入口，轮次结束不触发。
+
+### 8.6 task.cancel
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 要取消的任务 | 无 |
+| `reason` | `str` | 取消原因，≤ 512 B，进审计 | 无 |
+
+- 返回：`Ack`。
+- 错误：`not_found`、`conflict`（已终态）。
+- 备注：取消会同时释放 worker 占用；正在执行的轮次由 ACP 客户端 `session/cancel` 中断，工具面不直接触达 worker。
+
+### 8.7 peer.send
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 消息所属任务 | 无 |
+| `recipient` | `AgentId` | 单播接收方 | 无 |
+| `kind` | `PeerKind` | `inform` / `request` / `reply` | `PeerKind.INFORM` |
+| `body` | `str` | 正文，≤ 4 KiB | 无 |
+| `refs` | `tuple[str, ...]` | 引用 | `()` |
+
+- 返回：`PeerDelivery`（`delivered` / `queued` / `undeliverable`）。
+- 错误：`invalid_argument`（正文超长）、`not_found`（收件人不在册）、`conflict`（收件人不在该任务）。
+- 备注：`undeliverable` 是**业务结果而不是错误**，发送方据此决定转 lead 改派。
+
+### 8.8 peer.inbox
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId \| None` | 只取某任务的消息 | `None` |
+| `since_seq` | `Seq \| None` | 游标，只返回更大的序号 | `None` |
+| `timeout_s` | `int` | 长轮询秒数，1..60 | `30` |
+
+- 返回：`InboxPage`（消息 + `next_seq` + `remaining`）。
+- 错误：`timeout` 由返回值表达（`events` 为空），不走错误码；`invalid_argument`（`timeout_s` 越界被夹到边界并写审计）。
+- 备注：挂起期间收到 `notifications/cancelled` 立即返回空页；连续空轮询超过 5 次时 `hint` 提示先做本地工作。
+
+### 8.9 peer.reply
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `message_id` | `MessageId` | 要回复的消息 | 无 |
+| `body` | `str` | 回复正文，≤ 4 KiB | 无 |
+
+- 返回：`Ack`。
+- 错误：`not_found`、`conflict`（该消息不是 `request` 或已被回复）。
+- 幂等：同一 `(message_id, body)` 重复调用返回成功，不重复投递。
+
+### 8.10 ask.pending
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId \| None` | 只看某任务的待决策 | `None` |
+
+- 返回：`PendingPage`（含 `remaining_s`）。
+- 错误：`invalid_argument`。
+
+### 8.11 ask.answer
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `question_id` | `QuestionId` | 回答哪个问题 | 无 |
+| `decision` | `PermissionDecision` | 放行一次 / 本会话放行 / 拒绝 | 无 |
+| `text` | `str` | 权限时是理由、elicitation 时是答案，≤ 4 KiB | 无 |
+
+- 返回：`Ack`。
+- 错误：`not_found`、`conflict`（已答或已超时）、`invalid_argument`。
+- 幂等：同一 `question_id` 重复调用返回首次结果。
+- 备注：工具面只把答复交给 ACP 客户端的等待方，不自行翻译成 ACP 选项（那是 ACP 客户端的职责）。
+
+### 8.12 event.inbox
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `types` | `tuple[EventType, ...]` | 只取这些类型，空表示全部 | `()` |
+| `task_id` | `TaskId \| None` | 只取某任务相关事件 | `None` |
+| `since_seq` | `Seq \| None` | 游标 | `None` |
+| `timeout_s` | `int` | 长轮询秒数，0 表示只取当前 | `30` |
+
+- 返回：`EventPage`。
+- 错误：`invalid_argument`（类型值非法）。
+- 备注：与 `peer.inbox` 共用挂起表但 `kind` 不同，唤醒时按类型过滤。
+
+### 8.13 event.list
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `types` | `tuple[EventType, ...]` | 过滤类型 | `()` |
+| `task_id` | `TaskId \| None` | 过滤任务 | `None` |
+| `since_seq` | `Seq \| None` | 游标 | `None` |
+| `limit` | `int` | 返回上限，1..200 | `50` |
+
+- 返回：`EventPage`。
+- 备注：`event.list` 不等待，`event.inbox` 才长轮询。
+
+### 8.14 task.progress
+
+lead 查看某个 worker 执行到哪一步。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 要看的任务 | 无 |
+| `since_seq` | `Seq` | 增量游标，只返回更大的序号 | `0` |
+| `limit` | `int` | 返回条数上限，1..200 | `50` |
+
+- 返回：`TaskProgressPage`（进度事件 + `next_seq` + 当前 `task_state`）。
+- 错误：`not_found`（任务不存在或不属于该 worker）。
+- 幂等：天然幂等。
+- 备注：进度只读，不改变状态；数据来自 ACP 客户端把 `session/update` 归一化后写入账本的进度行。
+
+### 8.15 lead 的观察与打断路径
+
+| 想知道 / 想做什么 | 调什么 | 结果 |
+| --- | --- | --- |
+| 现在谁在线、谁忙、在做什么任务 | `agent.list` | 每个 Agent 的忙闲、当前 task_id、进程号 |
+| 某个任务在哪个阶段 | `task.status` | 状态机当前值 + 最近状态变化 |
+| 某个任务具体做到哪一步 | `task.progress` | 文本、工具调用、状态变化三类进度 |
+| 盘点在飞与积压 | `task.list` | 按状态或 worker 过滤的任务清单 |
+| 紧急制止一个任务 | `task.cancel` | 取消轮次并把任务置 `cancelled`，worker 释放 |
+| 追加要求但不打断 | `peer.send`（`request` / `inform`） | 进 worker 收件箱，它下次调工具时取到 |
+| 换人重派 | `task.cancel` 后 `task.assign`，`refs` 指回旧任务 | 新任务、旧历史保留 |
+
+两条边界：
+
+- **打断是终态的**：`task.cancel` 之后任务不能续跑，lead 只能重派新任务并用 `refs` 指回。没有「暂停再恢复」。
+- **不能插话进运行中的轮次**：`peer.send` 只是投递，hub 不会把消息塞进 worker 正在进行的轮次；要立刻停下只有 `task.cancel`。
 
 ## 9. 调用处理流程
 

@@ -274,8 +274,6 @@ worker 交结果，`task.complete` 的请求体。
 | --- | --- | --- | --- |
 | `task` | `Task` | 任务当前快照 | 无 |
 | `last_events` | `tuple[TaskEvent, ...]` | 最近若干条状态变化 | `()` |
-| `progress` | `tuple[ProgressEvent, ...]` | 增量进度事件：文本、工具调用、状态 | `()` |
-| `next_seq` | `Seq` | 下次续取进度的游标 | `0` |
 
 ### 5.13 TaskFilter
 
@@ -470,6 +468,18 @@ lead 的答复，`ask.answer` 的请求体。
 | `exit_code` | `int \| None` | 退出码，未退出时为 `None` | `None` |
 | `restarts` | `int` | 已重启次数 | `0` |
 
+### 5.29 Snapshot
+
+看板导出的一份全量快照。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `generated_at` | `Timestamp` | 生成时间 | 无 |
+| `agents` | `tuple[AgentDescriptor, ...]` | Agent 快照 | `()` |
+| `tasks` | `tuple[Task, ...]` | 任务快照 | `()` |
+| `processes` | `tuple[ProcessInfo, ...]` | 进程快照 | `()` |
+| `counters` | `dict[str, int]` | 计数：在线数、排队数、失败数等 | `{}` |
+
 ### 5.30 ProgressEvent
 
 执行进度的一条记录，worker 侧产生、账本存储、lead 侧读取。
@@ -482,6 +492,18 @@ lead 的答复，`ask.answer` 的请求体。
 | `summary` | `str` | 一行摘要，如「改了 3 个文件」 | 无 |
 | `at` | `Timestamp` | 发生时间 | 无 |
 
+### 5.31 TaskProgressPage
+
+`task.progress` 的返回。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 所属任务 | 无 |
+| `events` | `tuple[ProgressEvent, ...]` | 增量进度事件 | `()` |
+| `next_seq` | `Seq` | 下次续取的游标 | 无 |
+| `task_state` | `TaskState` | 当前任务状态 | 无 |
+
+
 ## 6. 组件接口
 
 约定：`→` 请求到响应（同步调用或 RPC），`⇢` 只发通知不回执。
@@ -492,8 +514,9 @@ lead 的答复，`ask.answer` 的请求体。
 # 任务
 agent.list(AgentQuery) -> AgentPage
 task.assign(TaskSpec, RequestMeta) -> TaskReceipt
-task.status(task_id: TaskId, since_seq: Seq = 0, limit: int = 50) -> TaskView
+task.status(TaskId) -> TaskView
 task.list(TaskFilter) -> TaskListPage
+task.progress(task_id: TaskId, since_seq: Seq = 0, limit: int = 50) -> TaskProgressPage
 task.complete(TaskResult, RequestMeta) -> Ack
 task.cancel(TaskId, reason: str, RequestMeta) -> Ack
 # 同侪
@@ -597,6 +620,7 @@ schedule(interval_s: int = 2) -> None
 | --- | --- | --- | --- | --- |
 | lead | MCP 工具面 | MCP `tools/call` | `agent.list` / `task.assign` / `ask.answer` | 同步 |
 | worker | MCP 工具面 | MCP `tools/call` | `task.complete`、`peer.*`、`event.inbox` | 同步（长轮询） |
+| lead | MCP 工具面 | MCP `tools/call` | `task.progress`（看执行进度） | 同步 |
 | MCP 工具面 | 注册表 | 函数调用 | `page` / `occupy` / `release` | 同步 |
 | MCP 工具面 | 任务账本 | 函数调用 | `create_task` / `page` | 同步 |
 | MCP 工具面 | 任务调度器 | 函数调用 | `submit` / `dispatch` / `cancel` | 同步 |

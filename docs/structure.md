@@ -460,10 +460,11 @@ timeout_s = 180                                        # 从升级起算，含 l
 | --- | --- | --- | --- |
 | `agent.list` | lead / worker | `capability`（可选） | 在册 Agent 的能力、忙闲、当前任务号与可拉起模板，供 lead 选人 |
 | `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（必填，在册名或模板名） | 建任务入队；`worker` 不在册或忙则报错并附候选，由 lead 改派；立即返回任务号与 `queued`，不阻塞等结果 |
-| `task.status` | lead / worker | `task_id`、`since_seq`（可选）、`limit` | 状态机当前值、最近状态变化、进度事件（文本 / 工具 / 状态）、占用者 |
+| `task.status` | lead / worker | `task_id` | 任务状态机当前值、最近状态变化、占用者 |
 | `task.list` | lead | `state`、`worker`、`limit` | 任务清单，用于盘点在飞与积压 |
 | `task.complete` | worker | `task_id`、`summary`、`refs` | 任务置 `done`，结果推给 lead，写审计；重复调用幂等 |
 | `task.cancel` | lead | `task_id`、`reason` | 取消或改派前置动作，释放 worker |
+| `task.progress` | lead | `task_id`、`since_seq`（可选）、`limit` | 进度事件增量：文本、工具调用、状态变化 |
 
 同侪通信工具：
 
