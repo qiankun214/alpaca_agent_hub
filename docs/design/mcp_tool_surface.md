@@ -22,7 +22,7 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 
 ## 2. 设计结构
 
-数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十四个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
+数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十三个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
 
 ```mermaid
 flowchart TB
@@ -76,9 +76,6 @@ flowchart TB
     subgraph Z13["event.list 执行区"]
         T13["event_list<br/>列外部事件"]
     end
-    subgraph Z14["task.progress 执行区"]
-        T14["task_progress<br/>查执行进度"]
-    end
 
     BIND["bind_context(conn)<br/>绑定身份与角色"]
     ROLE["check_role(ctx, tool)<br/>权限判定"]
@@ -129,7 +126,6 @@ flowchart TB
     DISPATCH --"分派"--> T11
     DISPATCH --"分派"--> T12
     DISPATCH --"分派"--> T13
-    DISPATCH --"分派"--> T14
 
     T1 --"AgentQuery"--> REG
     REG --"AgentPage"--> T1
@@ -151,8 +147,6 @@ flowchart TB
     T12 --"EventQuery"--> LED
     T12 --"PendingPoll"--> P1
     T13 --"EventQuery"--> LED
-    T14 --"since_seq"--> LED
-    LED --"TaskProgressPage"--> T14
 
     T1 --"结果"--> UNREAD
     T2 --"结果"--> UNREAD
@@ -165,7 +159,6 @@ flowchart TB
     T10 --"结果"--> UNREAD
     T11 --"结果"--> UNREAD
     T13 --"结果"--> UNREAD
-    T14 --"结果"--> UNREAD
     P1 --"挂起项"--> P2
     CANCEL --"poll_id"--> P3
     P3 --"取消信号"--> P2
@@ -196,7 +189,7 @@ flowchart TB
 | `poll_register(poll)` | 登记一个长轮询挂起项 | `PendingPoll` | `poll_id` |
 | `poll_wake(kind, seq)` | 新消息或新事件到达时唤醒匹配项 | 类型、序号 | 被唤醒的 `poll_id` 列表 |
 | `poll_cancel(poll_id)` | 取消挂起并让其返回空结果 | `poll_id` | `Ack` |
-| 十四个工具处理器 | 见第 7 节的工具规格 | 见各工具参数表 | `ToolResultEnvelope` |
+| 十三个工具处理器 | 见第 7 节的工具规格 | 见各工具参数表 | `ToolResultEnvelope` |
 
 调用规则（设计约束）：
 
@@ -327,7 +320,6 @@ flowchart TB
 | `task.list` | ✅ | ✅ | worker 只能看到自己的任务 |
 | `task.complete` | ❌ | ✅ | lead 不交结果 |
 | `task.cancel` | ✅ | ❌ | 撤回属于 lead |
-| `task.progress` | ✅ | ✅ | worker 只能查自己任务的进度 |
 | `peer.send` | ✅ | ✅ | — |
 | `peer.inbox` | ✅ | ✅ | — |
 | `peer.reply` | ✅ | ✅ | — |
@@ -377,10 +369,13 @@ lead 点名派活。
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `task_id` | `TaskId` | 要查的任务 | 无 |
+| `since_seq` | `Seq` | 进度增量游标，只返回更大的序号 | `0` |
+| `limit` | `int` | 进度条数上限，1..200 | `50` |
 
-- 返回：`TaskView`（任务 + 最近事件）。
+- 返回：`TaskView`（任务 + 最近状态变化 + 增量进度 + `next_seq`）。
 - 错误：`not_found`（任务不存在或不属于该 worker）。
 - 幂等：天然幂等。
+- 备注：状态与进度一次取回；进度只读不改状态，数据来自 ACP 客户端归一化 `session/update` 后写入的进度行。
 
 ### 7.4 task.list
 
@@ -505,27 +500,13 @@ worker 交结果。
 - 返回：`EventPage`。
 - 备注：`event.list` 不等待，`event.inbox` 才长轮询。
 
-### 7.14 task.progress
-
-lead 查看某个 worker 执行到哪一步。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId` | 要看的任务 | 无 |
-| `since_seq` | `Seq` | 增量游标，只返回更大的序号 | `0` |
-| `limit` | `int` | 返回条数上限，1..200 | `50` |
-
-- 返回：`TaskProgressPage`（事件 + `next_seq` + 当前 `task_state`）。
-- 错误：`not_found`（任务不存在或不属于该 worker）。
-- 备注：进度只读，不改变状态；数据来自 ACP 客户端把 `session/update` 归一化后写入的进度行。
-
 ### 7.15 lead 的观察与打断路径
 
 | 想知道 / 想做什么 | 调什么 | 结果 |
 | --- | --- | --- |
 | 现在谁在线、谁忙、在做什么任务 | `agent.list` | 每个 Agent 的忙闲、当前 task_id、进程号 |
 | 某个任务在哪个阶段 | `task.status` | 状态机当前值 + 最近状态变化 |
-| 某个任务具体做到哪一步 | `task.progress` | 文本、工具调用、状态变化三类进度 |
+| 某个任务具体做到哪一步 | `task.status`（带 `since_seq`） | 增量进度：文本、工具调用、状态变化 |
 | 盘点在飞与积压 | `task.list` | 按状态或 worker 过滤的任务清单 |
 | 紧急制止一个任务 | `task.cancel` | 取消轮次并把任务置 `cancelled`，worker 释放 |
 | 追加要求但不打断 | `peer.send`（`request` / `inform`） | 进 worker 收件箱，它下次调工具时取到 |
@@ -536,7 +517,256 @@ lead 查看某个 worker 执行到哪一步。
 - **打断是终态的**：`task.cancel` 之后任务不能续跑，lead 只能重派新任务并用 `refs` 指回。没有「暂停再恢复」。
 - **不能插话进运行中的轮次**：`peer.send` 只是投递，hub 不会把消息塞进 worker 正在进行的轮次；要立刻停下只有 `task.cancel`。
 
-## 8. 调用处理流程
+## 8. 各工具的调用时序
+
+下面按工具逐个画执行时序。**公共流水线（收包、身份绑定、权限、幂等、参数校验、未读注入）在每张图里相同，已省略**，从处理器开始画；完整链路见第 9 节的处理流程图。每张图最后一步都是写审计。
+
+### 8.1 agent.list
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as lead / worker
+    participant M as MCP 工具面
+    participant R as 注册表
+    participant A as 审计日志
+
+    L->>M: agent.list(AgentQuery)
+    M->>R: page(AgentQuery)
+    R-->>M: AgentPage(agents, templates)
+    M-->>L: ToolResultEnvelope(AgentPage, unread_peer, unread_event)
+    M->>A: AuditRecord(method=agent.list, result=ok)
+```
+
+### 8.2 task.assign
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as lead
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant S as 任务调度器
+    participant A as 审计日志
+
+    L->>M: task.assign(TaskSpec)
+    M->>K: create_task(TaskSpec)
+    K-->>M: Task(task_id, queued)
+    M->>S: submit(TaskSpec)
+    S-->>M: TaskReceipt
+    M-->>L: TaskReceipt(task_id, queued)
+    M->>A: AuditRecord(method=task.assign, result=ok)
+```
+
+### 8.3 task.status
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as lead / worker
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as 审计日志
+
+    L->>M: task.status(task_id, since_seq, limit)
+    M->>K: task(task_id) + events + progress
+    K-->>M: TaskView(task, last_events, progress, next_seq)
+    M-->>L: ToolResultEnvelope(TaskView)
+    M->>A: AuditRecord(method=task.status, result=ok)
+```
+
+### 8.4 task.list
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as lead / worker
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as 审计日志
+
+    L->>M: task.list(TaskFilter)
+    M->>K: page(TaskFilter)
+    K-->>M: TaskListPage(tasks, next_cursor)
+    M-->>L: ToolResultEnvelope(TaskListPage)
+    M->>A: AuditRecord(method=task.list, result=ok)
+```
+
+### 8.5 task.complete
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as worker
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as 审计日志
+
+    W->>M: task.complete(TaskResult)
+    M->>K: attach_result(TaskResult)
+    K-->>M: TaskEvent(running -> done)
+    M-->>W: Ack(ok=true)
+    M->>A: AuditRecord(method=task.complete, result=ok)
+```
+
+### 8.6 task.cancel
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as lead
+    participant M as MCP 工具面
+    participant S as 任务调度器
+    participant C as ACP 客户端
+    participant W as worker
+    participant K as 任务账本
+    participant A as 审计日志
+
+    L->>M: task.cancel(task_id, reason)
+    M->>S: cancel(task_id, reason)
+    S->>C: session/cancel
+    C->>W: 取消通知
+    S-->>M: Ack
+    M->>K: transition(task_id, cancelled)
+    K-->>M: TaskEvent(running -> cancelled)
+    M-->>L: Ack(ok=true)
+    M->>A: AuditRecord(method=task.cancel, result=ok)
+```
+
+### 8.7 peer.send
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as lead / worker
+    participant M as MCP 工具面
+    participant R as 注册表
+    participant K as 任务账本
+    participant A as 审计日志
+
+    W->>M: peer.send(PeerMessage)
+    M->>R: get(recipient)
+    R-->>M: AgentDescriptor(忙闲与任务)
+    M->>K: 写入收件箱(PeerMessage)
+    K-->>M: 入箱结果
+    M-->>W: PeerDelivery(delivered / queued / undeliverable)
+    M->>A: AuditRecord(method=peer.send, result=delivered)
+```
+
+### 8.8 peer.inbox
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as worker
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as 审计日志
+
+    W->>M: peer.inbox(InboxQuery)
+    M->>K: 查未读(recipient, since_seq)
+    K-->>M: 消息列表或空
+    alt 有消息
+        M-->>W: InboxPage(messages, next_seq, remaining)
+    else 无消息且 timeout_s > 0
+        M->>A: AuditRecord(kind=poll.register)
+        Note over M: 挂起，等 poll_wake 或超时
+        M-->>W: InboxPage(next_seq, remaining)
+    end
+```
+
+### 8.9 peer.reply
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as worker
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as 审计日志
+
+    W->>M: peer.reply(message_id, body)
+    M->>K: 校验原消息类型并标记已回复
+    K-->>M: Ack(ok=true)
+    M-->>W: Ack(ok=true)
+    M->>A: AuditRecord(method=peer.reply, result=ok)
+```
+
+### 8.10 ask.pending
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as lead
+    participant M as MCP 工具面
+    participant C as ACP 客户端
+    participant A as 审计日志
+
+    L->>M: ask.pending(task_id)
+    M->>C: 列待决策(PendingQuery)
+    C-->>M: PendingPage(questions)
+    M-->>L: ToolResultEnvelope(PendingPage)
+    M->>A: AuditRecord(method=ask.pending, result=ok)
+```
+
+### 8.11 ask.answer
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as lead
+    participant M as MCP 工具面
+    participant C as ACP 客户端
+    participant A as 审计日志
+
+    L->>M: ask.answer(DecisionAnswer)
+    M->>C: resolve(question_id, decision)
+    C-->>M: Ack(已回填等待方)
+    M-->>L: Ack(ok=true)
+    M->>A: AuditRecord(method=ask.answer, result=ok)
+```
+
+### 8.12 event.inbox
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as worker
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as 审计日志
+
+    W->>M: event.inbox(EventQuery)
+    M->>K: 取事件(since_seq, types)
+    K-->>M: 事件列表或空
+    alt 有事件
+        M-->>W: EventPage(events, next_seq, remaining)
+    else 无事件且 timeout_s > 0
+        M->>A: AuditRecord(kind=poll.register)
+        Note over M: 挂起，等 poll_wake 或超时
+        M-->>W: EventPage(next_seq, remaining)
+    end
+```
+
+### 8.13 event.list
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as worker
+    participant M as MCP 工具面
+    participant K as 任务账本
+    participant A as 审计日志
+
+    W->>M: event.list(EventQuery)
+    M->>K: 查事件(since_seq, limit)
+    K-->>M: EventPage(events, next_seq, remaining)
+    M-->>W: ToolResultEnvelope(EventPage)
+    M->>A: AuditRecord(method=event.list, result=ok)
+```
+
+
+## 9. 调用处理流程
 
 ```mermaid
 flowchart TD
@@ -561,14 +791,14 @@ flowchart TD
     O --> P["返回 structuredContent"]
 ```
 
-## 9. 未读计数与长轮询
+## 10. 未读计数与长轮询
 
 - 每个返回都读一次收件箱索引与事件游标，填入 `unread_peer` / `unread_event`；读的是计数，不搬消息体。
 - 长轮询登记 `PendingPoll` 后挂起，直到：匹配的新消息/事件到达、收到 `notifications/cancelled`、或 `deadline` 到点。
 - 唤醒只投递一次；返回后挂起项删除，调用方用 `next_seq` 续接。
 - 同一 Agent 挂起数上限 2，超限返回 `unavailable`；hub 重启时挂起表清空，调用方会收到传输层错误，需重连重发。
 
-## 10. 审计
+## 11. 审计
 
 每次 `tools/call` 写一条 `AuditRecord`：
 
@@ -588,7 +818,7 @@ flowchart TD
 
 审计写失败不阻塞调用，但会把看板标红并落 stderr 兜底文件（与 top design 的审计约束一致）。
 
-## 11. 测试要点
+## 12. 测试要点
 
 | 层次 | 用例 |
 | --- | --- |
@@ -598,7 +828,7 @@ flowchart TD
 | 异常 | 依赖不可用时返回 `unavailable` 而不是抛异常；hub 重启后长轮询返回传输层错误 |
 | 审计 | 每次调用恰好一条记录；`trace_id` 与内部调用一致；正文不出现在 `args` 里 |
 
-## 12. 未决问题
+## 13. 未决问题
 
 - `task.list` 对 worker 的强制过滤：忽略参数并在审计记 `args_changed`，还是直接 `denied`？当前取前者。
 - 幂等去重表的落点：内存（重启丢失）还是账本表（多一次写）？当前默认内存 + 24 小时过期。
