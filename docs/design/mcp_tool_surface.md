@@ -22,11 +22,11 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 
 ## 2. 设计结构
 
-输入来自 MCP 连接：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求，传输层收包后交给入口函数；工具清单是一张数据表（名称 → 处理器 + 允许的角色），供初始化、列工具与分派三处查询。所有处理器共用身份绑定、权限判定、幂等去重、参数校验、未读注入与审计六个函数，处理器之间不互相调用。
+数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求，传输层收到字节后交给入口函数。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，图画一次不重复。工具清单是一张数据表（名称 → 处理器 + 允许角色），供初始化、列工具与分派三处查询。
 
 ```mermaid
 flowchart LR
-    AGENT["Agent（lead / worker）<br/>经 MCP 发起调用"]
+    AGENT["Agent（lead / worker）<br/>发起调用并接收响应"]
     TRANS["MCP 传输层<br/>stdio / HTTP 127.0.0.1"]
 
     subgraph ENTRY["入口层"]
@@ -78,41 +78,57 @@ flowchart LR
     IDX["收件箱索引<br/>未读与游标"]
     ADLOG["审计日志<br/>记录留痕"]
 
-    AGENT -->|"tools/call 等请求"| TRANS
-    TRANS --> RECV
-    RECV --> INIT
-    RECV --> LIST
-    RECV --> CALL
-    RECV --> CANCEL
-    INIT --> SPECS
-    LIST --> SPECS
-    LIST --> ROLE
-    CALL --> BIND --> ROLE --> DEDUP --> VALID --> DISPATCH
-    SPECS --> DISPATCH
-    DISPATCH --> TOOLS
-    TOOLS --> UNREAD --> AUDIT --> ADLOG
-    UNREAD <--> IDX
+    AGENT --"tools/* 请求报文"--> TRANS
+    TRANS --"字节流"--> RECV
+    RECV --"InitializeRequest"--> INIT
+    RECV --"原始请求 + 连接"--> CALL
+    CALL --"连接 + 请求"--> BIND
+    RECV --"poll_id"--> CANCEL
+    SPECS --"清单版本"--> INIT
+    INIT --"InitializeResult"--> AGENT
 
-    T1 --> REG
-    T2 --> LED
-    T2 --> SCH
-    T3 --> LED
-    T4 --> LED
-    T5 --> LED
-    T6 --> SCH
-    T7 --> REG
-    T7 --> LED
-    T9 --> REG
-    T10 --> ACPC
-    T11 --> ACPC
-    T12 --> LED
-    T13 --> LED
-    T8 --> P1
-    T12 --> P1
-    P1 --> P2
-    CANCEL --> P3
-    P3 --> P2
-    P2 --> UNREAD
+    BIND --"ToolContext"--> LIST
+    LIST --"角色与能力过滤"--> SPECS
+    SPECS --"ToolSpec[]"--> LIST
+    LIST --"工具清单"--> AGENT
+
+    BIND --"ToolContext"--> ROLE
+    ROLE --"放行标记"--> DEDUP
+    DEDUP --"未命中，转校验"--> VALID
+    VALID --"规范化参数"--> DISPATCH
+    SPECS --"处理器引用"--> DISPATCH
+    DISPATCH --"分派"--> TOOLS
+    TOOLS --"处理器结果"--> UNREAD
+    UNREAD --"未读查询"--> IDX
+    IDX --"未读计数"--> UNREAD
+    UNREAD --"ToolResultEnvelope"--> AUDIT
+    AUDIT --"AuditRecord"--> ADLOG
+    UNREAD --"响应报文"--> AGENT
+
+    T1 --"AgentQuery"--> REG
+    REG --"AgentPage"--> T1
+    T2 --"TaskSpec"--> LED
+    T2 --"TaskSpec"--> SCH
+    T3 --"TaskId"--> LED
+    T4 --"TaskFilter"--> LED
+    T5 --"TaskResult"--> LED
+    T6 --"TaskId + reason"--> SCH
+    T7 --"recipient"--> REG
+    T7 --"PeerMessage"--> LED
+    T9 --"message_id"--> REG
+    T9 --"回复正文"--> LED
+    T10 --"TaskId"--> ACPC
+    ACPC --"PendingPage"--> T10
+    T11 --"DecisionAnswer"--> ACPC
+    T8 --"InboxQuery"--> LED
+    T8 --"PendingPoll"--> P1
+    T12 --"EventQuery"--> LED
+    T12 --"PendingPoll"--> P1
+    T13 --"EventQuery"--> LED
+    P1 --"挂起项"--> P2
+    CANCEL --"poll_id"--> P3
+    P3 --"取消信号"--> P2
+    P2 --"InboxPage / EventPage"--> UNREAD
 ```
 
 函数清单：
