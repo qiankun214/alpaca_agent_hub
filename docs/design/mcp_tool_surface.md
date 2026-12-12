@@ -20,7 +20,110 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 - **不推进任务状态机**：状态变化只有调度器与账本两个写入口；
 - **不做业务重试**：失败原样返回错误码，由调用方决定重试或改派。
 
-## 2. 依赖与调用方向
+## 2. 设计结构
+
+工具面由「一个入口 + 一条公共流水线 + 十三个工具处理器 + 一张挂起表」组成。所有处理器共用身份绑定、权限判定、幂等去重、参数校验、未读注入与审计六个函数，处理器之间不互相调用。
+
+```mermaid
+flowchart LR
+    subgraph ENTRY["入口层"]
+        INIT["initialize_handler()"]
+        LIST["list_tools(ctx)"]
+        CALL["handle_tools_call(ctx, name, args)"]
+        CANCEL["handle_cancel(poll_id)"]
+    end
+
+    subgraph PIPE["公共流水线"]
+        BIND["bind_context(conn)"]
+        ROLE["check_role(ctx, tool)"]
+        DEDUP["dedup_lookup(ctx, tool)"]
+        VALID["validate_args(tool, args)"]
+        UNREAD["inject_unread(result, ctx)"]
+        AUDIT["emit_audit(ctx, tool, ms)"]
+    end
+
+    subgraph TOOLS["工具处理器（13 个）"]
+        T1["agent_list"]
+        T2["task_assign"]
+        T3["task_status"]
+        T4["task_list"]
+        T5["task_complete"]
+        T6["task_cancel"]
+        T7["peer_send"]
+        T8["peer_inbox"]
+        T9["peer_reply"]
+        T10["ask_pending"]
+        T11["ask_answer"]
+        T12["event_inbox"]
+        T13["event_list"]
+    end
+
+    subgraph WAIT["挂起表"]
+        P1["poll_register(poll)"]
+        P2["poll_wake(kind, seq)"]
+        P3["poll_cancel(poll_id)"]
+    end
+
+    REG["注册表"]
+    LED["任务账本"]
+    SCH["任务调度器"]
+    ACPC["ACP 客户端（等待方）"]
+    ADLOG["审计日志"]
+
+    CALL --> BIND --> ROLE --> DEDUP --> VALID
+    VALID --> TOOLS
+    TOOLS --> UNREAD --> AUDIT
+    AUDIT --> ADLOG
+
+    T1 --> REG
+    T2 --> LED
+    T2 --> SCH
+    T3 --> LED
+    T4 --> LED
+    T5 --> LED
+    T6 --> SCH
+    T7 --> REG
+    T7 --> LED
+    T9 --> REG
+    T10 --> ACPC
+    T11 --> ACPC
+    T12 --> LED
+    T13 --> LED
+    T8 --> P1
+    T12 --> P1
+    P2 --> T8
+    P2 --> T12
+    CANCEL --> P3
+```
+
+函数清单：
+
+| 函数 | 作用 | 输入 | 输出 |
+| --- | --- | --- | --- |
+| `initialize_handler(req)` | 返回服务名、工具清单版本与能力声明 | `InitializeRequest` | `InitializeResult` |
+| `list_tools(ctx)` | 按角色过滤工具清单 | `ToolContext` | `ToolSpec[]` |
+| `handle_tools_call(ctx, name, args)` | 一次调用的总入口：解包、走流水线、分派到处理器 | 工具名 + 原始 JSON | `ToolResultEnvelope` |
+| `handle_cancel(poll_id)` | 处理 `notifications/cancelled` | `poll_id` | `Ack` |
+| `bind_context(conn)` | 建连接时绑定身份与角色，得到 `ToolContext` | MCP 连接 | `ToolContext` |
+| `check_role(ctx, tool)` | 按权限矩阵判定能否调用 | `ToolContext`、工具名 | `Ack`（越权为 `denied`） |
+| `dedup_lookup(ctx, tool)` | 查幂等去重表，命中即短路 | `ToolContext`、工具名 | 首次结果或 `None` |
+| `validate_args(tool, args)` | 结构、长度、边界、游标校验 | 工具名、原始参数 | 规范化参数，或 `invalid_argument` |
+| `dispatch_tool(name)` | 工具名到处理器的映射 | 工具名 | 处理器函数 |
+| `inject_unread(result, ctx)` | 填 `unread_peer` / `unread_event` 两个计数 | 结果、`ToolContext` | 补齐计数后的结果 |
+| `emit_audit(ctx, tool, ms)` | 写一条 `AuditRecord`（`layer=mcp`） | `ToolContext`、工具名、耗时 | 无（入队即返回） |
+| `poll_register(poll)` | 登记一个长轮询挂起项 | `PendingPoll` | `poll_id` |
+| `poll_wake(kind, seq)` | 新消息或新事件到达时唤醒匹配项 | 类型、序号 | 被唤醒的 `poll_id` 列表 |
+| `poll_cancel(poll_id)` | 取消挂起并让其返回空结果 | `poll_id` | `Ack` |
+| 十三个工具处理器 | 见第 7 节的工具规格 | 见各工具参数表 | `ToolResultEnvelope` |
+
+调用规则（设计约束）：
+
+- 处理器**只能**经注册表、任务账本、任务调度器、ACP 客户端改状态；不得互相调用，也不得直接读写数据库。
+- 所有返回必须经过 `inject_unread` 与 `emit_audit`，没有例外——包括失败与越权。
+- 处理器的参数只从 `validate_args` 的返回值取，禁止再读原始 JSON。
+- 长轮询处理器（`peer_inbox`、`event_inbox`）必须走 `poll_register`，不得自行 `sleep` 轮询。
+
+## 3. 依赖与调用方向
 
 | 依赖 | 用途 | 方向 |
 | --- | --- | --- |
@@ -30,12 +133,13 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 | 审计日志 | 每次调用写一条记录 | 入队即返回 |
 | 事件订阅表 | `event.inbox` 的挂起与唤醒 | 回调注册 |
 | 收件箱索引 | `peer.inbox` 的未读与游标 | 回调注册 |
+| ACP 客户端 | `ask.*` 的待决策挂起与答复回填 | 回调注册 |
 
 工具面自身不持有业务状态，只持有两类运行时结构：**挂起的长轮询**与**幂等去重表**。
 
-## 3. 运行时结构
+## 4. 运行时结构
 
-### 3.1 ToolContext
+### 4.1 ToolContext
 
 每次 `tools/call` 由传输层构造，贯穿一次调用；**不来自请求参数**，防止伪造身份。
 
@@ -48,14 +152,14 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 | `client_request_id` | `str \| None` | 调用方给的幂等键 | `None` |
 | `received_at` | `Timestamp` | 收到请求的时间，用于耗时统计 | 无 |
 
-### 3.2 AgentRole
+### 4.2 AgentRole
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `LEAD` | `str` | 主 Agent，可派活、取消、答复待决策 | `"lead"` |
 | `WORKER` | `str` | 执行 Agent，只能交结果、收发同侪消息、读事件 | `"worker"` |
 
-### 3.3 ToolResultEnvelope
+### 4.3 ToolResultEnvelope
 
 所有工具的返回都包在这一层里，MCP 侧放在 `structuredContent`。
 
@@ -68,7 +172,7 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 | `unread_event` | `int` | 调用者未取走的外部事件数 | `0` |
 | `hint` | `str \| None` | 给 Agent 的提示，如「暂无新消息，建议先做本地工作」 | `None` |
 
-### 3.4 PendingPoll
+### 4.4 PendingPoll
 
 长轮询挂起表的一行。
 
@@ -82,7 +186,7 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 | `deadline` | `Timestamp` | 到点返回空结果 | 无 |
 | `future` | `object` | 内部等待句柄，唤醒时填充 | 无 |
 
-### 3.5 IdempotencyKey
+### 4.5 IdempotencyKey
 
 去重表的一行，保留 24 小时。
 
@@ -95,9 +199,9 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 | `result` | `ToolResultEnvelope` | 首次结果，重复调用直接返回 | 无 |
 | `expires_at` | `Timestamp` | 过期时间，默认 24 小时后 | 无 |
 
-## 4. 协议层约定
+## 5. 协议层约定
 
-### 4.1 MCP 方法
+### 5.1 MCP 方法
 
 | 方法 | 用途 | 本组件的处理 |
 | --- | --- | --- |
@@ -106,13 +210,13 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 | `tools/call` | 调用工具 | 身份 → 权限 → 校验 → 幂等 → 执行 → 写审计 |
 | `notifications/cancelled` | 取消长轮询 | 按 `poll_id` 唤醒并返回 `timeout` |
 
-### 4.2 传输
+### 5.2 传输
 
 - 默认 stdio：每个 Agent 子进程一条连接，身份在建会话时绑定，连接断开即视为 Agent 离线。
 - 可选 Streamable HTTP：只绑 `127.0.0.1`，令牌从请求头取，映射到已注册的 Agent。
 - 同一 Agent 允许多条连接，但长轮询并发上限 2；超出返回 `unavailable` 并提示先取消旧请求。
 
-### 4.3 错误分层
+### 5.3 错误分层
 
 | 层 | 表现 | 例子 |
 | --- | --- | --- |
@@ -122,15 +226,15 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 
 规则：**结构不合法**才用 JSON-RPC 错；参数结构正确但业务不成立，一律走业务错，保证 Agent 能读到错误码。
 
-## 5. 身份与权限
+## 6. 身份与权限
 
-### 5.1 身份来源
+### 6.1 身份来源
 
 - 连接建立时由传输层绑定 `agent_id` 与 `role`，写入 `ToolContext`。
 - 请求参数里出现的 `actor`、`agent_id` 字段一律忽略并记审计（可能是伪造尝试）。
 - `trace_id` 可由调用方提供，缺省由工具面生成；写审计时两者都用同一个值。
 
-### 5.2 权限矩阵
+### 6.2 权限矩阵
 
 | 工具 | lead | worker | 说明 |
 | --- | --- | --- | --- |
@@ -150,11 +254,11 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 
 越权一律返回 `denied`，并在审计里标 `result=denied` 与目标工具名。
 
-## 6. 工具规格
+## 7. 工具规格
 
 每个工具给「参数表（名称/类型/功能/默认值）+ 返回 + 错误 + 幂等」。参数表沿用 top design 的字段表格式。
 
-### 6.1 agent.list
+### 7.1 agent.list
 
 列在册 Agent 与可拉起模板，供 lead 选人、worker 寻址。
 
@@ -167,7 +271,7 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 - 幂等：天然幂等，不入去重表。
 - 备注：结果不做缓存，注册表变化要立即可见。
 
-### 6.2 task.assign
+### 7.2 task.assign
 
 lead 点名派活。
 
@@ -184,7 +288,7 @@ lead 点名派活。
 - 幂等：按 `client_request_id` 去重；重复提交返回首次的 `TaskReceipt`。
 - 备注：`worker` 不在册不在这里报错——那是调度器派发时的 `not_found`/`conflict`，工具面只校验非空。
 
-### 6.3 task.status
+### 7.3 task.status
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -194,7 +298,7 @@ lead 点名派活。
 - 错误：`not_found`（任务不存在或不属于该 worker）。
 - 幂等：天然幂等。
 
-### 6.4 task.list
+### 7.4 task.list
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -206,7 +310,7 @@ lead 点名派活。
 - 错误：`invalid_argument`（`limit` 超界、状态值非法）。
 - 备注：worker 传别人的 `worker` 不报错，直接忽略并改成自己，审计里记一次 `args_changed`。
 
-### 6.5 task.complete
+### 7.5 task.complete
 
 worker 交结果。
 
@@ -222,7 +326,7 @@ worker 交结果。
 - 幂等：同一 `task_id` 重复提交返回首次结果，不重复推进状态机。
 - 备注：这是唯一的完成判定入口，轮次结束不触发。
 
-### 6.6 task.cancel
+### 7.6 task.cancel
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -233,7 +337,7 @@ worker 交结果。
 - 错误：`not_found`、`conflict`（已终态）。
 - 备注：取消会同时释放 worker 占用；正在执行的轮次由 ACP 客户端 `session/cancel` 中断，工具面不直接触达 worker。
 
-### 6.7 peer.send
+### 7.7 peer.send
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -247,7 +351,7 @@ worker 交结果。
 - 错误：`invalid_argument`（正文超长）、`not_found`（收件人不在册）、`conflict`（收件人不在该任务）。
 - 备注：`undeliverable` 是**业务结果而不是错误**，发送方据此决定转 lead 改派。
 
-### 6.8 peer.inbox
+### 7.8 peer.inbox
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -259,7 +363,7 @@ worker 交结果。
 - 错误：`timeout` 由返回值表达（`events` 为空），不走错误码；`invalid_argument`（`timeout_s` 越界被夹到边界并写审计）。
 - 备注：挂起期间收到 `notifications/cancelled` 立即返回空页；连续空轮询超过 5 次时 `hint` 提示先做本地工作。
 
-### 6.9 peer.reply
+### 7.9 peer.reply
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -270,7 +374,7 @@ worker 交结果。
 - 错误：`not_found`、`conflict`（该消息不是 `request` 或已被回复）。
 - 幂等：同一 `(message_id, body)` 重复调用返回成功，不重复投递。
 
-### 6.10 ask.pending
+### 7.10 ask.pending
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -279,7 +383,7 @@ worker 交结果。
 - 返回：`PendingPage`（含 `remaining_s`）。
 - 错误：`invalid_argument`。
 
-### 6.11 ask.answer
+### 7.11 ask.answer
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -292,7 +396,7 @@ worker 交结果。
 - 幂等：同一 `question_id` 重复调用返回首次结果。
 - 备注：工具面只把答复交给 ACP 客户端的等待方，不自行翻译成 ACP 选项（那是 ACP 客户端的职责）。
 
-### 6.12 event.inbox
+### 7.12 event.inbox
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -305,7 +409,7 @@ worker 交结果。
 - 错误：`invalid_argument`（类型值非法）。
 - 备注：与 `peer.inbox` 共用挂起表但 `kind` 不同，唤醒时按类型过滤。
 
-### 6.13 event.list
+### 7.13 event.list
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -317,7 +421,7 @@ worker 交结果。
 - 返回：`EventPage`。
 - 备注：`event.list` 不等待，`event.inbox` 才长轮询。
 
-## 7. 调用处理流程
+## 8. 调用处理流程
 
 ```mermaid
 flowchart TD
@@ -342,14 +446,14 @@ flowchart TD
     O --> P["返回 structuredContent"]
 ```
 
-## 8. 未读计数与长轮询
+## 9. 未读计数与长轮询
 
 - 每个返回都读一次收件箱索引与事件游标，填入 `unread_peer` / `unread_event`；读的是计数，不搬消息体。
 - 长轮询登记 `PendingPoll` 后挂起，直到：匹配的新消息/事件到达、收到 `notifications/cancelled`、或 `deadline` 到点。
 - 唤醒只投递一次；返回后挂起项删除，调用方用 `next_seq` 续接。
 - 同一 Agent 挂起数上限 2，超限返回 `unavailable`；hub 重启时挂起表清空，调用方会收到传输层错误，需重连重发。
 
-## 9. 审计
+## 10. 审计
 
 每次 `tools/call` 写一条 `AuditRecord`：
 
@@ -369,7 +473,7 @@ flowchart TD
 
 审计写失败不阻塞调用，但会把看板标红并落 stderr 兜底文件（与 top design 的审计约束一致）。
 
-## 10. 测试要点
+## 11. 测试要点
 
 | 层次 | 用例 |
 | --- | --- |
@@ -379,7 +483,7 @@ flowchart TD
 | 异常 | 依赖不可用时返回 `unavailable` 而不是抛异常；hub 重启后长轮询返回传输层错误 |
 | 审计 | 每次调用恰好一条记录；`trace_id` 与内部调用一致；正文不出现在 `args` 里 |
 
-## 11. 未决问题
+## 12. 未决问题
 
 - `task.list` 对 worker 的强制过滤：忽略参数并在审计记 `args_changed`，还是直接 `denied`？当前取前者。
 - 幂等去重表的落点：内存（重启丢失）还是账本表（多一次写）？当前默认内存 + 24 小时过期。
