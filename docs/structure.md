@@ -110,13 +110,15 @@ sequenceDiagram
 
     U->>L: 需求与验收标准
     L->>H: MCP task.assign(goal, acceptance, deadline)
+    H-->>L: 任务号与 queued（立即返回，不等执行）
+    Note over L: 不等待结果，可立刻派下一个任务
     H->>H: 选 worker、建任务、入队、落库
     H->>W: ACP session/prompt
     W-->>H: ACP session/update（进度）
-    H-->>L: ACP 推送进度
+    H-->>L: 进度进 lead 收件箱（lead 空闲时才 ACP 推送）
     W->>H: MCP task.complete(task_id, summary, refs)
     H->>H: 任务置 done、写审计
-    H-->>L: ACP 推送结果
+    H-->>L: 结果进 lead 收件箱
     L-->>U: 验收与汇总答复
 ```
 
@@ -139,6 +141,8 @@ stateDiagram-v2
 
 调度规则：
 
+- 派活异步：`task.assign` 只做校验、建任务与入队，立即返回任务号，不等 worker 跑完；lead 可以在同一轮里连派多个任务，再返回去汇总。
+- 结果回传同样不阻塞：worker 交结果时 lead 可能正在轮次中，hub 不打断它，结果先进 lead 的收件箱；lead 空闲时 hub 直接 ACP 推送，运行中则等它下次调工具时随结果附带。
 - 选人顺序：能力标签匹配 → 空闲优先 → 负载更低者；没有匹配就排队等，不硬塞。
 - 每个 worker 同一时刻只持有一个任务；占用信息由注册表维护，任务结束才释放。
 - 超时与重试：达到截止时间先 `cancel`，按策略重试一次；仍失败则任务置 `failed` 并通知 lead 改派。
@@ -153,7 +157,7 @@ stateDiagram-v2
 | 工具 | 调用方 | 参数 | 返回与副作用 |
 | --- | --- | --- | --- |
 | `agent.list` | lead / worker | `capability`（可选） | 在册 Agent 的能力、忙闲、当前任务号，供选人与寻址 |
-| `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（可选） | 建任务入队；不给 `worker` 时由调度器选人；返回任务号与状态 |
+| `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（可选） | 建任务入队；不给 `worker` 时由调度器选人；立即返回任务号与 `queued`，不阻塞等结果 |
 | `task.status` | lead / worker | `task_id` | 任务状态机当前值、最近事件、占用者 |
 | `task.list` | lead | `state`、`worker`、`limit` | 任务清单，用于盘点在飞与积压 |
 | `task.complete` | worker | `task_id`、`summary`、`refs` | 任务置 `done`，结果推给 lead，写审计；重复调用幂等 |
