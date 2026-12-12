@@ -21,6 +21,7 @@ hub 只做三件事：**派活**（按能力与忙闲分配任务）、**记账*
 flowchart LR
     U["用户"]
     L["lead 主 Agent"]
+    C["配置 agents.toml"]
 
     subgraph HUB["hub 进程（alpaca_agent_hub）"]
         direction TB
@@ -37,16 +38,21 @@ flowchart LR
 
     U -->|"需求"| L
     L -->|"task.* / peer.*"| MCP
-    MCP --> SCHED
-    SCHED <--> REG
-    SCHED --> ACPC
-    PMGR --> ACPC
-    SCHED --> LEDGER
+    C -->|"启动参数"| PMGR
+    MCP -->|"派活"| SCHED
+    MCP -->|"agent.list"| REG
+    MCP -->|"task 快照"| LEDGER
+    SCHED <-->|"选人与占用"| REG
+    SCHED <-->|"任务事件"| LEDGER
+    SCHED -->|"派活指令"| ACPC
+    SCHED -->|"启停与重启"| PMGR
+    ACPC -->|"轮次异常"| SCHED
+    PMGR -->|"在线状态"| REG
+    PMGR -->|"stdio 连接"| ACPC
     ACPC -->|"session/prompt"| W1
     ACPC -->|"session/prompt"| W2
     W1 -->|"session/update"| ACPC
-    W1 -->|"task.complete"| MCP
-    W1 -->|"peer.send"| MCP
+    W1 -->|"task.complete / peer.send"| MCP
     W2 -->|"peer.inbox"| MCP
     ACPC -->|"进度与结果"| L
     L -->|"答复"| U
@@ -56,12 +62,12 @@ flowchart LR
 
 - **用户**：根据收到的答复与进度提出需求、给验收意见，输出新的要求或验收结论。
 - **lead 主 Agent**：根据用户需求与 hub 推回的进度，把需求拆成子任务、定验收标准、用 `task.*` 派发与跟踪、必要时用 `peer.*` 追问某个 worker，输出面向用户的汇总答复。
-- **MCP 工具面**：根据 Agent 的工具调用校验身份与参数，翻译成入队、查询、收件箱读写、交结果等动作，输出任务快照或投递回执。
-- **任务调度器**：根据新任务与注册表里的能力、忙闲，选人、排队、超时重试与改派，输出派活指令并推进任务状态机。
-- **注册表**：根据进程启停、心跳与任务占用，维护每个 Agent 的身份、能力与忙闲，输出选人可用的快照。
-- **ACP 客户端**：根据派活指令在已有连接上建会话、发 `session/prompt`、收 `session/update`，输出归一化后的进度事件与轮次结果。
-- **进程管理**：根据配置里的 Agent 定义拉起子进程并监管退出，输出可供 ACP 客户端使用的标准输入输出连接。
-- **任务账本**：根据任务、消息与事件变更写 SQLite 并留审计，输出重启后可恢复的历史。
+- **MCP 工具面**：根据 Agent 的工具调用校验身份与参数，翻译成入队、查询（成员问注册表、任务问账本）、收件箱读写、交结果等动作，输出任务快照或投递回执。
+- **任务调度器**：根据新任务、注册表的能力与忙闲、账本里的在飞任务、ACP 客户端报回的轮次异常，选人、排队、超时重试与改派，输出派活与启停指令并推进任务状态机。
+- **注册表**：根据进程管理报来的启停、心跳与调度器写回的占用，维护每个 Agent 的身份、能力与忙闲，输出选人可用的快照。
+- **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，向 lead 推归一化后的进度与结果。
+- **进程管理**：根据配置里的 Agent 定义与调度器的启停、重启指令拉起子进程并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
+- **任务账本**：根据调度器写入的任务、消息与事件变更落 SQLite 并留审计，输出重启后供调度器恢复的历史。
 - **worker**：根据下发的任务在自己的工作目录执行工具链，用 `peer.*` 与其他 worker 交换信息，流式汇报进度并用 `task.complete` 交结果。
 
 一个框只做一件事，所以不是一句话能说清的都被拆开了：hub 里的 MCP 工具面、调度器、注册表、ACP 客户端、进程管理、任务账本各占一个框，而不是笼统画一个「hub」。
