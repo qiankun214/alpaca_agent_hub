@@ -208,23 +208,29 @@ flowchart TB
 
 ## 3. 各工具的调用时序
 
-下面按工具逐个画执行时序。**公共流水线（收包、身份绑定、权限、幂等、参数校验、未读注入）在每张图里相同，已省略**，从处理器开始画；完整链路见第 9 节的处理流程图。每张图最后一步都是写审计。
+下面按工具逐个画一次调用的函数调用链。参与者与第 2 节设计结构图一致：`receive_call` 收包，`公共流水线` 代表 `bind_context` / `check_role` / `dedup_lookup` / `validate_args` / `inject_unread` / `emit_audit` 六个函数，`dispatch_tool` 把请求交给具体处理器，处理器再调依赖部件。**箭头标签写「数据类型 + 数据」**，例如 `TaskSpec`、`TaskReceipt`、`AgentPage`；错误分支见第 9 节的处理流程图。
 
 ### 3.1 agent.list
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant L as lead / worker
-    participant M as MCP 工具面
-    participant R as 注册表
+    participant C as lead / worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as agent_list
+    participant G as 注册表
     participant A as 审计日志
 
-    L->>M: agent.list(AgentQuery)
-    M->>R: page(AgentQuery)
-    R-->>M: AgentPage(agents, templates)
-    M-->>L: ToolResultEnvelope(AgentPage, unread_peer, unread_event)
-    M->>A: AuditRecord(method=agent.list, result=ok)
+    C->>R: 请求 agent.list，参数 AgentQuery
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(AgentQuery)
+    P->>T: dispatch_tool → agent_list(AgentQuery)
+    T->>G: page(AgentQuery)
+    G-->>T: AgentPage
+    T-->>P: AgentPage
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(AgentPage, unread_peer, unread_event)
 ```
 
 ### 3.2 task.assign
@@ -232,19 +238,25 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant L as lead
-    participant M as MCP 工具面
+    participant C as lead
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as task_assign
     participant K as 任务账本
     participant S as 任务调度器
     participant A as 审计日志
 
-    L->>M: task.assign(TaskSpec)
-    M->>K: create_task(TaskSpec)
-    K-->>M: Task(task_id, queued)
-    M->>S: submit(TaskSpec)
-    S-->>M: TaskReceipt
-    M-->>L: TaskReceipt(task_id, queued)
-    M->>A: AuditRecord(method=task.assign, result=ok)
+    C->>R: 请求 task.assign，参数 TaskSpec
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(TaskSpec)
+    P->>T: dispatch_tool → task_assign(TaskSpec)
+    T->>K: create_task(TaskSpec)
+    K-->>T: Task(queued)
+    T->>S: submit(TaskSpec)
+    S-->>T: TaskReceipt
+    T-->>P: TaskReceipt
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(TaskReceipt)
 ```
 
 ### 3.3 task.status
@@ -252,16 +264,22 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant L as lead / worker
-    participant M as MCP 工具面
+    participant C as lead / worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as task_status
     participant K as 任务账本
     participant A as 审计日志
 
-    L->>M: task.status(task_id, since_seq, limit)
-    M->>K: task(task_id) + events + progress
-    K-->>M: TaskView(task, last_events, progress, next_seq)
-    M-->>L: ToolResultEnvelope(TaskView)
-    M->>A: AuditRecord(method=task.status, result=ok)
+    C->>R: 请求 task.status，参数 TaskId
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(TaskId)
+    P->>T: dispatch_tool → task_status(TaskId)
+    T->>K: task(TaskId) + events(TaskId)
+    K-->>T: TaskView
+    T-->>P: TaskView
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(TaskView)
 ```
 
 ### 3.4 task.list
@@ -269,16 +287,22 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant L as lead / worker
-    participant M as MCP 工具面
+    participant C as lead / worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as task_list
     participant K as 任务账本
     participant A as 审计日志
 
-    L->>M: task.list(TaskFilter)
-    M->>K: page(TaskFilter)
-    K-->>M: TaskListPage(tasks, next_cursor)
-    M-->>L: ToolResultEnvelope(TaskListPage)
-    M->>A: AuditRecord(method=task.list, result=ok)
+    C->>R: 请求 task.list，参数 TaskFilter
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(TaskFilter)
+    P->>T: dispatch_tool → task_list(TaskFilter)
+    T->>K: page(TaskFilter)
+    K-->>T: TaskListPage
+    T-->>P: TaskListPage
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(TaskListPage)
 ```
 
 ### 3.5 task.complete
@@ -286,16 +310,22 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as worker
-    participant M as MCP 工具面
+    participant C as worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as task_complete
     participant K as 任务账本
     participant A as 审计日志
 
-    W->>M: task.complete(TaskResult)
-    M->>K: attach_result(TaskResult)
-    K-->>M: TaskEvent(running -> done)
-    M-->>W: Ack(ok=true)
-    M->>A: AuditRecord(method=task.complete, result=ok)
+    C->>R: 请求 task.complete，参数 TaskResult
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(TaskResult)
+    P->>T: dispatch_tool → task_complete(TaskResult)
+    T->>K: attach_result(TaskResult)
+    K-->>T: TaskEvent(running → done)
+    T-->>P: Ack
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(Ack)
 ```
 
 ### 3.6 task.cancel
@@ -303,23 +333,28 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant L as lead
-    participant M as MCP 工具面
+    participant C as lead
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as task_cancel
     participant S as 任务调度器
-    participant C as ACP 客户端
-    participant W as worker
+    participant G as ACP 客户端
     participant K as 任务账本
     participant A as 审计日志
 
-    L->>M: task.cancel(task_id, reason)
-    M->>S: cancel(task_id, reason)
-    S->>C: session/cancel
-    C->>W: 取消通知
-    S-->>M: Ack
-    M->>K: transition(task_id, cancelled)
-    K-->>M: TaskEvent(running -> cancelled)
-    M-->>L: Ack(ok=true)
-    M->>A: AuditRecord(method=task.cancel, result=ok)
+    C->>R: 请求 task.cancel，参数 TaskId + reason
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(TaskId)
+    P->>T: dispatch_tool → task_cancel(TaskId, reason)
+    T->>S: cancel(TaskId, reason)
+    S->>G: session/cancel(SessionId)
+    G-->>S: Ack
+    S-->>T: Ack
+    T->>K: transition(cancelled)
+    K-->>T: TaskEvent(running → cancelled)
+    T-->>P: Ack
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(Ack)
 ```
 
 ### 3.7 peer.send
@@ -327,19 +362,25 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as lead / worker
-    participant M as MCP 工具面
-    participant R as 注册表
+    participant C as lead / worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as peer_send
+    participant G as 注册表
     participant K as 任务账本
     participant A as 审计日志
 
-    W->>M: peer.send(PeerMessage)
-    M->>R: get(recipient)
-    R-->>M: AgentDescriptor(忙闲与任务)
-    M->>K: 写入收件箱(PeerMessage)
-    K-->>M: 入箱结果
-    M-->>W: PeerDelivery(delivered / queued / undeliverable)
-    M->>A: AuditRecord(method=peer.send, result=delivered)
+    C->>R: 请求 peer.send，参数 PeerMessage
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(PeerMessage)
+    P->>T: dispatch_tool → peer_send(PeerMessage)
+    T->>G: get(recipient)
+    G-->>T: AgentDescriptor
+    T->>K: 写入收件箱(PeerMessage)
+    K-->>T: PeerDelivery
+    T-->>P: PeerDelivery
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(PeerDelivery)
 ```
 
 ### 3.8 peer.inbox
@@ -347,21 +388,29 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as worker
-    participant M as MCP 工具面
+    participant C as worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as peer_inbox
     participant K as 任务账本
+    participant W as 挂起表
     participant A as 审计日志
 
-    W->>M: peer.inbox(InboxQuery)
-    M->>K: 查未读(recipient, since_seq)
-    K-->>M: 消息列表或空
+    C->>R: 请求 peer.inbox，参数 InboxQuery
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(InboxQuery)
+    P->>T: dispatch_tool → peer_inbox(InboxQuery)
+    T->>K: 未读(recipient, since_seq)
+    K-->>T: 消息列表或空
     alt 有消息
-        M-->>W: InboxPage(messages, next_seq, remaining)
+        T-->>P: InboxPage
     else 无消息且 timeout_s > 0
-        M->>A: AuditRecord(kind=poll.register)
-        Note over M: 挂起，等 poll_wake 或超时
-        M-->>W: InboxPage(next_seq, remaining)
+        T->>W: poll_register(PendingPoll)
+        W-->>T: 唤醒或超时
+        T-->>P: InboxPage
     end
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(InboxPage)
 ```
 
 ### 3.9 peer.reply
@@ -369,16 +418,22 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as worker
-    participant M as MCP 工具面
+    participant C as worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as peer_reply
     participant K as 任务账本
     participant A as 审计日志
 
-    W->>M: peer.reply(message_id, body)
-    M->>K: 校验原消息类型并标记已回复
-    K-->>M: Ack(ok=true)
-    M-->>W: Ack(ok=true)
-    M->>A: AuditRecord(method=peer.reply, result=ok)
+    C->>R: 请求 peer.reply，参数 MessageId + body
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(MessageId)
+    P->>T: dispatch_tool → peer_reply(MessageId, body)
+    T->>K: 校验原消息并标记已回复
+    K-->>T: Ack
+    T-->>P: Ack
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(Ack)
 ```
 
 ### 3.10 ask.pending
@@ -386,16 +441,22 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant L as lead
-    participant M as MCP 工具面
-    participant C as ACP 客户端
+    participant C as lead
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as ask_pending
+    participant G as ACP 客户端
     participant A as 审计日志
 
-    L->>M: ask.pending(task_id)
-    M->>C: 列待决策(PendingQuery)
-    C-->>M: PendingPage(questions)
-    M-->>L: ToolResultEnvelope(PendingPage)
-    M->>A: AuditRecord(method=ask.pending, result=ok)
+    C->>R: 请求 ask.pending，参数 TaskId
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(TaskId)
+    P->>T: dispatch_tool → ask_pending(TaskId)
+    T->>G: 列待决策(PendingQuery)
+    G-->>T: PendingPage
+    T-->>P: PendingPage
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(PendingPage)
 ```
 
 ### 3.11 ask.answer
@@ -403,16 +464,22 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant L as lead
-    participant M as MCP 工具面
-    participant C as ACP 客户端
+    participant C as lead
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as ask_answer
+    participant G as ACP 客户端
     participant A as 审计日志
 
-    L->>M: ask.answer(DecisionAnswer)
-    M->>C: resolve(question_id, decision)
-    C-->>M: Ack(已回填等待方)
-    M-->>L: Ack(ok=true)
-    M->>A: AuditRecord(method=ask.answer, result=ok)
+    C->>R: 请求 ask.answer，参数 DecisionAnswer
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(DecisionAnswer)
+    P->>T: dispatch_tool → ask_answer(DecisionAnswer)
+    T->>G: resolve(QuestionId, PermissionDecision)
+    G-->>T: Ack
+    T-->>P: Ack
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(Ack)
 ```
 
 ### 3.12 event.inbox
@@ -420,21 +487,29 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as worker
-    participant M as MCP 工具面
+    participant C as worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as event_inbox
     participant K as 任务账本
+    participant W as 挂起表
     participant A as 审计日志
 
-    W->>M: event.inbox(EventQuery)
-    M->>K: 取事件(since_seq, types)
-    K-->>M: 事件列表或空
+    C->>R: 请求 event.inbox，参数 EventQuery
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(EventQuery)
+    P->>T: dispatch_tool → event_inbox(EventQuery)
+    T->>K: 取事件(since_seq, types)
+    K-->>T: 事件列表或空
     alt 有事件
-        M-->>W: EventPage(events, next_seq, remaining)
+        T-->>P: EventPage
     else 无事件且 timeout_s > 0
-        M->>A: AuditRecord(kind=poll.register)
-        Note over M: 挂起，等 poll_wake 或超时
-        M-->>W: EventPage(next_seq, remaining)
+        T->>W: poll_register(PendingPoll)
+        W-->>T: 唤醒或超时
+        T-->>P: EventPage
     end
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(EventPage)
 ```
 
 ### 3.13 event.list
@@ -442,16 +517,22 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as worker
-    participant M as MCP 工具面
+    participant C as worker
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as event_list
     participant K as 任务账本
     participant A as 审计日志
 
-    W->>M: event.list(EventQuery)
-    M->>K: 查事件(since_seq, limit)
-    K-->>M: EventPage(events, next_seq, remaining)
-    M-->>W: ToolResultEnvelope(EventPage)
-    M->>A: AuditRecord(method=event.list, result=ok)
+    C->>R: 请求 event.list，参数 EventQuery
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(EventQuery)
+    P->>T: dispatch_tool → event_list(EventQuery)
+    T->>K: 查事件(since_seq, limit)
+    K-->>T: EventPage
+    T-->>P: EventPage
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(EventPage)
 ```
 
 ### 3.14 task.progress
@@ -459,16 +540,22 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant L as lead
-    participant M as MCP 工具面
+    participant C as lead
+    participant R as receive_call
+    participant P as 公共流水线
+    participant T as task_progress
     participant K as 任务账本
     participant A as 审计日志
 
-    L->>M: task.progress(task_id, since_seq, limit)
-    M->>K: progress(task_id, since_seq, limit)
-    K-->>M: ProgressEvent 列表 + next_seq + task_state
-    M-->>L: ToolResultEnvelope(TaskProgressPage)
-    M->>A: AuditRecord(method=task.progress, result=ok)
+    C->>R: 请求 task.progress，参数 TaskId + since_seq
+    R->>P: bind_context(conn) → ToolContext
+    P->>P: check_role 放行 · dedup_lookup 未命中 · validate_args(TaskId, since_seq)
+    P->>T: dispatch_tool → task_progress(TaskId, since_seq, limit)
+    T->>K: progress(TaskId, since_seq, limit)
+    K-->>T: TaskProgressPage
+    T-->>P: TaskProgressPage
+    P->>A: emit_audit(AuditRecord)
+    P-->>C: ToolResultEnvelope(TaskProgressPage)
 ```
 
 ## 4. 依赖与调用方向
