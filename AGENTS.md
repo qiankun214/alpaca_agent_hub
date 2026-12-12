@@ -53,7 +53,8 @@ make run                        # 启动 hub
 - `main` 只放发布版本，`dev` 是集成分支；两者都**禁止直接提交**，也禁止在本地把它们互相合并。
 - 新功能从 `dev` 切 `feature/<短描述>` 或 `fix/<短描述>`；每个 Agent 会话单独开 worktree：`git worktree add .worktrees/<分支名> -b <分支名> origin/dev`。
 - 功能完成后 push 分支，在 Gitea 上向 `dev` 提 MR（Merge Request，合并请求），由维护者审阅合并。
+- 提 MR 用 `uv run python scripts/gitea_mr.py create <分支> --base dev`；令牌只放仓库根 `.env` 的 `GITEA_TOKEN`。
 - 只有 `dev` 能向 `main` 提 MR 发布，`main` 不接受其它来源的合并。
 - 提交信息中文，首行写改了什么、正文补为什么；提交前 `make check` 通过。
 - **不 force push**，不改写已推送历史，不删远端分支。
-- 助手只改工作区；用户明确要求时才建分支、提交、push 与提 MR。
+- 助手可自行判断建分支、提交、push 与提 MR；合并一律由维护者在 Gitea 上操作。
