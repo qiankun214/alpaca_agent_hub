@@ -206,6 +206,14 @@ flowchart TB
 - 长轮询处理器（`peer_inbox`、`event_inbox`）必须走 `poll_register`，不得自行 `sleep` 轮询。
 - 所有请求必须先经 `receive_call`，不允许任何函数绕过传输层直接调用处理器；`dispatch_tool` 只能从 `SPECS` 表取处理器，不在代码里写分支。
 
+### 幂等去重（dedup_lookup）解决什么
+
+- **场景**：Agent 或 MCP 客户端遇到超时、断线、上层重试时，会重发同一个 `tools/call`。写类工具照单执行会出问题——重复建任务、重复交结果、重复发消息、重复答复决策。
+- **做法**：调用方在请求头带 `client_request_id`；`dedup_lookup` 用 `(actor, tool, client_request_id)` 查 24 小时去重表。命中就把首次的 `ToolResultEnvelope` 原样返回，不再进处理器、不重复改状态。
+- **范围**：只对写类工具有意义（`task.assign`、`task.complete`、`task.cancel`、`peer.send`、`peer.reply`、`ask.answer`）；`agent.list`、`task.status`、`task.list`、`task.progress`、`event.*` 天然可重复调用，命中也不短路。
+- **不带键**：按「不去重」处理，重复执行；调用方要幂等就自己带键。
+- **代价**：去重表放内存会随重启丢失，放账本则每次调用多一次写；落点见第 12 节未决问题。
+
 ## 3. 各工具的调用时序
 
 画图与说明的规则：
