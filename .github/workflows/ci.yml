@@ -1,0 +1,21 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      # 海外 runner 直连官方源；国内机器请用 scripts/bootstrap_env.sh
+      - run: uv sync --all-extras
+        env:
+          UV_DEFAULT_INDEX: https://pypi.org/simple
+      - run: uv run ruff check src tests
+      - run: uv run ruff format --check src tests
+      - run: uv run pytest -m "not integration"

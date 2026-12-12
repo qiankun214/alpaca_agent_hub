@@ -1,0 +1,30 @@
+# 复制为 configs/agents.toml 后按本机实际安装情况修改；agents.toml 不入库。
+# 这里只描述"怎么启动"，不放密钥——密钥走 .env 里的环境变量。
+
+[hub]
+host = "127.0.0.1"
+# MCP 只在用 Streamable HTTP 传输时监听端口；纯 stdio 时该端口不会被占用
+mcp_port = 7341
+# 校验 MCP 请求的令牌所在环境变量名
+token_env = "AGENT_HUB_TOKEN"
+
+# 主 Agent：接用户任务、拆解、派给 worker。必须恰好一个 role = "lead"。
+[agents.main]
+adapter = "dsh"
+command = "npx"
+args = ["-y", "@deepseek-ai/dsh-acp"]
+role = "lead"
+env = { DSH_ACP_LOG_LEVEL = "info" }
+
+# worker：各自独立进程、独立凭据，接到的任务以 MCP 工具结果回报。
+[agents.claude-worker]
+adapter = "claude"
+command = "npx"
+args = ["-y", "@agentclientprotocol/claude-agent-acp"]
+env = { ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY}" }
+
+[agents.codex-worker]
+adapter = "codex"
+command = "npx"
+args = ["-y", "@agentclientprotocol/codex-acp"]
+env = { OPENAI_API_KEY = "${OPENAI_API_KEY}" }
