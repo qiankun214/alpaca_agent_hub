@@ -43,12 +43,12 @@ flowchart LR
     U -->|"需求"| L
     L -->|"task.* / peer.*"| MCP
     C -->|"启动参数"| PMGR
-    C -->|"导出路径与频率"| EXP
-    REG -->|"Agent 快照"| EXP
-    LEDGER -->|"任务事件"| EXP
-    EXP -->|"原子写"| FILES
-    FILES -->|"加载 state.js"| BROW
-    FILES -->|"读取 state.json"| DESK
+    C -.->|"导出路径与频率"| EXP
+    REG -.->|"Agent 快照"| EXP
+    LEDGER -.->|"任务事件"| EXP
+    EXP -.->|"原子写"| FILES
+    FILES -.->|"加载 state.js"| BROW
+    FILES -.->|"读取 state.json"| DESK
     MCP -->|"派活"| SCHED
     MCP -->|"agent.list"| REG
     MCP -->|"task 快照"| LEDGER
@@ -66,9 +66,6 @@ flowchart LR
     W2 -->|"peer.inbox"| MCP
     ACPC -->|"进度与结果"| L
     L -->|"答复"| U
-
-    classDef optional stroke-dasharray: 6 4,stroke:#8a8a8a,color:#555
-    class EXP,FILES,BROW,DESK optional
 ```
 
 ### 每个框在做什么
@@ -136,7 +133,7 @@ sequenceDiagram
     L-->>U: 验收与汇总答复
 ```
 
-图中的虚线部分是看板链路（`看板导出` → `状态目录` → 浏览器页 / 桌面窗口）：可选的旁路，关掉不影响派活与交结果；实线是主链路。
+图中的虚线连接是看板链路（`看板导出` → `状态目录` → 浏览器页 / 桌面窗口）：可选的旁路，关掉不影响派活与交结果；实线是主链路。
 
 关键判定：**任务是否完成以 `task.complete` 为准，不以轮次结束为准**。轮次结束只说明 worker 停下来等指令，任务仍是 `running`；超时则由调度器 `cancel` 后改派。
 
