@@ -22,11 +22,15 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 
 ## 2. 设计结构
 
-工具面由「一个入口 + 一条公共流水线 + 十三个工具处理器 + 一张挂起表」组成。所有处理器共用身份绑定、权限判定、幂等去重、参数校验、未读注入与审计六个函数，处理器之间不互相调用。
+输入来自 MCP 连接：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求，传输层收包后交给入口函数；工具清单是一张数据表（名称 → 处理器 + 允许的角色），供初始化、列工具与分派三处查询。所有处理器共用身份绑定、权限判定、幂等去重、参数校验、未读注入与审计六个函数，处理器之间不互相调用。
 
 ```mermaid
 flowchart LR
+    AGENT["Agent（lead / worker）<br/>经 MCP 发起调用"]
+    TRANS["MCP 传输层<br/>stdio / HTTP 127.0.0.1"]
+
     subgraph ENTRY["入口层"]
+        RECV["receive_call(conn)<br/>收包与解析"]
         INIT["initialize_handler()<br/>握手与能力声明"]
         LIST["list_tools(ctx)<br/>按角色列工具"]
         CALL["handle_tools_call(ctx, name, args)<br/>一次调用的总入口"]
@@ -38,9 +42,12 @@ flowchart LR
         ROLE["check_role(ctx, tool)<br/>权限判定"]
         DEDUP["dedup_lookup(ctx, tool)<br/>幂等查重"]
         VALID["validate_args(tool, args)<br/>参数与边界校验"]
+        DISPATCH["dispatch_tool(name)<br/>按名称选处理器"]
         UNREAD["inject_unread(result, ctx)<br/>填未读计数"]
         AUDIT["emit_audit(ctx, tool, ms)<br/>写审计记录"]
     end
+
+    SPECS["工具清单（数据）<br/>名称 → 处理器与角色"]
 
     subgraph TOOLS["工具处理器（13 个）"]
         T1["agent_list<br/>列在册与模板"]
@@ -68,12 +75,23 @@ flowchart LR
     LED["任务账本<br/>任务与事件"]
     SCH["任务调度器<br/>派发与取消"]
     ACPC["ACP 客户端<br/>待决策挂起"]
+    IDX["收件箱索引<br/>未读与游标"]
     ADLOG["审计日志<br/>记录留痕"]
 
-    CALL --> BIND --> ROLE --> DEDUP --> VALID
-    VALID --> TOOLS
-    TOOLS --> UNREAD --> AUDIT
-    AUDIT --> ADLOG
+    AGENT -->|"tools/call 等请求"| TRANS
+    TRANS --> RECV
+    RECV --> INIT
+    RECV --> LIST
+    RECV --> CALL
+    RECV --> CANCEL
+    INIT --> SPECS
+    LIST --> SPECS
+    LIST --> ROLE
+    CALL --> BIND --> ROLE --> DEDUP --> VALID --> DISPATCH
+    SPECS --> DISPATCH
+    DISPATCH --> TOOLS
+    TOOLS --> UNREAD --> AUDIT --> ADLOG
+    UNREAD <--> IDX
 
     T1 --> REG
     T2 --> LED
@@ -91,15 +109,17 @@ flowchart LR
     T13 --> LED
     T8 --> P1
     T12 --> P1
-    P2 --> T8
-    P2 --> T12
+    P1 --> P2
     CANCEL --> P3
+    P3 --> P2
+    P2 --> UNREAD
 ```
 
 函数清单：
 
 | 函数 | 作用 | 输入 | 输出 |
 | --- | --- | --- | --- |
+| `receive_call(conn)` | 从 MCP 连接收包、解析 JSON-RPC 并路由到四个入口 | 连接与原始报文 | 解析后的请求 |
 | `initialize_handler(req)` | 返回服务名、工具清单版本与能力声明 | `InitializeRequest` | `InitializeResult` |
 | `list_tools(ctx)` | 按角色过滤工具清单 | `ToolContext` | `ToolSpec[]` |
 | `handle_tools_call(ctx, name, args)` | 一次调用的总入口：解包、走流水线、分派到处理器 | 工具名 + 原始 JSON | `ToolResultEnvelope` |
@@ -122,6 +142,7 @@ flowchart LR
 - 所有返回必须经过 `inject_unread` 与 `emit_audit`，没有例外——包括失败与越权。
 - 处理器的参数只从 `validate_args` 的返回值取，禁止再读原始 JSON。
 - 长轮询处理器（`peer_inbox`、`event_inbox`）必须走 `poll_register`，不得自行 `sleep` 轮询。
+- 所有请求必须先经 `receive_call`，不允许任何函数绕过传输层直接调用处理器；`dispatch_tool` 只能从 `SPECS` 表取处理器，不在代码里写分支。
 
 ## 3. 依赖与调用方向
 
