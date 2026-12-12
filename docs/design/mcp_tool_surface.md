@@ -22,14 +22,14 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 
 ## 2. 设计结构
 
-数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求，传输层收到字节后交给入口函数。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，图画一次不重复。工具清单是一张数据表（名称 → 处理器 + 允许角色），供初始化、列工具与分派三处查询。
+数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十三个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
 
 ```mermaid
-flowchart LR
+flowchart TB
     AGENT["Agent（lead / worker）<br/>发起调用并接收响应"]
     TRANS["MCP 传输层<br/>stdio / HTTP 127.0.0.1"]
 
-    subgraph ENTRY["入口层"]
+    subgraph PROTO["协议方法区：initialize / tools/list / tools/call / cancelled"]
         RECV["receive_call(conn)<br/>收包与解析"]
         INIT["initialize_handler()<br/>握手与能力声明"]
         LIST["list_tools(ctx)<br/>按角色列工具"]
@@ -37,40 +37,58 @@ flowchart LR
         CANCEL["handle_cancel(poll_id)<br/>取消挂起"]
     end
 
-    subgraph PIPE["公共流水线"]
-        BIND["bind_context(conn)<br/>绑定身份与角色"]
-        ROLE["check_role(ctx, tool)<br/>权限判定"]
-        DEDUP["dedup_lookup(ctx, tool)<br/>幂等查重"]
-        VALID["validate_args(tool, args)<br/>参数与边界校验"]
-        DISPATCH["dispatch_tool(name)<br/>按名称选处理器"]
-        UNREAD["inject_unread(result, ctx)<br/>填未读计数"]
-        AUDIT["emit_audit(ctx, tool, ms)<br/>写审计记录"]
-    end
-
-    SPECS["工具清单（数据）<br/>名称 → 处理器与角色"]
-
-    subgraph TOOLS["工具处理器（13 个）"]
+    subgraph Z1["agent.list 执行区"]
         T1["agent_list<br/>列在册与模板"]
+    end
+    subgraph Z2["task.assign 执行区"]
         T2["task_assign<br/>建任务入队"]
+    end
+    subgraph Z3["task.status 执行区"]
         T3["task_status<br/>查任务状态"]
+    end
+    subgraph Z4["task.list 执行区"]
         T4["task_list<br/>列任务"]
+    end
+    subgraph Z5["task.complete 执行区"]
         T5["task_complete<br/>交结果"]
+    end
+    subgraph Z6["task.cancel 执行区"]
         T6["task_cancel<br/>撤回任务"]
+    end
+    subgraph Z7["peer.send 执行区"]
         T7["peer_send<br/>发同侪消息"]
+    end
+    subgraph Z8["peer.inbox 执行区"]
         T8["peer_inbox<br/>收同侪消息"]
+    end
+    subgraph Z9["peer.reply 执行区"]
         T9["peer_reply<br/>回复消息"]
+    end
+    subgraph Z10["ask.pending 执行区"]
         T10["ask_pending<br/>看待决策"]
+    end
+    subgraph Z11["ask.answer 执行区"]
         T11["ask_answer<br/>答复待决策"]
+    end
+    subgraph Z12["event.inbox 执行区"]
         T12["event_inbox<br/>收外部事件"]
+    end
+    subgraph Z13["event.list 执行区"]
         T13["event_list<br/>列外部事件"]
     end
 
-    subgraph WAIT["挂起表"]
-        P1["poll_register(poll)<br/>登记挂起"]
-        P2["poll_wake(kind, seq)<br/>唤醒等待者"]
-        P3["poll_cancel(poll_id)<br/>取消等待"]
-    end
+    BIND["bind_context(conn)<br/>绑定身份与角色"]
+    ROLE["check_role(ctx, tool)<br/>权限判定"]
+    DEDUP["dedup_lookup(ctx, tool)<br/>幂等查重"]
+    VALID["validate_args(tool, args)<br/>参数与边界校验"]
+    DISPATCH["dispatch_tool(name)<br/>按名称选处理器"]
+    UNREAD["inject_unread(result, ctx)<br/>填未读计数"]
+    AUDIT["emit_audit(ctx, tool, ms)<br/>写审计记录"]
+    P1["poll_register(poll)<br/>登记挂起"]
+    P2["poll_wake(kind, seq)<br/>唤醒等待者"]
+    P3["poll_cancel(poll_id)<br/>取消等待"]
 
+    SPECS["工具清单（数据）<br/>名称 → 处理器与角色"]
     REG["注册表<br/>在册与占用"]
     LED["任务账本<br/>任务与事件"]
     SCH["任务调度器<br/>派发与取消"]
@@ -82,28 +100,32 @@ flowchart LR
     TRANS --"字节流"--> RECV
     RECV --"InitializeRequest"--> INIT
     RECV --"原始请求 + 连接"--> CALL
-    CALL --"连接 + 请求"--> BIND
     RECV --"poll_id"--> CANCEL
     SPECS --"清单版本"--> INIT
     INIT --"InitializeResult"--> AGENT
-
-    BIND --"ToolContext"--> LIST
-    LIST --"角色与能力过滤"--> SPECS
-    SPECS --"ToolSpec[]"--> LIST
+    SPECS --"工具清单"--> LIST
     LIST --"工具清单"--> AGENT
 
+    CALL --"连接 + 请求"--> BIND
+    BIND --"ToolContext"--> LIST
     BIND --"ToolContext"--> ROLE
     ROLE --"放行标记"--> DEDUP
     DEDUP --"未命中，转校验"--> VALID
     VALID --"规范化参数"--> DISPATCH
     SPECS --"处理器引用"--> DISPATCH
-    DISPATCH --"分派"--> TOOLS
-    TOOLS --"处理器结果"--> UNREAD
-    UNREAD --"未读查询"--> IDX
-    IDX --"未读计数"--> UNREAD
-    UNREAD --"ToolResultEnvelope"--> AUDIT
-    AUDIT --"AuditRecord"--> ADLOG
-    UNREAD --"响应报文"--> AGENT
+    DISPATCH --"分派"--> T1
+    DISPATCH --"分派"--> T2
+    DISPATCH --"分派"--> T3
+    DISPATCH --"分派"--> T4
+    DISPATCH --"分派"--> T5
+    DISPATCH --"分派"--> T6
+    DISPATCH --"分派"--> T7
+    DISPATCH --"分派"--> T8
+    DISPATCH --"分派"--> T9
+    DISPATCH --"分派"--> T10
+    DISPATCH --"分派"--> T11
+    DISPATCH --"分派"--> T12
+    DISPATCH --"分派"--> T13
 
     T1 --"AgentQuery"--> REG
     REG --"AgentPage"--> T1
@@ -125,10 +147,27 @@ flowchart LR
     T12 --"EventQuery"--> LED
     T12 --"PendingPoll"--> P1
     T13 --"EventQuery"--> LED
+
+    T1 --"结果"--> UNREAD
+    T2 --"结果"--> UNREAD
+    T3 --"结果"--> UNREAD
+    T4 --"结果"--> UNREAD
+    T5 --"结果"--> UNREAD
+    T6 --"结果"--> UNREAD
+    T7 --"结果"--> UNREAD
+    T9 --"结果"--> UNREAD
+    T10 --"结果"--> UNREAD
+    T11 --"结果"--> UNREAD
+    T13 --"结果"--> UNREAD
     P1 --"挂起项"--> P2
     CANCEL --"poll_id"--> P3
     P3 --"取消信号"--> P2
     P2 --"InboxPage / EventPage"--> UNREAD
+    UNREAD --"未读查询"--> IDX
+    IDX --"未读计数"--> UNREAD
+    UNREAD --"ToolResultEnvelope"--> AUDIT
+    AUDIT --"AuditRecord"--> ADLOG
+    UNREAD --"响应报文"--> AGENT
 ```
 
 函数清单：
