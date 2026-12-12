@@ -31,7 +31,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 | `src/agent_hub/acp/` | ACP 客户端：拉起、派活、收流、权限 |
 | `src/agent_hub/hub/` | 编排核心：注册表、调度、任务状态机、存储 |
 | `src/agent_hub/mcp_server/` | MCP 服务端与工具目录 |
-| `src/agent_hub/gui/` | 可视化面板：快照 API 与 SSE 推送 |
+| `src/agent_hub/gui/` | 看板：状态导出、浏览器页与桌面窗口 |
 | `tests/unit/` | 纯逻辑测试，不碰网络与子进程 |
 | `tests/integration/` | 真实进程测试，打 integration 标记 |
 | `configs/` | Agent 启动配置：示例入库，本机实际配置不入库 |
@@ -53,7 +53,7 @@ make run                        # 启动 hub
 
 - `main` 只放发布版本，`dev` 是集成分支；两者都**禁止直接提交**，也禁止在本地把它们互相合并。
 - 新功能从 `dev` 切 `feature/<短描述>` 或 `fix/<短描述>`；每个 Agent 会话单独开 worktree：`git worktree add .worktrees/<分支名> -b <分支名> origin/dev`。
-- 功能完成后 push 分支，在 Gitea 上向 `dev` 提 MR（Merge Request，合并请求），由维护者审阅合并。
+- 任务验收通过（文档定稿、功能过测）才 push 并向 `dev` 提 MR，一个 MR 只装一个任务；中途只在本地提交。
 - 提 MR 用 `uv run python scripts/gitea_mr.py create <分支> --base dev`；令牌只放仓库根 `.env` 的 `GITEA_TOKEN`。
 - 只有 `dev` 能向 `main` 提 MR 发布，`main` 不接受其它来源的合并。
 - 提交信息中文，首行写改了什么、正文补为什么；提交前 `make check` 通过。
