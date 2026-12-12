@@ -1,7 +1,7 @@
 # alpaca_agent_hub 架构设计
 
 > 一句话：hub 是常驻中枢进程，向下用 ACP（Agent Client Protocol，智能体客户端协议）拉起并驱动 Agent 子进程，向上用 MCP（Model Context Protocol，模型上下文协议）给它们提供任务与同侪通信工具；全程标准输入输出，不监听端口。
-> 完整规格见 [spec.md](spec.md)，速查见 [../AGENTS.md](../AGENTS.md)。本文是架构视图：整体结构、每个部件的输入与输出、两条协议面的方法清单。
+> 完整规格见 [spec.md](spec.md)，速查见 [../AGENTS.md](../AGENTS.md)，组件间接口与数据类型见 [top_design.md](top_design.md)。本文是架构视图：整体结构、每个部件的输入与输出、两条协议面的方法清单。
 
 ## 角色与边界
 
