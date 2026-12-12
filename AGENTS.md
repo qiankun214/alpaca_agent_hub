@@ -50,9 +50,10 @@ make run                        # 启动 hub
 
 ## Git 与分支
 
-- `main` 是可发布快照，**不直接在 main 上开发**。
-- 每个改动从 `main` 切分支：`feature/<短描述>`、`fix/<短描述>`、`docs/<短描述>`，一个分支只干一件事。
-- 提交信息用中文，首行写清改了什么，正文补为什么；无关的格式化 diff 不要混进同一次提交。
-- 提交前 `make check` 必须通过；合并回 `main` 用快进或 squash，保持历史线性。
-- **不 force push**，不改写已推送的历史，不删远端分支。
-- 助手只改工作区、由维护者决定是否提交；用户明确要求时才 commit 与 push。
+- `main` 只放发布版本，`dev` 是集成分支；两者都**禁止直接提交**，也禁止在本地把它们互相合并。
+- 新功能从 `dev` 切 `feature/<短描述>` 或 `fix/<短描述>`；每个 Agent 会话单独开 worktree：`git worktree add .worktrees/<分支名> -b <分支名> origin/dev`。
+- 功能完成后 push 分支，在 Gitea 上向 `dev` 提 MR（Merge Request，合并请求），由维护者审阅合并。
+- 只有 `dev` 能向 `main` 提 MR 发布，`main` 不接受其它来源的合并。
+- 提交信息中文，首行写改了什么、正文补为什么；提交前 `make check` 通过。
+- **不 force push**，不改写已推送历史，不删远端分支。
+- 助手只改工作区；用户明确要求时才建分支、提交、push 与提 MR。

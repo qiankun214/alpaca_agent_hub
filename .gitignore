@@ -24,3 +24,6 @@ configs/agents.toml
 .idea/
 .vscode/
 .DS_Store
+
+# 每个 Agent 会话的 git worktree
+.worktrees/
