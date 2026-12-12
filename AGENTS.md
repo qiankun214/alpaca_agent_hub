@@ -46,4 +46,13 @@ make check                      # lint + 单测
 make run                        # 启动 hub
 ```
 
-依赖只走 uv，禁 conda；密钥只放 `.env`。提交前看 spec 的检查清单；**不要自动 git commit**。
+依赖只走 uv，禁 conda；密钥只放 `.env`；提交前看 spec 的检查清单。
+
+## Git 与分支
+
+- `main` 是可发布快照，**不直接在 main 上开发**。
+- 每个改动从 `main` 切分支：`feature/<短描述>`、`fix/<短描述>`、`docs/<短描述>`，一个分支只干一件事。
+- 提交信息用中文，首行写清改了什么，正文补为什么；无关的格式化 diff 不要混进同一次提交。
+- 提交前 `make check` 必须通过；合并回 `main` 用快进或 squash，保持历史线性。
+- **不 force push**，不改写已推送的历史，不删远端分支。
+- 助手只改工作区、由维护者决定是否提交；用户明确要求时才 commit 与 push。
