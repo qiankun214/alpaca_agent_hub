@@ -767,6 +767,9 @@ sequenceDiagram
 
 ## 12. 留给 low design 的问题
 
+各部件细化文档放在 `docs/design/` 下，首个是 [design/mcp_tool_surface.md](design/mcp_tool_surface.md)（MCP 工具面）；其余部件按同一格式补齐。
+
+
 - 每个数据类的序列化与反序列化放在哪一层：`domain/serde.py` 还是各包内部？
 - `on_permission` 回调的超时与取消：超时后由 ACP 客户端还是调度器发起 `cancel`？
 - 注册表的 `page` 是否需要分页游标（当前一次全量返回）。
