@@ -137,7 +137,7 @@ sequenceDiagram
 
 ## 权限与人工确认
 
-worker 在跑工具时可能被拦（`session/request_permission`），也可能要问人（elicitation，Agent 向客户端索取信息）。hub 是 ACP 客户端，必须应答；但它不是人，所以分三档处理。
+worker 在跑工具时可能被拦（`session/request_permission`），也可能要问人（elicitation，Agent 向客户端索取信息）。hub 是 ACP 客户端，必须应答；但它不是人，所以按四档处理，档位可配置。
 
 ```mermaid
 sequenceDiagram
@@ -149,33 +149,52 @@ sequenceDiagram
 
     W->>H: ACP session/request_permission(工具、命令、路径、选项)
     alt 命中放行规则
-        H-->>W: allow_once
-    else 命中拒绝规则或不可升级
-        H-->>W: reject_once
-    else 需要人判断
-        H->>L: 待决策（任务号、工具、命令、路径、选项、剩余秒数）
-        L->>U: 转述摘要并给出选项
+        H-->>W: allow_once（来源=规则）
+    else 命中硬性拒绝清单
+        H-->>W: reject_once（来源=规则）
+    else lead 自治类别，且 lead 判断可放行
+        H->>L: 待决策摘要
+        L->>H: ask.answer(decision)（来源=lead）
+        H-->>W: allow_once 或 reject_once
+    else 需要用户拍板
+        H->>L: 待决策摘要 + lead 的建议与理由
+        L->>U: 转述并给建议
         U-->>L: 允许一次 / 拒绝 / 记住此路径
-        L->>H: MCP ask.answer(question_id, decision)
+        L->>H: ask.answer(decision)（来源=用户）
         H-->>W: allow_once 或 reject_once
     end
 ```
 
-三档规则：
+四档规则：
 
-- **自动放行**：工具名加路径前缀命中配置文件里的放行清单（例如读仓库内文件、跑测试命令），直接 `allow_once`，不打扰人。
-- **自动拒绝**：命中拒绝规则（仓库外路径、危险命令、联网），或该 Agent 的权限模式是 `deny`，直接 `reject_once`；worker 收到后换方案，换不了就把任务交成 `blocked`。
-- **升级给人**：需要人拍板的（越出任务工作目录的写、`git push`、首次出现的工具），hub 不猜，转给 lead。lead 是唯一面向用户的通道，它把 hub 给的结构化摘要转述给用户，拿到选择后调 `ask.answer`，hub 再把决定翻译成 ACP 的选项回给 worker。
+- **① 自动放行**：工具名加路径前缀命中配置文件里的放行清单（例如读仓库内文件、跑测试命令），直接 `allow_once`，不打扰任何人。
+- **② 硬性拒绝**：命中固定的危险清单（仓库外路径写入、`sudo`、凭证文件、删除类命令、`git push --force`），直接 `reject_once`。这张清单写死在 `acp/permissions.py`，配置文件只能加严、不能放宽。
+- **③ lead 自治**：配置为 `escalation = "lead_first"` 时，非硬性拒绝、又落在 `lead_autonomy` 类别里的请求先给 lead。lead 拿着任务目标与验收标准自己判断，能判就直接 `ask.answer`，不必叫醒用户；判不了或超出自治类别，转第四档。
+- **④ 用户拍板**：其余情况由 lead 转述给用户。lead 转述时必须带上自己的建议（建议允许还是拒绝、理由一句），用户只做确认或推翻。
 
-askuser 与权限走同一条通道：worker 用 elicitation 要信息时，hub 同样转 lead、由用户回答，再把答案回填给 elicitation。区别只在答案形态——权限是枚举选项，elicitation 是文本或表单；hub 只搬运，不解释、不改写。
+askuser 与权限走同一条通道：worker 用 elicitation 要信息时，同样先按上面的档位走。`lead_first` 下信息类问题 lead 能自己答就直接答（比如「测试用哪个 Python 版本」查配置即可）；涉及目标、验收标准、取舍偏好的，转用户。区别只在答案形态——权限是枚举选项，elicitation 是文本或表单；hub 只搬运，不解释、不改写。
+
+配置项（`configs/agents.toml`）：
+
+```toml
+[permissions]
+escalation = "lead_first"                              # lead_first | user_direct | deny
+lead_autonomy = ["read_paths", "workspace_write", "run_tests"]  # 允许 lead 自行放行的类别
+timeout_s = 180                                        # 从升级起算，含 lead 思考时间
+```
+
+- `user_direct`：跳过第三档，一步到用户，适合多人共用、lead 不可信的场合。
+- `deny`：不升级，判不了直接拒绝，适合无人值守跑批。
+- 自治类别取值：`read_paths`（读仓库内路径）、`workspace_write`（任务工作目录内写）、`run_tests`（跑仓库内的测试命令）、`network`、`git_write`（含 push）、`process_spawn`（起新进程）。默认只开前三类。
 
 规则：
 
 - **用户只和 lead 对话**，worker 永远不直接触达用户。lead 空闲时 hub 用 ACP 推送待决策，lead 忙着就进收件箱，等它下次调工具时顺带取。
+- **lead 判断要留痕**：自治决策必须在 `ask.answer` 里带一句理由，审计记 `decision_source = lead`，事后能逐条回看。lead 拿不准时一律转用户，不允许「猜一个放行」。
 - **只传结构化摘要**：worker 的自由文本不进用户视野，lead 必须重述成「工具、命令、路径、为什么」；防止 worker 借提示注入让用户替它执行操作。
-- **超时按拒绝**：默认 120 秒无人应答，hub 拒绝并 `session/cancel`，任务置 `blocked` 而不是 `failed`，因为缺的是人的决定，不是执行失败；lead 补完信息可以让它重新排队。
+- **超时按拒绝**：从升级起算，默认 180 秒无人应答就拒绝并 `session/cancel`，任务置 `blocked` 而不是 `failed`，因为缺的是人的决定，不是执行失败；lead 补完信息可以让它重新排队。
 - **记住只在会话内**：用户选「记住」只进当前会话的内存白名单，hub 重启即失效；长期放行只能改配置文件，改完重启对应 Agent。
-- **必留审计**：自动放行、人工决策、超时拒绝都写事件，带任务号、工具、命令前缀、决策来源。
+- **必留审计**：每次决策都写事件，带任务号、工具、命令前缀、`decision_source`（规则 / lead / 用户 / 超时）。
 
 ## 看板（浏览器与桌面）
 
@@ -284,7 +303,7 @@ stateDiagram-v2
 | 工具 | 调用方 | 参数 | 返回与副作用 |
 | --- | --- | --- | --- |
 | `ask.pending` | lead | `task_id`（可选） | 待决策清单：任务号、工具、命令、路径、选项、剩余秒数 |
-| `ask.answer` | lead | `question_id`、`decision`（`allow_once` / `reject` / `allow_always`）、`text` | 回填给 worker 的 ACP 应答；`allow_always` 只进本会话白名单；重复回答幂等 |
+| `ask.answer` | lead | `question_id`、`decision`（`allow_once` / `reject` / `allow_always`）、`text` | 回填给 worker 的 ACP 应答；`text` 在 elicitation 时是答案、在 lead 自治时是一句理由；`allow_always` 只进本会话白名单；重复回答幂等 |
 
 工具面默认 stdio；启用 HTTP 传输时只绑 `127.0.0.1`。所有工具返回都带任务状态快照与未读消息计数，worker 不需要额外查询接口。
 
