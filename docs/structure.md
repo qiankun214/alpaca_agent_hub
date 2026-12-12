@@ -9,9 +9,9 @@
 | --- | --- | --- |
 | lead | 唯一面向用户的 Agent | 理解需求、拆解、派发、验收、汇总，是唯一出口 |
 | worker | 被 hub 拉起的执行 Agent | 一个会话一次只跑一个任务，不并发；也是 MCP 客户端 |
-| hub | 中枢进程 | 同时是 ACP 客户端、MCP 服务器、调度者、状态持有者 |
+| hub | 中枢进程 | 同时是 ACP 客户端、MCP 服务器、状态持有者；按 lead 的点名下发，不替 lead 选人 |
 
-hub 只做三件事：**派活**（按能力与忙闲分配任务）、**记账**（任务状态机、消息与审计）、**中转**（进程管理、事件归一、worker 之间的消息转发）。它不替 Agent 思考，也不替用户拍板。
+hub 只做三件事：**派活**（把 lead 点名的任务校验后交给指定 worker）、**记账**（任务状态机、消息与审计）、**中转**（进程管理、事件归一、worker 之间的消息转发）。它不替 Agent 思考，也不替用户拍板——派给谁由 lead 决定。
 
 本阶段做任务编排与 worker 间的点对点通信；不做 AI 聊天室：没有房间、群聊与广播、@ 待办（推迟项见文末）。
 
@@ -54,10 +54,10 @@ flowchart LR
     EXP -.->|"原子写"| FILES
     FILES -.->|"加载 state.js"| BROW
     FILES -.->|"读取 state.json"| DESK
-    MCP -->|"派活"| SCHED
+    MCP -->|"下发派活"| SCHED
     MCP -->|"agent.list"| REG
     MCP -->|"task 快照"| LEDGER
-    SCHED <-->|"选人与占用"| REG
+    SCHED <-->|"占用与校验"| REG
     SCHED <-->|"任务事件"| LEDGER
     SCHED -->|"派活指令"| ACPC
     SCHED -->|"启停与重启"| PMGR
@@ -76,12 +76,12 @@ flowchart LR
 ### 每个框在做什么
 
 - **用户**：根据收到的答复与进度提出需求、给验收意见，输出新的要求或验收结论。
-- **lead 主 Agent**：根据用户需求与 hub 推回的进度，把需求拆成子任务、定验收标准、用 `task.*` 派发与跟踪、必要时用 `peer.*` 追问某个 worker，输出面向用户的汇总答复。
+- **lead 主 Agent**：根据用户需求与 hub 推回的进度，把需求拆成子任务、定验收标准，先用 `agent.list` 看清能力与忙闲再在 `task.assign` 里点名派给哪个 worker，必要时用 `peer.*` 追问，输出面向用户的汇总答复。
 - **MCP 工具面**：根据 Agent 的工具调用校验身份与参数，翻译成入队、查询（成员问注册表、任务问账本）、收件箱读写、交结果等动作，输出任务快照或投递回执。
-- **任务调度器**：根据新任务、注册表的能力与忙闲、账本里的在飞任务、ACP 客户端报回的轮次异常，选人、排队、超时重试与改派，输出派活与启停指令并推进任务状态机。
-- **注册表**：根据进程管理报来的启停、心跳与调度器写回的占用，维护每个 Agent 的身份、能力与忙闲，输出选人可用的快照。
+- **任务调度器**：根据 lead 在 `task.assign` 里点名的 worker 与注册表的占用状态，校验「在册、空闲、能力覆盖、一个 worker 一个任务」并下发派活指令，超时 `cancel` 后回报 lead；目标不可用就退回队列并说明原因，不自行换人。
+- **注册表**：根据进程管理报来的启停、心跳与调度器写回的占用，维护每个 Agent 的身份、能力与忙闲，输出供 lead 选人的快照（附可拉起的模板）。
 - **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，向 lead 推归一化后的进度与结果。
-- **进程管理**：根据配置里的 Agent 定义与调度器的启停、重启指令拉起子进程并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
+- **进程管理**：根据配置里的 Agent 定义与 lead 指定的模板拉起子进程并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
 - **任务账本**：根据调度器写入的任务、消息与事件变更落 SQLite 并留审计，输出重启后供调度器恢复的历史。
 - **事件入口**：根据外部系统经本机 Unix socket 或 `alpaca_agent_hub event` 命令行投来的事件（webhook、CI 回调、定时器、文件变化），校验来源、归一化成统一格式，写入任务账本并唤醒挂起的订阅者，输出标准事件。
 - **看板导出**：根据注册表快照与账本事件，原子写出 state.json、state.js 与 events.jsonl 到状态目录，供浏览器页与桌面窗口读取，不监听端口、不修改状态。
@@ -91,7 +91,7 @@ flowchart LR
 
 ## 一次派活：谁在哪一步做什么
 
-这条主线跟一张单子走到底：用户提需求 → lead 派发 → hub 选人（没有可用 worker 就现拉一个）→ worker 执行 → 结果回到 lead。图中参与者就是整体架构里的部件，每步标出它当时负责的动作。
+派给谁由 lead 决定：lead 先用 `agent.list` 看清谁在线、谁空闲、各自能做什么，再在 `task.assign` 里点名。hub 的调度器不参与比较与打分，只做「在册、空闲、能力覆盖、一个 worker 一个任务」四项校验后下发；点名的对象不可用就退回队列并把原因告诉 lead，不自行换人。
 
 ```mermaid
 sequenceDiagram
@@ -107,18 +107,23 @@ sequenceDiagram
     participant W as worker
 
     U->>L: 需求与验收标准
-    L->>M: MCP task.assign(goal, acceptance, deadline)
+    L->>L: 拆解子任务，定每单的验收与截止
+    L->>M: MCP agent.list(capability)
+    M->>R: 取在册 Agent 的能力、忙闲与模板
+    R-->>M: 快照
+    M-->>L: 快照
+    L->>L: 决定派给谁（在册 worker 或某个模板新建）
+    L->>M: MCP task.assign(goal, acceptance, deadline, worker)
     M->>K: 校验参数，建任务入队（queued）并落库
     M-->>L: 任务号 + queued，立即返回
     L->>U: 已受理，可继续派下一个
-    S->>K: 取 queued 任务
-    S->>R: 查能力、忙闲与负载
-    alt 有可复用的 worker
-        R-->>S: 候选与当前占用
+    S->>K: 取 queued 任务（带 lead 点名的 worker）
+    S->>R: 该 worker 是否在册、空闲、能力覆盖
+    alt 在册且可用
+        R-->>S: 可用
         S->>R: 标记占用
-    else 没有可用 worker
-        R-->>S: 无候选
-        S->>P: 拉起新 worker（按配置的 Agent 定义）
+    else lead 点名的是模板（需要新建）
+        S->>P: 按该模板拉起新 worker
         P->>P: 启动子进程（工作目录、环境变量、凭据）
         P->>R: 注册身份与能力，置 busy
         P-->>A: stdio 连接
@@ -126,6 +131,11 @@ sequenceDiagram
         W-->>A: 支持的方法与能力
         A->>W: session/new（mcpServers 指向 hub 工具面）
         W-->>A: session_id
+        S->>R: 标记占用
+    else 点名对象不可用（忙 / 离线 / 能力不符）
+        R-->>S: 原因
+        S->>K: 任务回 queued 并附原因
+        K-->>L: 改派建议进收件箱
     end
     S->>A: 派活（任务号、目标、验收标准）
     A->>W: session/prompt
@@ -141,9 +151,10 @@ sequenceDiagram
     L-->>U: 验收与汇总答复
 ```
 
-两点说明：
+三点说明：
 
-- **复用与新建的差别就在中间那个分支**：有合适 worker 时只发 `session/prompt`；没有时才走「进程管理拉起 → initialize → session/new → prompt」的完整握手。新建贵在握手与冷启动，所以调度器优先复用空闲 worker 并当场标记占用。
+- **选人归 lead**：候选比较、任务与人的匹配、拆分粒度都在 lead 的推理里完成；hub 只维护可被查询的事实（谁在、谁忙、会什么），并守住「一个 worker 一个任务」这条硬约束。这样同一条任务每次派给谁可以被复盘（lead 的决策在对话里），hub 侧也不需要模型。
+- **复用与新建**：lead 点名在册 worker 就直接 `session/prompt`；点名模板才走「进程管理拉起 → initialize → session/new」的完整握手。新建贵在握手与冷启动，所以 lead 在 `agent.list` 里能直接看到谁空闲。
 - **注册与占用分工**：进程管理只负责把进程拉起来、向注册表登记在线与能力，占用由调度器写；两者都完成，这个 worker 才进入可派活状态。
 
 各部件在这一单里的动作：
@@ -151,16 +162,16 @@ sequenceDiagram
 | 部件 | 这一步做什么 | 输出 |
 | --- | --- | --- |
 | 用户 | 提需求、给验收标准、最后验收 | 需求与验收结论 |
-| lead | 拆解任务、定验收、派发、汇总 | `task.assign` 调用与最终答复 |
+| lead | 拆解任务、定验收、查能力与忙闲、点名派发、汇总 | `agent.list` 与 `task.assign` 调用、最终答复 |
 | MCP 工具面 | 校验身份与参数，转成账本与注册表的动作 | 任务号、快照、回执 |
-| 任务调度器 | 取队列、选人、无候选时要求拉起、下发、处理轮次异常 | 派活与启停指令 |
-| 注册表 | 回答能力与忙闲，登记与释放占用 | 候选名单、占用状态 |
-| 进程管理 | 没有可用 worker 时启动子进程、登记在线、交回连接 | stdio 连接 |
+| 任务调度器 | 取队列、校验 lead 点名的 worker、下发、超时 `cancel` 并回报 | 派活与启停指令 |
+| 注册表 | 回答能力与忙闲，登记与释放占用 | 候选快照、占用状态 |
+| 进程管理 | lead 点名模板时启动子进程、登记在线、交回连接 | stdio 连接 |
 | ACP 客户端 | 新 worker 走 initialize 与 session/new，之后发 prompt、收 update | 轮次与进度事件 |
 | 任务账本 | 落任务、结果与事件，供重启恢复 | 可重放的历史 |
 | worker | 执行任务、报进度、交结果 | `task.complete` |
 
-关键判定：**任务是否完成以 `task.complete` 为准，不以轮次结束为准**。轮次结束只说明 worker 停下来等指令，任务仍是 `running`；超时则由调度器 `cancel` 后改派。
+关键判定：**任务是否完成以 `task.complete` 为准，不以轮次结束为准**。轮次结束只说明 worker 停下来等指令，任务仍是 `running`；超时由调度器 `cancel` 并回报 lead，改派与否由 lead 决定。
 
 ## worker 之间的通信
 
@@ -377,8 +388,8 @@ timeout_s = 180                                        # 从升级起算，含 l
 
 | 工具 | 调用方 | 参数 | 返回与副作用 |
 | --- | --- | --- | --- |
-| `agent.list` | lead / worker | `capability`（可选） | 在册 Agent 的能力、忙闲、当前任务号，供选人与寻址 |
-| `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（可选） | 建任务入队；不给 `worker` 时由调度器选人；立即返回任务号与 `queued`，不阻塞等结果 |
+| `agent.list` | lead / worker | `capability`（可选） | 在册 Agent 的能力、忙闲、当前任务号与可拉起模板，供 lead 选人 |
+| `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（必填，在册名或模板名） | 建任务入队；`worker` 不在册或忙则报错并附候选，由 lead 改派；立即返回任务号与 `queued`，不阻塞等结果 |
 | `task.status` | lead / worker | `task_id` | 任务状态机当前值、最近事件、占用者 |
 | `task.list` | lead | `state`、`worker`、`limit` | 任务清单，用于盘点在飞与积压 |
 | `task.complete` | worker | `task_id`、`summary`、`refs` | 任务置 `done`，结果推给 lead，写审计；重复调用幂等 |

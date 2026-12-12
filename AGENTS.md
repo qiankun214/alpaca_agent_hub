@@ -20,8 +20,8 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 
 1. 每个 Agent 是 hub 拉起的子进程，stdio 传输，全流程不监听端口。
 2. 下行 ACP 派活收流（prompt、update、cancel），上行 MCP 工具（task.* 派活交结果、peer.* worker 间点对点通信、event.* 外部事件订阅）。
-3. 调度器按能力、忙闲、负载选人，一个 worker 同时只持有一个任务；`task.assign` 立即返回，lead 不等待即可连派。
-4. 任务是否完成以 `task.complete` 为准，不以轮次结束为准；超时由调度器 cancel 后改派。
+3. 派给谁由 lead 定（先 `agent.list` 看能力与忙闲），调度器只校验占用并下发，一个 worker 同时只持有一个任务。
+4. 任务以 `task.complete` 为完成，不以轮次结束为准；超时由调度器 cancel 后回报 lead 改派。
 
 ## 目录
 
