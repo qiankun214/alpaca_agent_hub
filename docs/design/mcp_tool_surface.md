@@ -213,6 +213,7 @@ flowchart TB
 - 参与者取自整体架构与设计结构：`receive_call`、公共流水线、各工具处理器、注册表、任务账本、任务调度器、进程管理、ACP 客户端、事件入口、挂起表、审计日志，以及发起调用的 lead / worker。
 - **除公共流水线（`bind_context` / `check_role` / `dedup_lookup` / `validate_args` / `inject_unread` / `emit_audit`，每张图都一样）折叠为一个参与者外，参与本次调用的元素一个都不能省**；箭头标注数据类型与数据。
 - 每张图先说明「这是什么过程、谁调用、输入什么、输出什么」，再给有序列表；**列表编号与图中 `autonumber` 的编号一一对应**（`Note` 不占编号）。
+- 每一步都必须：① 输入来自前面某步明确产出的东西（第 1 步先把 `conn` 与请求定义清楚）；② 写明对输入做了什么处理；③ 写明产出什么。公共流水线拆成 `check_role`、`dedup_lookup`、`validate_args` 三条独立步骤，各占一个编号。
 - 所有架构元素在各图中的出现位置见 3.15 的覆盖表，不出现「没有任何图用到」的函数。
 
 ### 3.1 agent.list
@@ -231,7 +232,9 @@ sequenceDiagram
 
     C->>R: tools/call agent.list + AgentQuery
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → AgentQuery
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → AgentQuery
     P->>T: dispatch_tool → agent_list(AgentQuery)
     T->>G: page(AgentQuery)
     G-->>T: AgentPage
@@ -240,15 +243,17 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(AgentPage, unread_peer, unread_event)
 ```
 
-1. 调用方把 `agent.list` 与 `AgentQuery` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输入连接，输出 `ToolContext`。
-3. 公共流水线依次 `check_role` 放行、`dedup_lookup` 查重未命中、`validate_args` 规范化 `AgentQuery`。
-4. `dispatch_tool` 按工具名选中 `agent_list`，输入规范化后的 `AgentQuery`。
-5. `agent_list` 调注册表 `page(AgentQuery)`。
-6. 注册表返回 `AgentPage`。
-7. `agent_list` 把 `AgentPage` 交回公共流水线。
-8. `emit_audit` 写一条 `AuditRecord`（`layer=mcp`、`method=agent.list`）。
-9. `inject_unread` 填未读计数，返回 `ToolResultEnvelope(AgentPage, unread_peer, unread_event)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `agent.list` 请求与原始参数（`AgentQuery`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `AgentQuery`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `agent_list(AgentQuery)`。
+7. `agent_list(AgentQuery)` 调注册表 `page(AgentQuery)`，输入能力过滤条件。
+8. 注册表返回 `AgentPage`（在册 Agent 与可拉起模板）。
+9. `agent_list` 把 `AgentPage` 交回公共流水线。
+10. `emit_audit(ctx, tool, ms)`：组装 `AuditRecord(layer=mcp, method=agent.list)` 投递审计队列。
+11. `inject_unread(result, ctx)`：读收件箱索引与事件游标，补齐 `unread_peer`/`unread_event` 后返回 `ToolResultEnvelope(AgentPage)`。
 
 ### 3.2 task.assign
 
@@ -271,7 +276,9 @@ sequenceDiagram
 
     C->>R: tools/call task.assign + TaskSpec
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → TaskSpec
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → TaskSpec
     P->>T: dispatch_tool → task_assign(TaskSpec)
     T->>K: create_task(TaskSpec)
     K-->>T: Task(queued)
@@ -291,23 +298,25 @@ sequenceDiagram
     A->>W: session/prompt(TaskSpec)
 ```
 
-1. lead 把 `task.assign` 与 `TaskSpec` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行（仅 lead）、`dedup_lookup` 未命中、`validate_args` 规范化 `TaskSpec`。
-4. `dispatch_tool` 选中 `task_assign`，输入 `TaskSpec`。
-5. `task_assign` 调账本 `create_task(TaskSpec)`。
-6. 账本返回 `Task(task_id, queued)`。
-7. `task_assign` 调调度器 `submit(TaskSpec)`。
-8. 调度器返回 `TaskReceipt`。
-9. `task_assign` 把 `TaskReceipt` 交回公共流水线。
-10. `emit_audit` 写 `AuditRecord`。
-11. `inject_unread` 后返回 `ToolResultEnvelope(TaskReceipt)`，工具调用到此结束。
-12. 异步继续：调度器调注册表 `get(assignee)`，拿到 `AgentDescriptor`。
-13. 调度器调注册表 `occupy(agent_id, task_id)`，返回 `true` 表示占用成功。
-14. 点名模板时，调度器调进程管理 `spawn(AgentTemplate)`，返回 `ProcessInfo`。
-15. 进程管理调注册表 `register(AgentDescriptor)` 登记身份与能力。
-16. 调度器调 ACP 客户端 `prompt(SessionId, TaskSpec)`。
-17. ACP 客户端向 worker 发 `session/prompt(TaskSpec)`，worker 开始执行。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.assign` 请求与原始参数（`TaskSpec`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskSpec`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `task_assign(TaskSpec)`。
+7. `task_assign(TaskSpec)` 调账本 `create_task(TaskSpec)`，把任务写库。
+8. 账本返回 `Task(task_id, queued)`。
+9. `task_assign` 调调度器 `submit(TaskSpec)`，把任务交给调度队列。
+10. 调度器返回 `TaskReceipt`（受理结果）。
+11. `task_assign` 把 `TaskReceipt` 交回公共流水线。
+12. `emit_audit` 写 `AuditRecord(method=task.assign)`。
+13. `inject_unread` 后返回 `ToolResultEnvelope(TaskReceipt)`，工具调用到此结束。
+14. 异步继续：调度器调注册表 `get(assignee)`，输入 lead 点名的 agent_id，输出 `AgentDescriptor`。
+15. 调度器调注册表 `occupy(agent_id, task_id)`，把该 Agent 标记为占用，输出 `true`。
+16. 点名模板时，调度器调进程管理 `spawn(AgentTemplate)`，输入模板与任务号，输出 `ProcessInfo`。
+17. 进程管理调注册表 `register(AgentDescriptor)`，把新 Agent 的身份、能力、忙闲登记进去。
+18. 调度器调 ACP 客户端 `prompt(SessionId, TaskSpec)`，把任务交给会话。
+19. ACP 客户端向 worker 发 `session/prompt(TaskSpec)`，worker 开始执行并流式回 `session/update`。
 
 ### 3.3 task.status
 
@@ -325,7 +334,9 @@ sequenceDiagram
 
     C->>R: tools/call task.status + TaskId
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → TaskId
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → TaskId
     P->>T: dispatch_tool → task_status(TaskId)
     T->>K: task(TaskId) + events(TaskId)
     K-->>T: TaskView
@@ -334,15 +345,17 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskView)
 ```
 
-1. 调用方把 `task.status` 与 `TaskId` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行（worker 只能查自己的任务）、`dedup_lookup` 未命中、`validate_args` 校验 `TaskId`。
-4. `dispatch_tool` 选中 `task_status`，输入 `TaskId`。
-5. `task_status` 调账本 `task(TaskId)` 与 `events(TaskId)`。
-6. 账本返回 `TaskView`。
-7. `task_status` 把 `TaskView` 交回公共流水线。
-8. `emit_audit` 写 `AuditRecord`。
-9. `inject_unread` 后返回 `ToolResultEnvelope(TaskView)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.status` 请求与原始参数（`TaskId`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskId`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `task_status(TaskId)`。
+7. `task_status(TaskId)` 调账本 `task(TaskId)` 取任务快照，再调 `events(TaskId)` 取最近状态变化。
+8. 账本返回 `TaskView`（任务 + 状态事件）。
+9. `task_status` 把 `TaskView` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord(method=task.status)`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(TaskView)`。
 
 ### 3.4 task.list
 
@@ -360,7 +373,9 @@ sequenceDiagram
 
     C->>R: tools/call task.list + TaskFilter
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → TaskFilter
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → TaskFilter
     P->>T: dispatch_tool → task_list(TaskFilter)
     T->>K: page(TaskFilter)
     K-->>T: TaskListPage
@@ -369,15 +384,17 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskListPage)
 ```
 
-1. 调用方把 `task.list` 与 `TaskFilter` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验 `TaskFilter`（worker 的 `worker` 过滤被强制为自己）。
-4. `dispatch_tool` 选中 `task_list`，输入 `TaskFilter`。
-5. `task_list` 调账本 `page(TaskFilter)`。
-6. 账本返回 `TaskListPage`。
-7. `task_list` 把 `TaskListPage` 交回公共流水线。
-8. `emit_audit` 写 `AuditRecord`。
-9. `inject_unread` 后返回 `ToolResultEnvelope(TaskListPage)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.list` 请求与原始参数（`TaskFilter`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskFilter`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `task_list(TaskFilter)`。
+7. `task_list(TaskFilter)` 调账本 `page(TaskFilter)`；worker 调用时把过滤器里的 `worker` 强制改成自己。
+8. 账本返回 `TaskListPage`（任务列表与下一页游标）。
+9. `task_list` 把 `TaskListPage` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord(method=task.list)`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(TaskListPage)`。
 
 ### 3.5 task.complete
 
@@ -397,7 +414,9 @@ sequenceDiagram
 
     C->>R: tools/call task.complete + TaskResult
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → TaskResult
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → TaskResult
     P->>T: dispatch_tool → task_complete(TaskResult)
     T->>K: attach_result(TaskResult)
     K-->>T: TaskEvent(running → done)
@@ -408,16 +427,18 @@ sequenceDiagram
     S->>G: release(agent_id) → Ack
 ```
 
-1. worker 把 `task.complete` 与 `TaskResult` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行（仅 worker）、`dedup_lookup` 未命中、`validate_args` 校验摘要与 `refs`。
-4. `dispatch_tool` 选中 `task_complete`，输入 `TaskResult`。
-5. `task_complete` 调账本 `attach_result(TaskResult)`。
-6. 账本返回 `TaskEvent(running → done)`。
-7. `task_complete` 把 `Ack` 交回公共流水线。
-8. `emit_audit` 写 `AuditRecord`。
-9. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
-10. 异步收尾：调度器调注册表 `release(agent_id)`，返回 `Ack`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.complete` 请求与原始参数（`TaskResult`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskResult`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `task_complete(TaskResult)`。
+7. `task_complete(TaskResult)` 调账本 `attach_result(TaskResult)`，把结果与证据写进任务。
+8. 账本返回 `TaskEvent(running → done)`，任务进入终态。
+9. `task_complete` 把 `Ack` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord(method=task.complete)`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
+12. 异步收尾：调度器调注册表 `release(agent_id)`，释放该 Agent 的占用。
 
 ### 3.6 task.cancel
 
@@ -439,7 +460,9 @@ sequenceDiagram
 
     C->>R: tools/call task.cancel + TaskId + reason
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → TaskId
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → TaskId
     P->>T: dispatch_tool → task_cancel(TaskId, reason)
     T->>S: cancel(TaskId, reason)
     S->>A: session/cancel(SessionId)
@@ -454,21 +477,23 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. lead 把 `task.cancel`、`TaskId` 与 `reason` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行（仅 lead）、`dedup_lookup` 未命中、`validate_args` 校验任务号与原因长度。
-4. `dispatch_tool` 选中 `task_cancel`，输入 `TaskId` 与 `reason`。
-5. `task_cancel` 调调度器 `cancel(TaskId, reason)`。
-6. 调度器调 ACP 客户端 `session/cancel(SessionId)`。
-7. ACP 客户端向 worker 发取消通知。
-8. ACP 客户端回调度器 `Ack`。
-9. 调度器回 `task_cancel` `Ack`。
-10. `task_cancel` 调账本 `transition(TaskId, cancelled)`。
-11. 账本返回 `TaskEvent(running → cancelled)`。
-12. `task_cancel` 把 `Ack` 交回公共流水线。
-13. 调度器调注册表 `release(agent_id)`，返回 `Ack`。
-14. `emit_audit` 写 `AuditRecord`。
-15. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.cancel` 请求与原始参数（`TaskId` 与 `reason`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskId` 与 `reason`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `task_cancel(TaskId, reason)`。
+7. `task_cancel(TaskId, reason)` 调调度器 `cancel(TaskId, reason)`。
+8. 调度器调 ACP 客户端 `session/cancel(SessionId)`，要求中断当前轮次。
+9. ACP 客户端把取消通知发给 worker。
+10. ACP 客户端向调度器回 `Ack`。
+11. 调度器向 `task_cancel` 回 `Ack`。
+12. `task_cancel` 调账本 `transition(TaskId, cancelled)`，把任务置为终态。
+13. 账本返回 `TaskEvent(running → cancelled)`。
+14. `task_cancel` 把 `Ack` 交回公共流水线。
+15. 调度器调注册表 `release(agent_id)`，释放占用。
+16. `emit_audit` 写 `AuditRecord(method=task.cancel)`。
+17. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
 
 ### 3.7 peer.send
 
@@ -487,7 +512,9 @@ sequenceDiagram
 
     C->>R: tools/call peer.send + PeerMessage
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → PeerMessage
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → PeerMessage
     P->>T: dispatch_tool → peer_send(PeerMessage)
     T->>G: get(recipient) → AgentDescriptor
     T->>K: 写入收件箱(PeerMessage)
@@ -497,16 +524,18 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(PeerDelivery)
 ```
 
-1. 调用方把 `peer.send` 与 `PeerMessage` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验正文与接收方。
-4. `dispatch_tool` 选中 `peer_send`，输入 `PeerMessage`。
-5. `peer_send` 调注册表 `get(recipient)`。
-6. `peer_send` 调账本写入收件箱，输入 `PeerMessage`。
-7. 账本返回 `PeerDelivery`（`delivered` / `queued` / `undeliverable`）。
-8. `peer_send` 把 `PeerDelivery` 交回公共流水线。
-9. `emit_audit` 写 `AuditRecord`。
-10. `inject_unread` 后返回 `ToolResultEnvelope(PeerDelivery)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `peer.send` 请求与原始参数（`PeerMessage`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `PeerMessage`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `peer_send(PeerMessage)`。
+7. `peer_send(PeerMessage)` 调注册表 `get(recipient)`，确认接收方在册与忙闲。
+8. `peer_send` 调账本写入收件箱，输入 `PeerMessage`（发送方、接收方、任务号、正文）。
+9. 账本返回 `PeerDelivery`：`delivered` 已入箱、`queued` 等对方来取、`undeliverable` 不可达。
+10. `peer_send` 把 `PeerDelivery` 交回公共流水线。
+11. `emit_audit` 写 `AuditRecord(method=peer.send)`。
+12. `inject_unread` 后返回 `ToolResultEnvelope(PeerDelivery)`。
 
 ### 3.8 peer.inbox
 
@@ -525,7 +554,9 @@ sequenceDiagram
 
     C->>R: tools/call peer.inbox + InboxQuery
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → InboxQuery
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → InboxQuery
     P->>T: dispatch_tool → peer_inbox(InboxQuery)
     T->>K: 未读(recipient, since_seq)
     K-->>T: 消息列表或空
@@ -540,18 +571,20 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(InboxPage)
 ```
 
-1. worker 把 `peer.inbox` 与 `InboxQuery` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验游标与 `timeout_s`（夹到 1..60）。
-4. `dispatch_tool` 选中 `peer_inbox`，输入 `InboxQuery`。
-5. `peer_inbox` 调账本查未读（`recipient`、`since_seq`）。
-6. 账本返回消息列表或空。
-7. 有消息分支：`peer_inbox` 把 `InboxPage` 交回公共流水线。
-8. 无消息且允许等待分支：`peer_inbox` 调挂起表 `poll_register(PendingPoll)`，得到 `poll_id`。
-9. 挂起表在消息到达时 `poll_wake(InboxPage)`，或到点超时返回空页。
-10. `peer_inbox` 把 `InboxPage` 交回公共流水线。
-11. `emit_audit` 写 `AuditRecord`。
-12. `inject_unread` 后返回 `ToolResultEnvelope(InboxPage)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `peer.inbox` 请求与原始参数（`InboxQuery`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `InboxQuery`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `peer_inbox(InboxQuery)`。
+7. `peer_inbox(InboxQuery)` 调账本查未读：按 `recipient` 与 `since_seq` 过滤。
+8. 账本返回消息列表或空。
+9. 有消息分支：`peer_inbox` 直接把 `InboxPage` 交回公共流水线。
+10. 无消息且 `timeout_s > 0` 分支：调挂起表 `poll_register(PendingPoll)`，登记接收方、游标与截止时间，输出 `poll_id`。
+11. 挂起表在匹配消息到达时 `poll_wake(InboxPage)` 返回结果，或到点超时返回空页。
+12. `peer_inbox` 把 `InboxPage` 交回公共流水线。
+13. `emit_audit` 写 `AuditRecord(method=peer.inbox)`。
+14. `inject_unread` 后返回 `ToolResultEnvelope(InboxPage)`。
 
 ### 3.9 peer.reply
 
@@ -569,7 +602,9 @@ sequenceDiagram
 
     C->>R: tools/call peer.reply + MessageId + body
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → MessageId
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → MessageId
     P->>T: dispatch_tool → peer_reply(MessageId, body)
     T->>K: 校验原消息类型并标记已回复
     K-->>T: Ack
@@ -578,15 +613,17 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. worker 把 `peer.reply`、`MessageId` 与正文交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行、`dedup_lookup` 查重、`validate_args` 校验正文长度。
-4. `dispatch_tool` 选中 `peer_reply`，输入 `MessageId` 与正文。
-5. `peer_reply` 调账本校验原消息类型并标记已回复。
-6. 账本返回 `Ack`。
-7. `peer_reply` 把 `Ack` 交回公共流水线。
-8. `emit_audit` 写 `AuditRecord`。
-9. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `peer.reply` 请求与原始参数（`MessageId` 与正文）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `MessageId` 与正文。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `peer_reply(MessageId, body)`。
+7. `peer_reply(MessageId, body)` 调账本：取原消息，校验它是 `request` 且未被回复，然后标记已回复。
+8. 账本返回 `Ack`。
+9. `peer_reply` 把 `Ack` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord(method=peer.reply)`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
 
 ### 3.10 ask.pending
 
@@ -604,7 +641,9 @@ sequenceDiagram
 
     C->>R: tools/call ask.pending + TaskId
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → TaskId
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → TaskId
     P->>T: dispatch_tool → ask_pending(TaskId)
     T->>A: 列待决策(PendingQuery)
     A-->>T: PendingPage
@@ -613,15 +652,17 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(PendingPage)
 ```
 
-1. lead 把 `ask.pending` 与 `TaskId` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行（仅 lead）、`dedup_lookup` 未命中、`validate_args` 校验任务号。
-4. `dispatch_tool` 选中 `ask_pending`，输入 `TaskId`。
-5. `ask_pending` 调 ACP 客户端列待决策（`PendingQuery`）。
-6. ACP 客户端返回 `PendingPage`。
-7. `ask_pending` 把 `PendingPage` 交回公共流水线。
-8. `emit_audit` 写 `AuditRecord`。
-9. `inject_unread` 后返回 `ToolResultEnvelope(PendingPage)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `ask.pending` 请求与原始参数（可选 `TaskId`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 可选 `TaskId`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `ask_pending(TaskId)`。
+7. `ask_pending(TaskId)` 调 ACP 客户端列待决策，输入过滤条件。
+8. ACP 客户端返回 `PendingPage`（每条含 `PermissionAsk` 与 `remaining_s`）。
+9. `ask_pending` 把 `PendingPage` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord(method=ask.pending)`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(PendingPage)`。
 
 ### 3.11 ask.answer
 
@@ -639,7 +680,9 @@ sequenceDiagram
 
     C->>R: tools/call ask.answer + DecisionAnswer
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → DecisionAnswer
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → DecisionAnswer
     P->>T: dispatch_tool → ask_answer(DecisionAnswer)
     T->>A: resolve(QuestionId, PermissionDecision)
     A-->>T: Ack
@@ -648,15 +691,17 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. lead 把 `ask.answer` 与 `DecisionAnswer` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行（仅 lead）、`dedup_lookup` 查重（已答直接返回）、`validate_args` 校验答案。
-4. `dispatch_tool` 选中 `ask_answer`，输入 `DecisionAnswer`。
-5. `ask_answer` 调 ACP 客户端 `resolve(QuestionId, PermissionDecision)`。
-6. ACP 客户端把答复交给等待方，返回 `Ack`。
-7. `ask_answer` 把 `Ack` 交回公共流水线。
-8. `emit_audit` 写 `AuditRecord`。
-9. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `ask.answer` 请求与原始参数（`DecisionAnswer`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `DecisionAnswer`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `ask_answer(DecisionAnswer)`。
+7. `ask_answer(DecisionAnswer)` 调 ACP 客户端 `resolve(question_id, decision)`，把答复交给等待中的会话。
+8. ACP 客户端返回 `Ack`（已回填给 worker）。
+9. `ask_answer` 把 `Ack` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord(method=ask.answer)`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(Ack)`。
 
 ### 3.12 event.inbox
 
@@ -676,7 +721,9 @@ sequenceDiagram
 
     C->>R: tools/call event.inbox + EventQuery
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → EventQuery
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → EventQuery
     P->>T: dispatch_tool → event_inbox(EventQuery)
     T->>K: 取事件(since_seq, types)
     K-->>T: 事件列表或空
@@ -693,19 +740,21 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(EventPage)
 ```
 
-1. worker 把 `event.inbox` 与 `EventQuery` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验类型与 `timeout_s`。
-4. `dispatch_tool` 选中 `event_inbox`，输入 `EventQuery`。
-5. `event_inbox` 调账本取事件（`since_seq`、`types`）。
-6. 账本返回事件列表或空。
-7. 有事件分支：`event_inbox` 把 `EventPage` 交回公共流水线。
-8. 无事件且允许等待分支：`event_inbox` 调挂起表 `poll_register(PendingPoll)`，得到 `poll_id`。
-9. 外部事件到达：事件入口调账本写入 `ExternalEvent(seq)`（归一化后落库）。
-10. 挂起表被唤醒 `poll_wake(EventPage)`，或到点超时返回空页。
-11. `event_inbox` 把 `EventPage` 交回公共流水线。
-12. `emit_audit` 写 `AuditRecord`。
-13. `inject_unread` 后返回 `ToolResultEnvelope(EventPage)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `event.inbox` 请求与原始参数（`EventQuery`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `EventQuery`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `event_inbox(EventQuery)`。
+7. `event_inbox(EventQuery)` 调账本取事件：按 `since_seq`、`types` 过滤。
+8. 账本返回事件列表或空。
+9. 有事件分支：`event_inbox` 把 `EventPage` 交回公共流水线。
+10. 无事件且 `timeout_s > 0` 分支：调挂起表 `poll_register(PendingPoll)`，输出 `poll_id`。
+11. 外部事件到达时，事件入口调账本写入 `ExternalEvent(seq)`（校验来源并归一化后落库）。
+12. 挂起表被 `poll_wake(EventPage)` 唤醒返回结果，或到点超时返回空页。
+13. `event_inbox` 把 `EventPage` 交回公共流水线。
+14. `emit_audit` 写 `AuditRecord(method=event.inbox)`。
+15. `inject_unread` 后返回 `ToolResultEnvelope(EventPage)`。
 
 ### 3.13 event.list
 
@@ -723,7 +772,9 @@ sequenceDiagram
 
     C->>R: tools/call event.list + EventQuery
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → EventQuery
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → EventQuery
     P->>T: dispatch_tool → event_list(EventQuery)
     T->>K: 查事件(since_seq, limit)
     K-->>T: EventPage
@@ -732,15 +783,17 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(EventPage)
 ```
 
-1. worker 把 `event.list` 与 `EventQuery` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验类型、游标与 `limit`。
-4. `dispatch_tool` 选中 `event_list`，输入 `EventQuery`。
-5. `event_list` 调账本查事件（`since_seq`、`limit`）。
-6. 账本返回 `EventPage`。
-7. `event_list` 把 `EventPage` 交回公共流水线。
-8. `emit_audit` 写 `AuditRecord`。
-9. `inject_unread` 后返回 `ToolResultEnvelope(EventPage)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `event.list` 请求与原始参数（`EventQuery`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `EventQuery`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `event_list(EventQuery)`。
+7. `event_list(EventQuery)` 调账本按 `since_seq` 与 `limit` 查事件。
+8. 账本返回 `EventPage`。
+9. `event_list` 把 `EventPage` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord(method=event.list)`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(EventPage)`。
 
 ### 3.14 task.progress
 
@@ -758,7 +811,9 @@ sequenceDiagram
 
     C->>R: tools/call task.progress + TaskId + since_seq
     R->>P: bind_context(conn) → ToolContext
-    P->>P: check_role → dedup_lookup → validate_args → TaskId, since_seq
+    P->>P: check_role(ToolContext, tool) → 放行
+    P->>P: dedup_lookup(actor, tool, request_id) → 未命中
+    P->>P: validate_args(tool, raw) → TaskId, since_seq
     P->>T: dispatch_tool → task_progress(TaskId, since_seq, limit)
     T->>K: progress(TaskId, since_seq, limit)
     K-->>T: TaskProgressPage
@@ -767,15 +822,17 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskProgressPage)
 ```
 
-1. lead 把 `task.progress`、`TaskId` 与 `since_seq` 交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`，输出 `ToolContext`。
-3. 公共流水线 `check_role` 放行、`dedup_lookup` 未命中、`validate_args` 校验游标与 `limit`。
-4. `dispatch_tool` 选中 `task_progress`，输入任务号与游标。
-5. `task_progress` 调账本 `progress(TaskId, since_seq, limit)`。
-6. 账本返回 `TaskProgressPage`。
-7. `task_progress` 把 `TaskProgressPage` 交回公共流水线。
-8. `emit_audit` 写 `AuditRecord`。
-9. `inject_unread` 后返回 `ToolResultEnvelope(TaskProgressPage)`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.progress` 请求与原始参数（`TaskId` 与 `since_seq`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
+4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
+5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskId` 与 `since_seq`。
+6. `dispatch_tool(name)`：按工具名在工具清单里取处理器引用，输出 `handler`，并调用 `task_progress(TaskId, since_seq, limit)`。
+7. `task_progress(TaskId, since_seq, limit)` 调账本 `progress(...)` 取增量进度行。
+8. 账本返回 `TaskProgressPage`（事件 + `next_seq` + 当前 `task_state`）。
+9. `task_progress` 把 `TaskProgressPage` 交回公共流水线。
+10. `emit_audit` 写 `AuditRecord(method=task.progress)`。
+11. `inject_unread` 后返回 `ToolResultEnvelope(TaskProgressPage)`。
 
 ### 3.15 架构元素覆盖表
 
