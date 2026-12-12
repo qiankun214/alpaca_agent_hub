@@ -22,7 +22,7 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 
 ## 2. 设计结构
 
-数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十三个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
+数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十四个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
 
 ```mermaid
 flowchart TB
@@ -76,6 +76,9 @@ flowchart TB
     subgraph Z13["event.list 执行区"]
         T13["event_list<br/>列外部事件"]
     end
+    subgraph Z14["task.progress 执行区"]
+        T14["task_progress<br/>查执行进度"]
+    end
 
     BIND["bind_context(conn)<br/>绑定身份与角色"]
     ROLE["check_role(ctx, tool)<br/>权限判定"]
@@ -126,6 +129,7 @@ flowchart TB
     DISPATCH --"分派"--> T11
     DISPATCH --"分派"--> T12
     DISPATCH --"分派"--> T13
+    DISPATCH --"分派"--> T14
 
     T1 --"AgentQuery"--> REG
     REG --"AgentPage"--> T1
@@ -147,6 +151,8 @@ flowchart TB
     T12 --"EventQuery"--> LED
     T12 --"PendingPoll"--> P1
     T13 --"EventQuery"--> LED
+    T14 --"since_seq"--> LED
+    LED --"TaskProgressPage"--> T14
 
     T1 --"结果"--> UNREAD
     T2 --"结果"--> UNREAD
@@ -159,6 +165,7 @@ flowchart TB
     T10 --"结果"--> UNREAD
     T11 --"结果"--> UNREAD
     T13 --"结果"--> UNREAD
+    T14 --"结果"--> UNREAD
     P1 --"挂起项"--> P2
     CANCEL --"poll_id"--> P3
     P3 --"取消信号"--> P2
@@ -189,7 +196,7 @@ flowchart TB
 | `poll_register(poll)` | 登记一个长轮询挂起项 | `PendingPoll` | `poll_id` |
 | `poll_wake(kind, seq)` | 新消息或新事件到达时唤醒匹配项 | 类型、序号 | 被唤醒的 `poll_id` 列表 |
 | `poll_cancel(poll_id)` | 取消挂起并让其返回空结果 | `poll_id` | `Ack` |
-| 十三个工具处理器 | 见第 7 节的工具规格 | 见各工具参数表 | `ToolResultEnvelope` |
+| 十四个工具处理器 | 见第 7 节的工具规格 | 见各工具参数表 | `ToolResultEnvelope` |
 
 调用规则（设计约束）：
 
@@ -320,6 +327,7 @@ flowchart TB
 | `task.list` | ✅ | ✅ | worker 只能看到自己的任务 |
 | `task.complete` | ❌ | ✅ | lead 不交结果 |
 | `task.cancel` | ✅ | ❌ | 撤回属于 lead |
+| `task.progress` | ✅ | ✅ | worker 只能查自己任务的进度 |
 | `peer.send` | ✅ | ✅ | — |
 | `peer.inbox` | ✅ | ✅ | — |
 | `peer.reply` | ✅ | ✅ | — |
@@ -496,6 +504,37 @@ worker 交结果。
 
 - 返回：`EventPage`。
 - 备注：`event.list` 不等待，`event.inbox` 才长轮询。
+
+### 7.14 task.progress
+
+lead 查看某个 worker 执行到哪一步。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 要看的任务 | 无 |
+| `since_seq` | `Seq` | 增量游标，只返回更大的序号 | `0` |
+| `limit` | `int` | 返回条数上限，1..200 | `50` |
+
+- 返回：`TaskProgressPage`（事件 + `next_seq` + 当前 `task_state`）。
+- 错误：`not_found`（任务不存在或不属于该 worker）。
+- 备注：进度只读，不改变状态；数据来自 ACP 客户端把 `session/update` 归一化后写入的进度行。
+
+### 7.15 lead 的观察与打断路径
+
+| 想知道 / 想做什么 | 调什么 | 结果 |
+| --- | --- | --- |
+| 现在谁在线、谁忙、在做什么任务 | `agent.list` | 每个 Agent 的忙闲、当前 task_id、进程号 |
+| 某个任务在哪个阶段 | `task.status` | 状态机当前值 + 最近状态变化 |
+| 某个任务具体做到哪一步 | `task.progress` | 文本、工具调用、状态变化三类进度 |
+| 盘点在飞与积压 | `task.list` | 按状态或 worker 过滤的任务清单 |
+| 紧急制止一个任务 | `task.cancel` | 取消轮次并把任务置 `cancelled`，worker 释放 |
+| 追加要求但不打断 | `peer.send`（`request` / `inform`） | 进 worker 收件箱，它下次调工具时取到 |
+| 换人重派 | `task.cancel` 后 `task.assign`，`refs` 指回旧任务 | 新任务、旧历史保留 |
+
+两条边界：
+
+- **打断是终态的**：`task.cancel` 之后任务不能续跑，lead 只能重派新任务并用 `refs` 指回。没有「暂停再恢复」。
+- **不能插话进运行中的轮次**：`peer.send` 只是投递，hub 不会把消息塞进 worker 正在进行的轮次；要立刻停下只有 `task.cancel`。
 
 ## 8. 调用处理流程
 

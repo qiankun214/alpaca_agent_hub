@@ -468,6 +468,28 @@ lead 的答复，`ask.answer` 的请求体。
 | `exit_code` | `int \| None` | 退出码，未退出时为 `None` | `None` |
 | `restarts` | `int` | 已重启次数 | `0` |
 
+### 5.30 ProgressEvent
+
+执行进度的一条记录，worker 侧产生、账本存储、lead 侧读取。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `seq` | `Seq` | 全局递增序号，增量拉取用 | 无 |
+| `task_id` | `TaskId` | 所属任务 | 无 |
+| `kind` | `str` | 进度类型：`text` / `tool` / `state` | 无 |
+| `summary` | `str` | 一行摘要，如「改了 3 个文件」 | 无 |
+| `at` | `Timestamp` | 发生时间 | 无 |
+
+### 5.31 TaskProgressPage
+
+`task.progress` 的返回。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 所属任务 | 无 |
+| `events` | `tuple[ProgressEvent, ...]` | 增量进度事件 | `()` |
+| `next_seq` | `Seq` | 下次续取的游标 | 无 |
+| `task_state` | `TaskState` | 当前任务状态，顺便带上 | 无 |
 ### 5.29 Snapshot
 
 看板导出的一份全量快照。
@@ -492,6 +514,7 @@ agent.list(AgentQuery) -> AgentPage
 task.assign(TaskSpec, RequestMeta) -> TaskReceipt
 task.status(TaskId) -> TaskView
 task.list(TaskFilter) -> TaskListPage
+task.progress(task_id: TaskId, since_seq: Seq = 0, limit: int = 50) -> TaskProgressPage
 task.complete(TaskResult, RequestMeta) -> Ack
 task.cancel(TaskId, reason: str, RequestMeta) -> Ack
 # 同侪
@@ -595,6 +618,7 @@ schedule(interval_s: int = 2) -> None
 | --- | --- | --- | --- | --- |
 | lead | MCP 工具面 | MCP `tools/call` | `agent.list` / `task.assign` / `ask.answer` | 同步 |
 | worker | MCP 工具面 | MCP `tools/call` | `task.complete`、`peer.*`、`event.inbox` | 同步（长轮询） |
+| lead | MCP 工具面 | MCP `tools/call` | `task.status` / `task.progress`（看进度） | 同步 |
 | MCP 工具面 | 注册表 | 函数调用 | `page` / `occupy` / `release` | 同步 |
 | MCP 工具面 | 任务账本 | 函数调用 | `create_task` / `page` | 同步 |
 | MCP 工具面 | 任务调度器 | 函数调用 | `submit` / `dispatch` / `cancel` | 同步 |

@@ -464,6 +464,7 @@ timeout_s = 180                                        # 从升级起算，含 l
 | `task.list` | lead | `state`、`worker`、`limit` | 任务清单，用于盘点在飞与积压 |
 | `task.complete` | worker | `task_id`、`summary`、`refs` | 任务置 `done`，结果推给 lead，写审计；重复调用幂等 |
 | `task.cancel` | lead | `task_id`、`reason` | 取消或改派前置动作，释放 worker |
+| `task.progress` | lead | `task_id`、`since_seq`（可选）、`limit` | 进度事件增量：文本摘要、工具调用、状态变化；供 lead 看执行到哪一步 |
 
 同侪通信工具：
 
