@@ -13,15 +13,14 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 | worker | 工作 Agent | 执行子任务的独立子进程 |
 | session | 会话 | 一个 worker 的 ACP 对话句柄 |
 | turn | 轮次 | 一次 prompt 到返回的全过程 |
-| room | 房间 | hub 应用层的消息空间 |
-| mention | 待办 | 带截止时间的 @，必须 reply 闭环 |
+| task | 任务 | 一次交付契约：目标、验收标准、截止时间与状态机 |
 
 ## 架构四句
 
 1. 每个 Agent 是 hub 拉起的子进程，stdio 传输，全流程不监听端口。
-2. 下行用 ACP（prompt 派活、update 收进度），上行用 MCP 工具（发消息、领任务、交结果）。
-3. 投递双通道：Agent 空闲就推送，运行中则在它下次调工具时随结果附带未读。
-4. @ 是待办不是通知，必须 `room.reply` 闭环，过期由 lead 改派。
+2. 下行 ACP 派活收流（prompt、update、cancel），上行 MCP 任务工具（task.assign 派发、task.complete 交结果）。
+3. 调度器按能力标签、忙闲、负载选人，一个 worker 同时只持有一个任务。
+4. 任务是否完成以 `task.complete` 为准，不以轮次结束为准；超时由调度器 cancel 后改派。
 
 ## 目录
 
@@ -29,7 +28,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 | --- | --- |
 | `src/agent_hub/` | Python 包主体：领域模型、配置、异常、日志、命令行入口 |
 | `src/agent_hub/acp/` | ACP 客户端：拉起、派活、收流、权限 |
-| `src/agent_hub/hub/` | 编排核心：注册表、房间、投递、调度、存储 |
+| `src/agent_hub/hub/` | 编排核心：注册表、调度、任务状态机、存储 |
 | `src/agent_hub/mcp_server/` | MCP 服务端与工具目录 |
 | `tests/unit/` | 纯逻辑测试，不碰网络与子进程 |
 | `tests/integration/` | 真实进程测试，打 integration 标记 |
