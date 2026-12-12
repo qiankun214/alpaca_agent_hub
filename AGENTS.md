@@ -31,6 +31,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 | `src/agent_hub/acp/` | ACP 客户端：拉起、派活、收流、权限 |
 | `src/agent_hub/hub/` | 编排核心：注册表、调度、任务状态机、存储 |
 | `src/agent_hub/mcp_server/` | MCP 服务端与工具目录 |
+| `src/agent_hub/gui/` | 可视化面板：快照 API 与 SSE 推送 |
 | `tests/unit/` | 纯逻辑测试，不碰网络与子进程 |
 | `tests/integration/` | 真实进程测试，打 integration 标记 |
 | `configs/` | Agent 启动配置：示例入库，本机实际配置不入库 |
@@ -46,7 +47,7 @@ make check                      # lint + 单测
 make run                        # 启动 hub
 ```
 
-依赖只走 uv，禁 conda；密钥只放 `.env`；提交前看 spec 的检查清单。
+依赖只走 uv，禁 conda；密钥只放 `.env`。
 
 ## Git 与分支
 
