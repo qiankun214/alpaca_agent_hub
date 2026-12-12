@@ -83,6 +83,64 @@ flowchart LR
 
 一个框只做一件事，所以不是一句话能说清的都被拆开了：hub 里的 MCP 工具面、调度器、注册表、ACP 客户端、进程管理、任务账本各占一个框，而不是笼统画一个「hub」。
 
+## 一次派活：谁在哪一步做什么
+
+主线先看这一条：一个任务从用户到结果，图中参与者就是整体架构里的部件，每步标出它当时负责的动作。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant L as lead
+    participant M as MCP 工具面
+    participant R as 注册表
+    participant S as 任务调度器
+    participant K as 任务账本
+    participant A as ACP 客户端
+    participant P as 进程管理
+    participant W as worker
+
+    U->>L: 需求与验收标准
+    L->>M: MCP task.assign(goal, acceptance, deadline)
+    M->>K: 校验参数，建任务入队（queued）并落库
+    M-->>L: 任务号 + queued，立即返回
+    L->>U: 已受理，可继续派下一个
+    S->>K: 取 queued 任务
+    S->>R: 查能力、忙闲与负载
+    R-->>S: 候选 worker 与占用情况
+    S->>R: 标记占用
+    S->>A: 派活（任务号、目标、验收标准）
+    A->>P: 会话不存在时请求拉起
+    P-->>A: stdio 连接
+    A->>W: session/prompt
+    W-->>A: session/update（进度）
+    A->>K: 写进度事件
+    K-->>S: 在飞任务更新
+    A-->>L: 进度摘要进收件箱（lead 空闲时 ACP 推送）
+    W->>M: MCP task.complete(task_id, summary, refs)
+    M->>K: 置 done、写结果与审计
+    M-->>W: 幂等确认
+    S->>R: 释放占用
+    M-->>L: 结果进收件箱
+    L-->>U: 验收与汇总答复
+```
+
+各部件在这一单里的动作：
+
+| 部件 | 这一步做什么 | 输出 |
+| --- | --- | --- |
+| 用户 | 提需求、给验收标准、最后验收 | 需求与验收结论 |
+| lead | 拆解任务、定验收、派发、汇总 | `task.assign` 调用与最终答复 |
+| MCP 工具面 | 校验身份与参数，转成账本与注册表的动作 | 任务号、快照、回执 |
+| 任务调度器 | 取队列、选人、下发、处理轮次异常 | 派活与启停指令 |
+| 注册表 | 回答能力与忙闲，登记与释放占用 | 候选名单、占用状态 |
+| 进程管理 | 会话不存在时拉起子进程并交回连接 | stdio 连接 |
+| ACP 客户端 | 建会话、发 prompt、收 update、归一化进度 | 轮次与进度事件 |
+| 任务账本 | 落任务、结果与事件，供重启恢复 | 可重放的历史 |
+| worker | 执行任务、报进度、交结果 | `task.complete` |
+
+关键判定：**任务是否完成以 `task.complete` 为准，不以轮次结束为准**。轮次结束只说明 worker 停下来等指令，任务仍是 `running`；超时则由调度器 `cancel` 后改派。
+
 ## worker 之间的通信
 
 ```mermaid
@@ -142,34 +200,6 @@ sequenceDiagram
 - **不能拿来忙等**：长轮询是等事件，不是等时间；同一 worker 连续空轮询超过阈值，hub 记一条事件并在返回里提示「暂无新消息，建议先做本地工作」。
 - **hub 重启即断**：挂起的调用随进程消失，worker 收到传输层错误后按连接中断处理，重连再订阅；未投递的消息在库里，不会丢。
 - **不替代派活**：订阅只解决「怎么更快收到」，不解决「谁该做什么」；任务分派仍然只走 `task.assign`。
-
-## 一次派活
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant U as 用户
-    participant L as lead（Agent）
-    participant H as hub
-    participant W as worker（Agent）
-
-    U->>L: 需求与验收标准
-    L->>H: MCP task.assign(goal, acceptance, deadline)
-    H-->>L: 任务号与 queued（立即返回，不等执行）
-    Note over L: 不等待结果，可立刻派下一个任务
-    H->>H: 选 worker、建任务、入队、落库
-    H->>W: ACP session/prompt
-    W-->>H: ACP session/update（进度）
-    H-->>L: 进度进 lead 收件箱（lead 空闲时才 ACP 推送）
-    W->>H: MCP task.complete(task_id, summary, refs)
-    H->>H: 任务置 done、写审计
-    H-->>L: 结果进 lead 收件箱
-    L-->>U: 验收与汇总答复
-```
-
-图中的虚线连接是看板链路（`看板导出` → `状态目录` → 浏览器页 / 桌面窗口）：可选的旁路，关掉不影响派活与交结果；实线是主链路。
-
-关键判定：**任务是否完成以 `task.complete` 为准，不以轮次结束为准**。轮次结束只说明 worker 停下来等指令，任务仍是 `running`；超时则由调度器 `cancel` 后改派。
 
 ## 权限与人工确认
 
