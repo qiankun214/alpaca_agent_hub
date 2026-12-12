@@ -22,6 +22,7 @@ flowchart LR
     U["用户"]
     L["lead 主 Agent"]
     C["配置 agents.toml"]
+    EXT["外部事件源（webhook / CI / 定时器 / 文件变化）"]
 
     subgraph HUB["hub 进程（alpaca_agent_hub）"]
         direction TB
@@ -32,6 +33,7 @@ flowchart LR
         PMGR["进程管理"]
         LEDGER["任务账本"]
         EXP["看板导出"]
+        ENTRY["事件入口"]
     end
 
     W1["worker A"]
@@ -43,6 +45,9 @@ flowchart LR
     U -->|"需求"| L
     L -->|"task.* / peer.*"| MCP
     C -->|"启动参数"| PMGR
+    EXT -.->|"外部事件"| ENTRY
+    ENTRY -->|"写入事件"| LEDGER
+    ENTRY -->|"唤醒订阅"| MCP
     C -.->|"导出路径与频率"| EXP
     REG -.->|"Agent 快照"| EXP
     LEDGER -.->|"任务事件"| EXP
@@ -78,6 +83,7 @@ flowchart LR
 - **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，向 lead 推归一化后的进度与结果。
 - **进程管理**：根据配置里的 Agent 定义与调度器的启停、重启指令拉起子进程并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
 - **任务账本**：根据调度器写入的任务、消息与事件变更落 SQLite 并留审计，输出重启后供调度器恢复的历史。
+- **事件入口**：根据外部系统经本机 Unix socket 或 `alpaca_agent_hub event` 命令行投来的事件（webhook、CI 回调、定时器、文件变化），校验来源、归一化成统一格式，写入任务账本并唤醒挂起的订阅者，输出标准事件。
 - **看板导出**：根据注册表快照与账本事件，原子写出 state.json、state.js 与 events.jsonl 到状态目录，供浏览器页与桌面窗口读取，不监听端口、不修改状态。
 - **worker**：根据下发的任务在自己的工作目录执行工具链，用 `peer.*` 与其他 worker 交换信息，流式汇报进度并用 `task.complete` 交结果。
 
@@ -199,42 +205,53 @@ sequenceDiagram
 
 ## 订阅与直通
 
-worker 要「事件一来立刻知道」，协议上不需要新通道，只需要订阅语义——把它落在长轮询上：worker 挂起一次工具调用，hub 有匹配消息就立刻应答。
+这里的「事件」来自 hub 之外：Gitea 的 webhook、CI 的构建结果、定时器、被监视文件的变化、别的系统推来的消息。worker 要「外部世界有动静就立刻知道」，协议上没有推送原语，所以链路是：外部事件源 → 事件入口 → 任务账本 → worker 长轮询取走。
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant B as worker B（订阅方）
+    participant B as worker（订阅方）
     participant M as MCP 工具面
     participant K as 任务账本
-    participant A as worker A（发送方）
+    participant E as 事件入口
+    participant X as 外部事件源
 
-    B->>M: MCP peer.inbox(timeout_s=30, filter={task_id, kind, from})
+    B->>M: MCP event.inbox(types, task_id, timeout_s=30)
     M->>M: 登记挂起与过滤条件（内存表，不进库）
-    alt 期间有匹配消息
-        A->>M: MCP peer.send(...)
-        M->>K: 落库并写事件
-        M-->>B: 立即应答：消息 + 剩余未读
-    else 到超时
-        M-->>B: 空列表 + 剩余未读计数
+    X->>E: webhook / CI 回调 / 定时器 / 文件变化
+    E->>E: 校验来源与载荷，归一化成事件（类型、来源、任务号、载荷）
+    E->>K: 落事件并写审计
+    alt 有匹配的挂起订阅
+        E->>M: 唤醒（新事件号）
+        M->>K: 按过滤条件取事件
+        M-->>B: 立即应答：匹配事件 + 剩余未读
+    else 无匹配，或到超时
+        M-->>B: 空列表 + 未读计数
     end
-    B->>M: 下一轮 peer.inbox（重新订阅）
-    Note over M: hub 重启则挂起表消失，未读消息仍在账本里
+    B->>M: 下一轮 event.inbox（带 since_seq 续取）
+    Note over K: 事件在账本里，订阅断了也能按游标补取
 ```
 
-为什么不开新通道：
+外部事件怎么进来：
+
+- **本机 Unix socket**：hub 启动时在运行目录开一个 Unix 域套接字（不是 TCP 端口，不占端口号），外部脚本直接写 JSON 行；有它才能在无人值守时被动接收。
+- **命令行投递**：`alpaca_agent_hub event --type ci --task 12 --payload - < payload.json`，把标准输入的一行 JSON 交给运行中的 hub；适合 hooks 与手工补发。
+- **定时器与文件监视**：定时触发、文件变化这两类由事件入口自己产生，不需要外部配合，但走同一条入库与唤醒路径。
+
+为什么 worker 不能直接收：
 
 - **ACP 只有轮次内的客户端到 Agent 通道**。hub 想在 worker 跑着的时候送东西，只能靠它下一次调工具时的返回值；或者用 `session/prompt` 开新轮次，那等于打断。
 - **MCP 没有服务端主动推送的原语**。`notifications/*` 只伴随单个请求的生命周期，不能凭空推给客户端；真要做推送就得自定义协议或加 SSE，等于自己发明一套。
-- 所以「直通」的等价实现是：worker 把一次工具调用挂在 hub 上，hub 一有事件立刻应答——延迟与推送相同，协议不变，也不需要 worker 监听端口。
+- 所以「直通」的等价实现是：worker 把一次工具调用挂在 hub 上，hub 一有匹配事件立刻应答——延迟与推送相同，协议不变，也不需要 worker 监听端口。
 
 规则：
 
 - **挂起有上限**：`timeout_s` 默认 30 秒、上限 60 秒；超时返回空列表，worker 必须重新发起，不靠长连接续命。
-- **过滤在 hub 侧做**：`task_id`、`kind`、`from` 三个过滤字段，避免订阅方收到无关消息。
-- **不能拿来忙等**：长轮询是等事件，不是等时间；同一 worker 连续空轮询超过阈值，hub 记一条事件并在返回里提示「暂无新消息，建议先做本地工作」。
-- **hub 重启即断**：挂起的调用随进程消失，worker 收到传输层错误后按连接中断处理，重连再订阅；未投递的消息在库里，不会丢。
-- **不替代派活**：订阅只解决「怎么更快收到」，不解决「谁该做什么」；任务分派仍然只走 `task.assign`。
+- **过滤在 hub 侧做**：`types`、`task_id`、`from` 三个过滤字段，避免订阅方收到无关事件。
+- **游标续取**：每轮返回 `since_seq`，worker 用上次的最大序号继续，断线重连不漏事件。
+- **不能拿来忙等**：长轮询是等事件，不是等时间；同一 worker 连续空轮询超过阈值，hub 记一条事件并在返回里提示「暂无新事件，建议先做本地工作」。
+- **hub 重启即断**：挂起表在内存，随进程消失；事件在账本里，worker 重连后按 `since_seq` 补齐。
+- **与 peer 消息分开**：worker 之间的点对点消息走 `peer.*`（见上一节）；外部事件走 `event.*`。两套都经 MCP 工具面，但来源、过滤字段与生命周期不同，不混在一起。
 
 ## 权限与人工确认
 
@@ -419,6 +436,13 @@ LLM 只出现在两头：派活前 lead 把需求拆成子任务并给出能力�
 | `peer.send` | lead / worker | `to`、`kind`（`inform` / `request`）、`text`、`task_id` | 投递到目标收件箱并写审计；目标不可达返回 `undeliverable` |
 | `peer.inbox` | worker | `timeout_s`、`task_id`（可选） | 长轮询取未读消息与剩余未读数；超时返回空列表，不阻塞轮次 |
 | `peer.reply` | worker | `message_id`、`text` | 回复一条 `request` 消息，回执进入原发送方收件箱 |
+
+外部事件工具：
+
+| 工具 | 调用方 | 参数 | 返回与副作用 |
+| --- | --- | --- | --- |
+| `event.inbox` | lead / worker | `types`（可选）、`task_id`（可选）、`since_seq`（可选）、`timeout_s` | 长轮询取外部事件；有匹配立即返回，超时返回空列表与剩余未读数 |
+| `event.list` | lead / worker | `types`、`task_id`、`since_seq`、`limit` | 按游标补取历史事件，用于重连或补漏 |
 
 人工决策工具：
 
