@@ -11,6 +11,7 @@
 负责：
 
 - **任务**：建任务、校验并记录状态迁移、落任务结果、按任务号或过滤条件查询；
+- **结果读取**：为调度器与 `task.wait` 提供只读的 `result(task_id)`，取某任务已交的结果摘要与证据；
 - **同侪消息**：把 `peer.send` 的消息放进收件箱，按收件人与游标取未读并标记已读，闭环 `peer.reply`；
 - **外部事件**：把事件入口归一化后的事件编号入库，按类型、任务与游标供 `event.*` 读取；
 - **进度**：把 ACP 客户端归一化的 `session/update` 追加成进度行，供 lead 增量查看；
@@ -34,8 +35,8 @@
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |
 | --- | --- | --- | --- |
-| 任务调度器 | `create_task`、`transition`、`unfinished` | 同步调用 | 建任务、推进状态、启动时取未完成任务 |
-| MCP 工具面（`task.*`） | `create_task`、`attach_result`、`task`、`events`、`page`、`progress` | 同步调用 | 工具面负责身份、参数与幂等，账本只落库 |
+| 任务调度器 | `create_task`、`transition`、`unfinished`、`result` | 同步调用 | 建任务、推进状态、启动时取未完成任务、终态后读结果组通知 |
+| MCP 工具面（`task.*`） | `create_task`、`attach_result`、`task`、`result`、`events`、`page`、`progress` | 同步调用 | 工具面负责身份、参数与幂等，账本只落库 |
 | MCP 工具面（`peer.*`） | `append_message`、`inbox`、`reply`、`unread` | 同步调用 | 消息入箱、取未读、回复与未读计数 |
 | MCP 工具面（`event.*`） | `event_page`、`unread` | 同步调用 | 按游标取事件，未读计数 |
 | 事件入口 | `append_event` | 同步调用 | 归一化后的事件落库并取得 `seq` |
@@ -64,6 +65,7 @@ flowchart TB
         TR["transition<br/>校验并推进状态机"]
         AR["attach_result<br/>落结果并置 done"]
         TK["task<br/>按号取任务"]
+        RES["result<br/>按号取结果"]
         EV["events<br/>按游标取状态变化"]
         PG["page<br/>按过滤分页列任务"]
         UF["unfinished<br/>列未完成任务"]
@@ -102,9 +104,11 @@ flowchart TB
     SCH -- "TaskSpec" --> CT
     SCH -- "TaskId + TaskState" --> TR
     SCH -- "启动时" --> UF
+    SCH -- "TaskId" --> RES
     MCP -- "TaskSpec" --> CT
     MCP -- "TaskResult" --> AR
     MCP -- "TaskId" --> TK
+    MCP -- "TaskId" --> RES
     MCP -- "TaskId + since_seq" --> EV
     MCP -- "TaskFilter" --> PG
     MCP -- "agent_id" --> UNR
@@ -136,6 +140,7 @@ flowchart TB
     MT -- "先 flush" --> FL
 
     TK -- "TaskId" --> RTX
+    RES -- "TaskId" --> RTX
     EV -- "TaskId + since_seq" --> RTX
     PG -- "TaskFilter" --> RTX
     PR -- "TaskId + since_seq" --> RTX
@@ -175,6 +180,7 @@ flowchart TB
 | `transition` | 校验迁移并推进任务状态 | `TaskId`、`TaskState`、`cause`、`at`、`meta`、`assignee` | `TaskEvent` |
 | `attach_result` | 原子写入结果并把任务置 `done` | `TaskResult`、`meta`、`at` | `TaskEvent` |
 | `task` | 按任务号取当前快照 | `TaskId` | `Task \| None` |
+| `result` | 按任务号取已交结果 | `TaskId` | `TaskResult \| None` |
 | `events` | 按游标取状态变化 | `TaskId`、`since_seq` | `tuple[TaskEvent, ...]` |
 | `page` | 按状态或 worker 分页列任务 | `TaskFilter` | `TaskListPage` |
 | `append_progress` | 校验并放入进度缓冲 | `TaskId`、`kind`、`summary`、`at`、`meta` | `Ack` |
@@ -563,6 +569,7 @@ flowchart TB
 | 接口 | 账本检查 | 失败码 |
 | --- | --- | --- |
 | `attach_result` | `meta.actor` 必须等于当前 `assignee` | `conflict` |
+| `result` | 不校验角色；只读结果，不改状态、不写审计 | 无 |
 | `inbox` | `query.recipient` 必须等于 `meta.actor` | `denied` |
 | `reply` | `meta.actor` 必须是原消息的 `recipient` | `denied` |
 | `event_page` | `meta.actor` 只用于推进自己的游标，不校验别人 | 无 |
@@ -734,7 +741,7 @@ append_message(message: PeerMessage, meta: RequestMeta) -> Seq
 - 返回：新消息的 `Seq`，供 MCP 工具面唤醒挂起的收件箱等待者。
 - 错误：`not_found`（`task_id` 不存在）、`invalid_argument`（正文或 `refs` 超限、`sender` 与 `recipient` 相同）、`conflict`（任务已终态、`message_id` 已存在但内容不同）、`unavailable`、`internal`。
 - 幂等：**按键幂等**。`message_id` 已存在且所有字段与本次相同，返回已有 `seq`；内容不同返回 `conflict`。
-- 备注：返回 `Seq` 而不是 `PeerDelivery`；`delivered` / `queued` / `undeliverable` 由 MCP 工具面结合注册表判定，账本不知道 Agent 是否在线。消息只允许挂到非终态任务上，终态任务的后续沟通应新开任务。
+- 备注：返回 `Seq` 而不是 `PeerDelivery`；`delivered` / `queued` / `undeliverable` 由 MCP 工具面结合注册表判定，账本不知道 Agent 是否在线。消息只允许挂到非终态任务上，终态任务的后续沟通应新开任务；**唯一例外是给 lead 的系统通知**——`sender = hub`、`recipient = lead`、`kind = inform` 的通知允许挂到终态任务上，因为终态结果必须在任务已经进入终态之后才能投递（见 7.17 与 13.1）。这个例外只放宽收件人与发送方的组合，其它同侪消息仍按终态拒绝。
 
 ### 7.10 inbox
 
@@ -859,12 +866,27 @@ maintain(now: Timestamp, meta: RequestMeta, progress_retention_days: int = 7,
 - 幂等：可重复执行；保留期边界附近的重复清理只会多删已过期行，结果报告数字不同，但不会破坏仍在保留期内的数据。
 - 备注：执行前先 `flush_progress()`，把已受理的进度落盘。只删 `progress_events`、已读的 `peer_messages`、过期的 `external_events`；**不删** `tasks`、`task_events`、`task_results` 与未读消息。这是已定策略：任务与状态事件是账本的状态权威，永不删除，容量靠监控与后续归档解决。删除过期外部事件后，相关 Agent 的未读数会随之减少，这是保留期的代价。已读消息被清理后，回复消息里的 `refs` 可能指向已删除的原消息；保留期后引用只作线索，不再保证可解析。删除与 `wal_checkpoint(TRUNCATE)` 分开：先提交删除，再做检查点，避免长事务把 WAL 撑大。
 
+### 7.17 result
+
+```python
+result(task_id: TaskId) -> TaskResult | None
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 要取结果的任务 | 无 |
+
+- 返回：`task_results` 里该任务的结果行，组装成 `TaskResult`；任务存在但尚未交结果（如仍在 `running`、`blocked`，或已 `failed` / `cancelled`）时返回 `None`。
+- 错误：`unavailable`（拿不到读连接、IO 失败、库文件损坏、`user_version` 高于当前实现）、`internal`；**不因为任务不存在或没有结果返回 `not_found`**，与 `task` 的「不存在返回 `None`」口径一致，由调用方决定映射。
+- 幂等：天然幂等，只读。
+- 备注：这是 top_design 6.4 新增的只读接口，供调度器在终态后组 `LeadNotice`、供 MCP 工具面的 `task.wait` 返回结果摘要。它只开一个 `read_tx` 读 `task_results` 一行，**不写审计、不改状态、不读 `task_events` / 进度**；需要状态时调用方另调 `task`。结果行里的 `summary` 最长 16 KiB，调度器与 `task.wait` 各自按自己的上限（`LeadNotice.summary` 2 KiB）截断，账本不替它们截断。
+
 ## 8. 调用时序
 
 画图与说明的规则：
 
 - 参与者取自「设计结构」里的函数、公共流水线与持久化资源；**参与本次调用的元素一个都不能省**。公共流水线（`write_tx`、`read_tx`、`next_seq`、`serde`）按实际出现画成独立参与者，不折叠成黑盒。
-- 读取类接口按使用场景合并：`task` 与 `events` 合成一次 `task.status` 读取，`append_progress` 与 `progress` 合成「入缓冲 + 批量刷写 + 读取」一张图；启动恢复与保留期维护是批处理，用 9 的流程图表达，不硬画成请求响应式的时序图。
+- 读取类接口按使用场景合并：`task` 与 `events` 合成一次 `task.status` 读取，`append_progress` 与 `progress` 合成「入缓冲 + 批量刷写 + 读取」一张图；`result` 单独一张（只读结果，不与 `task` 合并，调用方可能只关心结果）；启动恢复与保留期维护是批处理，用 9 的流程图表达，不硬画成请求响应式的时序图。
 - 每张图先写「过程 / 调用方 / 输入 / 输出」，再给有序列表；列表编号与图中 `autonumber` 的编号一一对应。
 - 每一步写清：① 输入来自前面哪一步的产出；② 对输入做了什么；③ 产出什么。第 1 步先把调用方与请求定义清楚。
 - 图只画成功路径；非法迁移、越权、配额超限等错误分支写在 7 的接口规格与 9.1 的处理流程里，不塞进每张图。
@@ -1358,6 +1380,33 @@ sequenceDiagram
 9. `read_tx` 结束读事务。
 10. `unread` 把 `UnreadCounts(peer, event)` 返回给 `inject_unread`。
 
+### 8.13 result
+
+过程：一次结果读取；调用方：任务调度器（终态后组通知）或 MCP 工具面（`task.wait` 返回结果）；输入：`TaskId`；输出：`TaskResult | None`。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 调度器 / MCP task_wait
+    participant L as result
+    participant R as read_tx
+    participant T as task_results
+
+    C->>L: result(task_id)
+    L->>R: begin_read()
+    R->>T: SELECT summary, refs, usage WHERE task_id = ?
+    T-->>R: ResultRow 或空
+    R-->>L: end_read()
+    L-->>C: TaskResult | None
+```
+
+1. 调用方（任务调度器在 `release_agent` 的 `done` 分支，或 MCP 工具面的 `task_wait` 在任务终态时）把 `task_id` 交给 `result`。
+2. `result` 从只读连接池借连接，开 `begin_read()` 读事务。
+3. 在读事务里按 `task_id` 查 `task_results` 一行，取 `summary`、`refs`、`usage`。
+4. `task_results` 返回一行 `ResultRow`，或空结果。
+5. `read_tx` 结束读事务，把行交回 `result`。
+6. `result` 把行组装成 `TaskResult` 返回；空结果返回 `None`，由调用方自行决定是「还没交结果」还是「任务不存在」。
+
 ## 9. 处理流程
 
 ### 9.1 一次写请求的处理流程
@@ -1448,7 +1497,7 @@ flowchart TD
 规则：
 
 - 只在 `COMMIT` 成功后投递；投递失败不回滚业务写入，但审计日志会按自己的背压与兜底策略处理，账本不重试。
-- 读接口不写审计，因此不带 `trace_id`；它们随调用方的 `tools/call` 记录留痕，账本不重复记。
+- 读接口（`task`、`result`、`events`、`page`、`progress`、`inbox`、`event_page`、`unread`、`unfinished`）不写审计，因此不带 `trace_id`；它们随调用方的 `tools/call` 记录留痕，账本不重复记。
 - 调度器自己也会写 `layer = sched` 的派发记录；账本的 `layer = hub` 记录是「状态已落库」的视角，两者用同一个 `trace_id` 串起来，不互相替代。
 - 审计里不出现 `goal`、`acceptance`、`summary`、`body` 等正文；需要正文时看任务结果或收件箱，不在审计里重复。
 - 失败（`invalid_argument`、`conflict`、`denied`）不在这里写；MCP 工具面按每次 `tools/call` 写一条带错误码的记录，避免一次失败出现两条审计。
@@ -1470,6 +1519,8 @@ flowchart TD
 | 进度批量 | `append_progress` 返回 `Ack` 时未落盘；满 1000 条或 200 ms 后由 `flush_progress` 一次提交；flush 后 `progress` 可见；崩溃丢最后一批；缓冲满背压不丢事件；关闭、维护、备份前先 flush |
 | 迁移 | 旧版本库按序迁移；迁移前有 `VACUUM INTO` 备份；失败回滚并拒绝启动；`user_version` 高于当前拒绝启动；迁移后 `quick_check` 与关键查询通过 |
 | 未读 | `unread` 的 `peer` 与 `event` 分别对应未读行与游标之后的行；没有游标视为 0 |
+| 结果只读 | `result` 对未交结果的任务返回 `None`，对 `done` 返回与 `attach_result` 写入一致的字段；不写审计、不改状态；`unavailable` 与 `task` 一致 |
+| 终态通知 | `sender = hub`、`recipient = lead`、`kind = inform` 的消息允许挂到终态任务上并返回 `Seq`；其它发送方/接收方组合挂终态任务仍返回 `conflict` |
 | 恢复 | 用含 `queued` / `running` / `blocked` 的库启动，`unfinished` 全部列出；`open_db` 不自动改状态；`quick_check` 失败时拒绝启动 |
 | 备份 | 用 SQLite 在线备份恢复到新文件后能正常打开；不提供审计重建接口 |
 | 维护 | 保留期边界（刚过期、刚进保留期）；只删旁路行，不删任务与状态事件；检查点后 WAL 被截断 |
@@ -1484,6 +1535,7 @@ flowchart TD
 | --- | --- |
 | 任务账本的职责：落 SQLite、供重启恢复、只存当前状态 | 1、5、7.15 |
 | 一次派活：建任务、写进度、交结果 | 7.1、7.3、7.7、8.1、8.3、8.6 |
+| 一次派活：调度器终态后读结果并投递 lead | 7.17、8.13 |
 | worker 之间通信：落消息、取未读、回复 | 7.9–7.11、8.7–8.9 |
 | 订阅与直通：事件落库、按游标补取 | 7.12–7.14、8.10–8.12、9.4 |
 | 状态、持久化与失败模式 | 5.4、5.7、9.2 |
@@ -1497,6 +1549,7 @@ flowchart TD
 | `transition` | 7.2 | 增加 `meta`、`assignee` |
 | `attach_result` | 7.3 | 返回值从 `Ack` 改为 `TaskEvent`，增加 `meta`、`at` |
 | `task` | 7.4 | 一致 |
+| `result` | 7.17 | 新增只读接口；不存在或未交结果都返回 `None`，不写审计 |
 | `events` | 7.5 | 增加 200 条上限 |
 | `page` | 7.6 | 一致；`TaskFilter` 增加 `cursor`，`worker` 过滤对排队任务再匹配 `tasks.worker` |
 | 未列：同侪消息 | 7.9–7.11 | 补齐 `append_message` / `inbox` / `reply` |
@@ -1514,6 +1567,7 @@ flowchart TD
 | `transition` | 8.2 |
 | `attach_result` | 8.3 |
 | `task` / `events` | 8.4 |
+| `result` | 8.13 |
 | `page` | 8.5 |
 | `append_progress` / `flush_progress` / `progress` | 8.6 |
 | `append_message` | 8.7 |
@@ -1539,6 +1593,8 @@ flowchart TD
 - **`rebuild_from_audit`**：`top_design` 6.4 列了这个接口，本文移除；灾备只靠 SQLite 在线备份，审计日志不做状态重建。`top_design` 需同步删除该接口，`structure.md` 里「账本损坏可从审计重放恢复」也要改成只靠 SQLite 备份。
 - **账本与审计的分工**：`structure.md` 的权限时序图把审计写成落在账本；本文明确审计是独立组件，账本只在任务状态迁移后投递摘要，权限决策的审计由 ACP 客户端直接写。
 - **旧模型**：`spec.md` 里的房间、待办与 `waiting_reply` 已被 `structure.md` 的 `peer.*` 与六态状态机取代；本文只对齐 `structure.md` / `top_design.md`，不实现房间模型。
+- **终态任务上的 lead 通知**：`structure.md` 与 `top_design.md` 只说「结果投给 lead」，没有说清账本对终态任务的消息限制。本文明确：`hub → lead` 的 `inform` 通知是唯一允许挂到终态任务上的消息（见 7.9），否则任务一旦 `done`，调度器就再也投不出终态通知。建议在 `top_design` 的 `PeerMessage` 或 6.4 的 `append_message` 说明里补这句例外，供实现与测试对齐。
+- **`result` 的落点**：`top_design` 6.4 已按本次设计新增 `result(task_id) -> TaskResult | None`；本文 7.17 / 8.13 给出明细。它只读、不写审计，与 `task` 的口径一致。
 
 ## 13. 未决问题
 
@@ -1555,6 +1611,7 @@ flowchart TD
 - **投递语义（2026-12-12）**：`inbox` 返回即标记、不带过滤的 `event.inbox` 返回即推进游标，接受 at-most-once；提交后响应丢失则这一批不重投。理由：与 `spec.md` 的「不重复投递」一致，消息与事件是协作提示、不是权威状态，丢了可由任务重试或 lead 重问补；改成确认机制会把重复处理引进来。
 - **两处 refs（2026-12-12）**：`Task.refs` 与 `TaskResult.refs` 分开存；前者是建任务时的血缘/意图，后者是完成时的交付证据，不在 `attach_result` 时合并。理由：两者写入时间与角色不同，合并会失去「原因 vs 结果」的区分；需要一起看时扩读模型，不复制存储。
 - **schema 迁移（2026-12-12）**：向前迁移 + 表重建；用 `user_version` 版本化；迁移前 `VACUUM INTO` 备份；每个迁移一个事务；失败回滚并停服恢复；不提供降级。理由：状态机与接口会演进，必须能改 CHECK/类型；只做加法会让约束永远改不动。
+- **终态结果的读接口与通知例外（2026-12-13）**：新增只读 `result(task_id)`，并在 `append_message` 上给 `hub → lead` 的 `inform` 通知开终态例外。理由：终态通知必须携带最终状态与结果，只能在 `done` / `failed` / `cancelled` 之后生成；若不开口子，lead 永远收不到结果，或者只能收到「迁移前」的旧状态。代价：收件箱里会出现挂在终态任务上的消息，读侧要按 `refs` 里的 `task:<id>` 自行判断；这个例外只放宽这一种发送方/接收方组合，同侪消息的终态限制不变。
 
 ### 13.2 仍未决
 
