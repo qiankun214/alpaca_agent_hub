@@ -20,6 +20,7 @@ alpaca_agent_hub 是一个多 Agent 编排中枢：它把若干个异构编码 A
 | session | ACP 会话句柄。一个 worker 一条常驻会话，跨任务复用。 |
 | turn | 一次 `session/prompt` 到轮次结束的过程，期间通过 `session/update` 流式报进度。 |
 | task | 一次交付契约：目标、验收标准、截止时间与六态状态机。 |
+| 模板 / 实例 | 模板是 `configs/agents.toml` 里的启动预设；实例是按预设拉起的进程，`agent_id` 形如 `模板名#n`。 |
 | peer | worker 之间经 hub 中转、绑定 `task_id` 的点对点消息。 |
 | event | hub 之外的事件（webhook、CI、定时器、文件变化）经事件入口归一化后的记录。 |
 
@@ -119,7 +120,7 @@ queued → running → blocked → queued
 
 规则：
 
-- 派给谁由 lead 在 `task.assign` 里点名；调度器只校验「在册、空闲、能力覆盖、一个 worker 一个任务」，不替 lead 选人，不自行换人。
+- 派给谁由 lead 在 `task.assign` 里点名；调度器只校验「在册、空闲、能力覆盖、一个 worker 一个任务」，不替 lead 选人，不自行换人。点名模板时，调度器优先复用同模板空闲实例，没有才拉起新实例；实例总数受全局 `max_processes` 限制，满员时任务留在队列。
 - 一个 worker 同时最多持有一个 `running` 或 `blocked` 任务（C2）。
 - 截止时间、轮次超时由调度器 `cancel` 并置 `failed`；权限超时置 `blocked`，存活期到期再 `cancelled`。
 - `running` 任务进程退出不自动重跑，置 `failed` 并通知 lead；改派由 lead 新建任务并用 `refs` 指回旧任务。

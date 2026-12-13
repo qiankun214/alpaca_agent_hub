@@ -90,7 +90,7 @@ flowchart LR
 - **任务调度器**：根据 lead 在 `task.assign` 里点名的 worker 与注册表的占用状态，校验「在册、空闲、能力覆盖、一个 worker 一个任务」并下发派活指令，超时 `cancel` 后回报 lead；目标不可用就退回队列并按退避重试，重试耗尽或不可重试才说明原因，不自行换人。任务进入终态后，它读结果并经 ACP 客户端把终态通知投回 lead，再唤醒 `task.wait` 的等待者。
 - **注册表**：根据进程管理报来的启停与调度器写回的占用，维护每个 Agent 的身份、能力与忙闲，输出供 lead 选人的快照（附可拉起的模板）。
 - **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，并负责把结果与待决策投给 lead：lead 会话空闲时同一会话开新 turn 推送，忙或没有会话时落 lead 收件箱。
-- **进程管理**：根据配置里的 Agent 定义与 lead 指定的模板拉起子进程并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
+- **进程管理**：根据配置里的 Agent 定义与 lead 指定的模板维护实例池（复用空闲实例或拉起新实例）并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
 - **任务账本**：根据调度器写入的任务、消息与事件变更落 SQLite，输出重启后供调度器恢复的历史。它只存「现在是什么状态」，发生过什么由审计日志承担。
 - **审计日志**：根据协议层、工具面、调度、进程管理与事件入口的每一次信息传递，按序追加 JSON Lines 并算哈希链，负责脱敏、按日轮转与保留期清理，输出可离线检索的事件流。它不参与业务判定，只记不改。
 - **事件入口**：根据外部系统经本机 Unix socket 或 `alpaca_agent_hub event` 命令行投来的事件（webhook、CI 回调、定时器、文件变化），校验来源、归一化成统一格式，写入任务账本并唤醒挂起的订阅者，输出标准事件。
@@ -124,7 +124,7 @@ sequenceDiagram
     M->>R: 取在册 Agent 的能力、忙闲与模板
     R-->>M: 快照
     M-->>L: 快照
-    L->>L: 决定派给谁（在册 worker 或某个模板新建）
+    L->>L: 决定派给谁（在册 worker 或某个模板）
     L->>M: MCP task.assign(goal, acceptance, deadline, worker)
     M->>K: 校验参数，建任务入队（queued）并落库
     M-->>L: 任务号 + queued，立即返回
@@ -134,7 +134,7 @@ sequenceDiagram
     alt 在册且可用
         R-->>S: 可用
         S->>R: 标记占用
-    else lead 点名的是模板（需要新建）
+    else lead 点名的是模板（有空闲实例则复用，否则新建）
         S->>P: 按该模板拉起新 worker
         P->>P: 启动子进程（工作目录、环境变量、凭据）
         P->>R: 注册身份与能力，置 idle
@@ -177,7 +177,7 @@ sequenceDiagram
 四点说明：
 
 - **选人归 lead**：候选比较、任务与人的匹配、拆分粒度都在 lead 的推理里完成；hub 只维护可被查询的事实（谁在、谁忙、会什么），并守住「一个 worker 一个任务」这条硬约束。这样同一条任务每次派给谁可以被复盘（lead 的决策在对话里），hub 侧也不需要模型。
-- **复用与新建**：lead 点名在册 worker 就直接 `session/prompt`；点名模板才走「进程管理拉起 → initialize → session/new」的完整握手。新建贵在握手与冷启动，所以 lead 在 `agent.list` 里能直接看到谁空闲。
+- **复用与新建**：lead 点名在册 worker 就直接 `session/prompt`；点名模板时，调度器先找该模板的空闲实例，找到就复用，没有才走「进程管理拉起 → initialize → session/new」的完整握手。每个实例的 `agent_id` 形如 `模板名#n`，模板名本身不是实例名；同一模板可以有多个实例；实例都忙且全局进程数未满时再拉起，全局满时任务留在队列，等实例释放再派；实例总数受全局进程上限约束。新建贵在握手与冷启动，所以 lead 在 `agent.list` 里能直接看到谁空闲。
 - **注册与占用分工**：进程管理只负责把进程拉起来、向注册表登记在线与能力，占用由调度器写；两者都完成，这个 worker 才进入可派活状态。
 - **结果怎么回 lead**：`task.complete` 落账后由调度器读结果、经 ACP 客户端投递；lead 会话空闲就同一会话开新 turn 推送，忙或没有会话就落收件箱，同一条通知只走一条路。lead 也可以不等推送，在同一个 turn 里用 `task.wait` 长轮询等任务到终态（最多 60 秒），到点返回当前快照。
 
@@ -190,7 +190,7 @@ sequenceDiagram
 | MCP 工具面 | 校验身份与参数，转成账本与注册表的动作 | 任务号、快照、回执、`task.wait` 的等待结果 |
 | 任务调度器 | 取队列、校验 lead 点名的 worker、下发、超时 `cancel` 并回报；终态后读结果、`notify_lead` 投递、`wake_task` 唤醒等待者 | 派活与启停指令、`LeadNotice` |
 | 注册表 | 回答能力与忙闲，登记与释放占用 | 候选快照、占用状态 |
-| 进程管理 | lead 点名模板时启动子进程、登记在线、交回连接 | stdio 连接 |
+| 进程管理 | lead 点名模板时复用空闲实例或启动子进程、登记在线、交回连接 | stdio 连接 |
 | ACP 客户端 | 新 worker 走 initialize 与 session/new，之后发 prompt、收 update；按忙闲把结果与待决策推给 lead 或落收件箱 | 轮次、进度事件、`LeadDelivery` |
 | 任务账本 | 落任务、结果与事件，供重启恢复 | 可重放的历史 |
 | worker | 执行任务、报进度、交结果 | `task.complete` |
@@ -481,7 +481,7 @@ timeout_s = 180                                        # 从升级起算，含 l
 | 工具 | 调用方 | 参数 | 返回与副作用 |
 | --- | --- | --- | --- |
 | `agent.list` | lead / worker | `capability`（可选） | 在册 Agent 的能力、忙闲、当前任务号与可拉起模板，供 lead 选人 |
-| `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（必填，在册名或模板名）、`capabilities`（可选） | 建任务入队，立即返回任务号与 `queued`；派发时目标不可用则回队列并按退避重试，重试耗尽或不可重试才通知 lead，不自行换人、不在工具面同步报错 |
+| `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（必填，在册实例名或模板名）、`capabilities`（可选） | 建任务入队，立即返回任务号与 `queued`；派发时目标不可用则回队列并按退避重试，重试耗尽或不可重试才通知 lead，不自行换人、不在工具面同步报错 |
 | `task.status` | lead / worker | `task_id` | 任务状态机当前值、最近状态变化、占用者 |
 | `task.list` | lead | `state`、`worker`、`limit`、`cursor` | 任务清单，用于盘点在飞与积压 |
 | `task.complete` | worker | `task_id`、`summary`、`refs`、`usage`（可选） | 任务置 `done`，结果由调度器投给 lead，释放 worker；重复调用幂等 |

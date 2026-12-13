@@ -204,7 +204,7 @@ Agent 忙闲。
 | `workdir` | `str` | 工作目录；缺省为 hub 工作目录 `.` | `"."` |
 | `env_keys` | `tuple[str, ...]` | 需要注入的环境变量键名，只存键不存值 | `()` |
 
-`agent_id` 由 `template.name` 派生：一个模板同时只有一个存活进程；需要并行实例时配多个模板名。
+模板是预设，不是实例：一个模板可拉起多个实例，实例 `agent_id` 由进程管理分配，格式为 `template.name#n`（`#1`、`#2`…，跳过仍存活的实例）；模板名不得包含 `#`，避免与实例名冲突；同一模板的实例共享 `command` / `args` / `env` / `workdir`，由调度器派给空闲实例，全局进程数受 `max_processes` 限制。
 
 ### 5.5 AgentDescriptor
 
@@ -238,7 +238,7 @@ lead 派活时的任务描述，`task.assign` 的请求体。
 | `goal` | `str` | 任务目标，上限 8 KiB | 无 |
 | `acceptance` | `str` | 验收标准，上限 2 KiB | 无 |
 | `deadline` | `Timestamp` | 截止时间，必须晚于当前时间 | 无 |
-| `worker` | `str` | lead 点名的在册名或模板名 | 无 |
+| `worker` | `str` | lead 点名的在册实例名或模板名 | 无 |
 | `capabilities` | `tuple[Capability, ...]` | 要求的能力标签，供调度校验覆盖 | `()` |
 
 ### 5.8 Task
@@ -679,7 +679,7 @@ event.inbox(EventQuery) -> EventPage
 event.list(EventQuery) -> EventPage
 ```
 
-`AgentQuery` 是 `{capability: Capability | None}` 的查询对象。所有工具返回都附 `unread_peer` 与 `unread_event` 两个计数。`wake_task(task_id, TaskView)` 与 `on_event(ExternalEvent)` 是工具面暴露给调度器/事件入口的进程内回调，不是 MCP 工具，不计入 15 个工具。
+`AgentQuery` 是 `{capability: Capability | None, template: TemplateName | None}` 的查询对象；`agent.list` 只暴露 `capability`，调度器内部用 `template` 找同模板的空闲实例。所有工具返回都附 `unread_peer` 与 `unread_event` 两个计数。`wake_task(task_id, TaskView)` 与 `on_event(ExternalEvent)` 是工具面暴露给调度器/事件入口的进程内回调，不是 MCP 工具，不计入 15 个工具。
 
 ### 6.2 任务调度器
 
@@ -767,7 +767,8 @@ def on_round_finished(task_id: TaskId, outcome: RoundOutcome) -> None
 ### 6.6 进程管理
 
 ```python
-spawn(template: AgentTemplate, reason: str, meta: RequestMeta) -> ProcessInfo
+spawn(template: AgentTemplate, reason: str, meta: RequestMeta,
+      agent_id: AgentId | None = None) -> ProcessInfo
 stop(agent_id: AgentId, reason: str, meta: RequestMeta) -> Ack
 status(agent_id: AgentId) -> ProcessInfo | None
 list_status() -> tuple[ProcessInfo, ...]
@@ -775,7 +776,7 @@ channel(agent_id: AgentId) -> AgentChannel | None
 on_exit(agent_id: AgentId, exit_code: int) -> None
 ```
 
-`spawn` 同步阻塞到登记完成并返回 `ProcessInfo(state=ready)`；`list_status` 一次返回全部进程快照，供看板避免逐个调用；`channel` 只读，返回原始 stdio 通道，不存在或未就绪时为 `None`。
+`spawn` 同步阻塞到登记完成并返回 `ProcessInfo(state=ready)`；`agent_id` 为空时由进程管理分配实例名（`template.name#1`、`#2`…），显式传入时必须未被存活实例占用；实例总数受全局 `max_processes` 限制，满员返回 `unavailable`；`list_status` 一次返回全部进程快照，供看板避免逐个调用；`channel` 只读，返回原始 stdio 通道，不存在或未就绪时为 `None`。
 
 ### 6.7 事件入口
 

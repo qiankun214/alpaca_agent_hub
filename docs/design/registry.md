@@ -195,11 +195,12 @@ flowchart TB
 
 ### 4.2 AgentQuery
 
-`agent.list` 与看板共用的查询条件；top_design 只在 6.1 行内写了 `{capability: Capability | None}`，这里补成正式结构。
+`agent.list`、看板与调度器共用的查询条件；top_design 6.1 行内写 `{capability, template}`，这里补成正式结构。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `capability` | `Capability \| None` | 只返回具备该标签的 Agent；`None` 或空串表示不过滤 | `None` |
+| `template` | `TemplateName \| None` | 只返回由该模板拉起的实例；`None` 表示不过滤 | `None` |
 
 ### 4.3 TemplateCatalog
 
@@ -247,7 +248,7 @@ flowchart TB
 
 | 列 | 类型 | 约束 | 说明 |
 | --- | --- | --- | --- |
-| `name` | `TemplateName` | 主键，唯一，≤ 64 字符 | 模板名，lead 点名时用 |
+| `name` | `TemplateName` | 主键，唯一，≤ 64 字符，不含 `#` | 模板名，lead 点名时用 |
 | `adapter` | `str` | 非空 | `claude` / `codex` / `dsh` / `gemini` 等适配器名 |
 | `command` | `str` | 非空 | 启动命令 |
 | `args` | `tuple[str, ...]` | 只读 | 命令参数 |
@@ -311,7 +312,7 @@ flowchart TB
 
 | 字段 | 上限 | 超限行为 |
 | --- | --- | --- |
-| `agent_id` | 1..64 字符，匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*$` | `invalid_argument` |
+| `agent_id` | 1..64 字符，匹配 `^[A-Za-z0-9][A-Za-z0-9._#-]*$`（`#` 只用于模板实例序号） | `invalid_argument` |
 | `capabilities` | 至多 16 个标签，每个 1..32 字符，不含空白与控制字符 | `invalid_argument` |
 | `template` | 1..64 字符，且必须在模板目录里 | `invalid_argument` |
 | `reason` | ≤ 512 B | `invalid_argument` |
@@ -486,11 +487,12 @@ page(query: AgentQuery) -> AgentPage
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `query.capability` | `Capability \| None` | 只返回具备该标签的 Agent；空表示全部 | `None` |
+| `query.template` | `TemplateName \| None` | 只返回由该模板拉起的实例；空表示全部 | `None` |
 
 - 返回：`AgentPage`；`agents` 含全部状态，按 `agent_id` 升序；`templates` 全量，按 `name` 升序。
 - 错误：无；查询对象由进程内调用方构造，类型错误属于代码缺陷。
 - 幂等：天然幂等，只读。
-- 备注：`page` 不缓存、不分页；每次调用都生成新快照。看板导出与 `agent.list` 共用它，但看板只读 `agents`，不看 `templates`。
+- 备注：`page` 不缓存、不分页；每次调用都生成新快照。`capability` 与 `template` 可同时使用，取交集。看板导出与 `agent.list` 共用它，但看板只读 `agents`，不看 `templates`；调度器用 `template` 找同模板空闲实例。
 
 ## 8. 调用时序
 

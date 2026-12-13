@@ -48,7 +48,7 @@
 | ACP 客户端 | `track_question(ask, task_id, agent_id, session_id, trace_id)` | 通知 | 升级时登记问题镜像，供超时收尾查 `task_id` |
 | 进程管理 | `release_agent(agent_id, meta)` | 通知（`on_exit` 适配） | 进程退出后释放占用并按账本状态处置任务；必须先于同名重新 `register` |
 | 调度器 → 任务账本 | `task`、`events`、`transition`、`result`、`unfinished` | 同步 | `task` / `events` / `unfinished` / `result` 读；`transition` 推进状态；终态后读 `result` 组通知，`task` + `events` 组 `TaskView` 供 `wake_task` |
-| 调度器 → 注册表 | `get`、`page`、`occupy`、`release` | 同步 | 四项校验、取模板、占用与释放；注册表纯内存，调用短 |
+| 调度器 → 注册表 | `get`、`page`、`occupy`、`release` | 同步 | 四项校验、取模板、找同模板空闲实例、占用与释放；注册表纯内存，调用短 |
 | 调度器 → ACP 客户端 | `ensure_session`、`prompt`、`cancel`、`close`、`notify_lead` | 异步 | 建会话、发轮次、投递 lead 通知；`notify_lead` 返回 `LeadDelivery` |
 | 调度器 → MCP 工具面 | `wake_task(task_id, TaskView)` | 通知（回调） | 任务进入终态后唤醒 `task.wait` 等待者；工具面注册的进程内回调，不是 MCP 工具 |
 | 调度器 → 进程管理 | `spawn`、`stop`、`channel` | `spawn` 用 `asyncio.to_thread` 包同步调用；`stop` 异步；`channel` 同步只读 | 只有模板路径用 `spawn`；`spawn` 阻塞到 `Popen` 与 `register` 完成并返回 `ProcessInfo(state=ready)`；两条路径都经 `channel` 取 stdio 通道 |
@@ -703,7 +703,7 @@ async dispatch(task_id: TaskId, meta: RequestMeta) -> DispatchOutcome
 - 返回：`DispatchOutcome`。成功进入 `running` 时 `status = dispatched` 并带 `agent_id`；可重试或需排队时 `status = queued` 并带 `reason` / `retry_at`；终态、参数非法或目标不存在时 `status = rejected` 并带 `error`。
 - 错误：`invalid_argument`（`task_id` 非正整数）、`not_found`（账本无此任务、目标既不在册也不是模板）、`conflict`（任务已终态、已在飞、账本迁移被拒）、`unavailable`（队列/账本/注册表/会话不可用、hub 关闭）、`timeout`（`ensure_session`、`prompt` 超时）、`internal`。
 - 幂等：**不重复派发**。同一任务已有 `DispatchRecord` 时返回 `queued`（`reason = inflight`），不再 occupy、不再 prompt；同一任务已 `running` 时返回 `rejected`（`conflict`）。重复调用可能消耗一次退避计数，但不会产生第二个轮次。
-- 备注：正常路径由 `submit` 排的调度任务调用，MCP 工具面不阻塞等它；`dispatch` 也是修复入口（队列丢失、重启后手工重试）。它先按 7.2 的规格做四项校验；在册目标走 `occupy → channel → ensure_session → prompt → transition(running)`，模板目标走 8.3 的 `spawn（阻塞到 ready 且已 register）→ channel → ensure_session → occupy → prompt → transition(running)`。任一步失败按 9.1 的补偿表回滚；`transition` 失败时先 `session/cancel` 再 `release`，不允许留下「worker 在跑、账本还是 queued」的半状态。
+- 备注：模板目标先查同模板空闲实例，找到就复用，不重复拉起；正常路径由 `submit` 排的调度任务调用，MCP 工具面不阻塞等它；`dispatch` 也是修复入口（队列丢失、重启后手工重试）。它先按 7.2 的规格做四项校验；在册目标走 `occupy → channel → ensure_session → prompt → transition(running)`，模板目标先 `page(AgentQuery(template=name))` 找空闲实例：找到就复用（走 8.2 在册路径），没有才走 8.3 的 `spawn（阻塞到 ready 且已 register）→ channel → ensure_session → occupy → prompt → transition(running)`。任一步失败按 9.1 的补偿表回滚；`transition` 失败时先 `session/cancel` 再 `release`，不允许留下「worker 在跑、账本还是 queued」的半状态。
 
 ### 7.3 on_round_finished
 
@@ -773,7 +773,7 @@ def release_agent(agent_id: AgentId, meta: RequestMeta | None = None) -> None
   - **进程退出，账本 `blocked`**：若未过截止且 `attempts < max_attempts`，`transition(blocked → queued)` 并放回队列，这是非终态，**不投递也不唤醒**；否则 `transition(blocked → cancelled)`，再 `notify_lead(task_cancelled)`、`wake_task`，然后 `release`；
   - **进程退出，账本 `queued`**：只 `release`，队列项保留。
   任务已终态（`failed` / `cancelled`）时只释放，不重新迁移、不重复通知；通知失败只记日志，不改变已经定下的状态。
-  释放或取消后，若该 `agent_id` 的桶里还有等待项，把最早一条的 `next_attempt_at` 提前到当前时间并 arm 0 秒 `DISPATCH_BACKOFF`，由 `on_timer` 统一触发下一次 `dispatch`；不在释放路径里直接调 `dispatch`，避免重入。
+  释放或取消后，按任务 `TaskSpec.worker` 对应的桶（模板任务回到模板桶，实例任务回到实例桶）找等待项；有则把最早一条的 `next_attempt_at` 提前到当前时间并 arm 0 秒 `DISPATCH_BACKOFF`，由 `on_timer` 统一触发下一次 `dispatch`；不在释放路径里直接调 `dispatch`，避免重入。空闲实例由下一次 `dispatch` 的 `page(template)` 复用。
   进程退出时 `session/cancel` 不保证送达（进程可能已死），调度器不依赖它；它只保证账本状态与占用一起清掉。若账本此刻 `unavailable`，先 `release`（进程已不在，占用必须清），任务处置留到下一次 `reconcile`，并记一条错误日志；这是「宁可丢一次调度信息，不留半占用」的取舍。
   调用顺序要求：进程管理要先调 `release_agent`，再让同名 worker `register`；否则注册表会因 `current_task` 非空返回 `conflict`（注册表 design 7.1）。
 
@@ -901,7 +901,7 @@ sequenceDiagram
 4. `dispatch` 向 `inflight_table` 写入 `DispatchRecord(phase=admitted, dispatch_tries)`，输入是第 3 步的条目与目标；这一步是本地并发的闸门。
 5. `inflight_table` 返回已登记的 `DispatchRecord`；同一 `task_id` 已有记录时 `dispatch` 直接返回 `queued(reason=inflight)`，不重复走后续步骤。
 6. `dispatch` 向注册表 `get(worker_key)`，输入是 `QueueEntry.worker_key`，输出该名字的 `AgentDescriptor` 或 `None`。
-7. 注册表返回 `AgentDescriptor(state, capabilities, current_task)`；返回 `None` 且名字在模板目录里时转入 8.3 的模板路径，否则按 `not_registered` 失败。
+7. 注册表返回 `AgentDescriptor(state, capabilities, current_task)`；返回 `None` 且名字在模板目录里时，先 `page(AgentQuery(template=name))` 找空闲实例——找到就把该描述符代入第 8 步继续（按在册路径占用/建会话），没有才转入 8.3 的 spawn 路径；名字既不在册也不是模板时按 `not_registered` 失败。
 8. `dispatch` 把 `TaskSpec` 与第 7 步的 `AgentDescriptor` 交给 `admit_dispatch`，开始四项校验。
 9. `check_registered`：输入 `AgentDescriptor`，检查名字在册且状态不是 `offline`；通过时输出「在册且在线」，否则输出 `not_found` / `unavailable`。
 10. `check_idle`：输入 `AgentDescriptor.state` 与 `current_task`，检查 `state = idle` 且 `current_task = None`；忙碌或已持有任务时输出 `busy`。
@@ -927,9 +927,9 @@ sequenceDiagram
 30. `dispatch` 向审计日志投递 `AuditRecord(layer=sched, kind=sched.dispatch)`，参数含 `task_id`、`agent_id`、`round_id`、`attempts`、`spawned=false`，不含任务正文。
 31. `dispatch` 把 `DispatchOutcome(status=dispatched, task_id, agent_id)` 返回给调度任务；调用方从这里开始只等回调与定时器，不再持有派发中的记录。
 
-### 8.3 dispatch（模板新建）
+### 8.3 dispatch（模板新建，仅无空闲实例）
 
-过程：一次模板目标派发；调用方：`submit` 排的调度任务或显式修复入口；输入：`TaskId`、`RequestMeta` 与 lead 点名的模板名；输出：`DispatchOutcome(dispatched, 新 agent_id)`。
+过程：一次模板目标派发，且 8.2 的 `page` 未找到同模板空闲实例；调用方：`submit` 排的调度任务或显式修复入口；输入：`TaskId`、`RequestMeta` 与 lead 点名的模板名；输出：`DispatchOutcome(dispatched, 新 agent_id)`。
 
 ```mermaid
 sequenceDiagram
@@ -986,7 +986,7 @@ sequenceDiagram
     D-->>C: DispatchOutcome(dispatched, agent_id)
 ```
 
-1. 调度任务把 `task_id` 与 `RequestMeta` 交给 `dispatch`；第 2–3 步同 8.2，从 `queue_index` claim 出 `QueueEntry(worker_key=模板名)`。
+1. 调度任务把 `task_id` 与 `RequestMeta` 交给 `dispatch`；`dispatch` 已按 8.2 的说明用 `page(AgentQuery(template=name))` 确认没有空闲实例，第 2–3 步同 8.2，从 `queue_index` claim 出 `QueueEntry(worker_key=模板名)`。
 2. `dispatch` 向 `queue_index` 调 `claim(task_id)`，出队并返回条目；条目里的 `worker_key` 是 lead 点名的模板名，不是已在册的 Agent 名。
 3. `queue_index` 返回 `QueueEntry`；`dispatch` 从这里开始走模板分支，不再假设目标已在册。
 4. `dispatch` 先向注册表 `get(模板名)`，确认这个名字当前不是在册 Agent；输入是模板名，输出 `AgentDescriptor` 或 `None`。
@@ -1263,7 +1263,9 @@ flowchart TD
     C -- 是 --> O["occupy(agent_id, task_id, meta)"]
     O -- false --> R1
     O -- true --> U["channel → ensure_session"]
-    D -- 模板 --> S1["spawn（阻塞到 ready，内部 register）→ get(agent_id)"]
+    D -- 模板 --> F{"同模板有空闲实例？"}
+    F -- 是 --> C
+    F -- 否 --> S1["spawn（阻塞到 ready，内部 register）→ get(agent_id)"]
     S1 -- 拉起/登记失败 --> R2["stop(agent_id) + 回队列/判 failed + 退避"]
     S1 -- 成功 --> C4{"admit_dispatch 四项校验通过？"}
     C4 -- 否 --> R2
@@ -1285,6 +1287,8 @@ flowchart TD
     C2 --> Z1
     C3 --> Z1
 ```
+
+模板目标先 `page(AgentQuery(template=name))` 找 `idle` 且 `current_task = None` 的实例；找到就转 8.2 在册路径复用，不 spawn；没有空闲实例才走 `S1` 的 spawn（受 `max_processes` 全局上限约束）。
 
 可重试失败（`busy` / `offline` / `not_registered` / 通道或会话 `unavailable` / 等注册与握手 `timeout`）只退避重排，不通知 lead；只有不可重试（`capability`、名字既不在册也不是模板、截止已过、`brief` 超长）或重试耗尽才 `notify_lead(task_failed)` 并按终态唤醒。
 
@@ -1552,7 +1556,7 @@ flowchart TD
 - **队列权威与重建（2026-12-13）**：账本是队列的权威，`queue_index` 只是按 `worker_key` 分桶的派生索引；启动时 `reconcile` 用 `unfinished()` 重建，运行期发现账本 `queued` 而没有条目时补建。理由：队列位置是进程内调度事实，账本状态才是权威；只存内存不会在重启后留下过期条目。代价：`dispatch_tries` 与 `next_attempt_at` 不持久化，重启后重试计数归零；由截止时间兜底，避免无限重试。
 - **队内排序（2026-12-13）**：同一 `worker_key` 桶内按 `deadline` 升序，同一截止时间按 `task_id` 升序（FIFO）；跨桶不比较。理由：lead 用截止时间表达紧急程度，EDF 比纯 FIFO 更少误期；`task_id` 兜底保证顺序稳定可测。代价：不支持显式优先级，lead 要插队只能改截止时间或新建任务。
 - **派发各步与补偿（2026-12-13）**：在册路径固定 `occupy → channel → ensure_session → prompt → transition(running)`；`occupy` 失败不 release，其后每步（含 `channel` 返回 `None`）失败都 `release` 并把任务回 `queued`；`transition` 失败先 `cancel(session, reason, meta)` 再 `release` 再回队列。理由：账本只在 `transition` 成功后才承认 `running`，先占后派可以把「占用」与「轮次」两个事实分开补偿；不允许半占用、不允许卡在 `running`。代价：`prompt` 成功而 `transition` 失败时，已经产生一次轮次，`cancel` 存在短暂窗口；这是账本不可用时的最小代价。
-- **模板路径顺序（2026-12-13）**：`spawn（阻塞到 ready，内部 register）→ channel → ensure_session → occupy → prompt → transition`；拉起/登记失败、通道为空、握手失败、`occupy` 失败都 `stop(agent_id)` 后回队列，不留半成品 worker。理由：模板任务在 `spawn` 前没有 `agent_id`，无法先占用；`spawn` 已同步登记，可以立刻取通道建会话；先建会话再占用可以避免占到一个还没握手的进程。代价：与在册路径顺序不同，实现要两条分支；同一模板的 `spawn` 串行（`max_spawn_per_template = 1`），冷启动会排队。
+- **模板路径顺序（2026-12-13）**：先找同模板空闲实例，找到就复用；没有才 `spawn（阻塞到 ready，内部 register）→ channel → ensure_session → occupy → prompt → transition`；拉起/登记失败、通道为空、握手失败、`occupy` 失败都 `stop(agent_id)` 后回队列，不留半成品 worker。理由：模板任务在 `spawn` 前没有 `agent_id`，无法先占用；`spawn` 已同步登记，可以立刻取通道建会话；先建会话再占用可以避免占到一个还没握手的进程。代价：与在册路径顺序不同，实现要两条分支；同一模板的并发 `spawn` 串行（`max_spawn_per_template = 1`，这是并发闸门，不是实例上限）；实例总数只受全局 `max_processes` 约束，满员后任务排队。
 - **模板拉起同步返回（2026-12-13）**：删除 `SPAWN_REGISTER` 定时器、`spawn_timeout_s` 与 `spawn_poll_ms`；`spawn` 同步阻塞到 `Popen` 与 `register` 完成并返回 `ProcessInfo(state=ready)`，调度器用 `await asyncio.to_thread(pm.spawn, ...)` 包它，失败直接按 `DispatchFailure(step=spawn)` 补偿。理由：进程管理已经能在一次调用里完成登记，调度器再轮询只会多一个定时器类型与一套代次管理。代价：模板拉起占用一个工作线程；工作线程池要能容纳同时在飞的模板 spawn。
 - **定时器排法（2026-12-13）**：一个定时器线程 + `heapq` + `threading.Condition`；`DEADLINE` / `ROUND_TIMEOUT` / `ROUND_GRACE` / `BLOCKED_TTL` / `DISPATCH_BACKOFF` 共用一个堆；到点用 `call_soon_threadsafe(on_timer)` 回 hub 事件循环，`generation` 让旧项作废。理由：单线程排序成本低，条件变量避免忙等，业务判断仍留在事件循环，符合注册表「只能在事件循环线程调用」的纪律。代价：多一个线程与一套代次管理；`disarm` 是懒删除，堆里会短暂留无效项。
 - **超时的任务状态（2026-12-13）**：截止时间与轮次超时置 `failed`；权限超时置 `blocked`；`blocked` 存活期到期置 `cancelled`。理由：`blocked` 的语义是「等人决策或补信息」，不是「执行失败」；截止/轮次超时是执行或契约失败，置 `failed` 才能让 lead 明确改派；权限超时缺的是人的决定，structure.md 与账本 5.7 都要求 `blocked`。代价：截止一到就 `cancel`，可能差一点完成；lead 需要重新建任务。

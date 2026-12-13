@@ -325,7 +325,7 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskReceipt)
     Note over S,W: 以下为异步继续，不在本次工具返回内
     S->>G: get(task.spec.worker) → AgentDescriptor
-    alt 点名模板
+    alt 点名模板（先找空闲实例，没有才 spawn）
         S->>M: spawn(template, reason, meta) → ProcessInfo(ready)
         M->>G: register(AgentDescriptor)（spawn 内部）
         S->>M: channel(agent_id) → AgentChannel
@@ -355,7 +355,7 @@ sequenceDiagram
 12. `emit_audit` 写 `AuditRecord(method=task.assign)`。
 13. `inject_unread` 后返回 `ToolResultEnvelope(TaskReceipt)`，工具调用到此结束。
 14. 异步继续：调度器调注册表 `get(task.spec.worker)`，输入 lead 点名的在册名或模板名，输出 `AgentDescriptor` 或 `None`。
-15. 点名模板分支：调度器调进程管理 `spawn(template, reason, meta)`，阻塞到 `Popen` 与登记都完成，输出 `ProcessInfo(state=ready)`；没有「等注册」的轮询。
+15. 点名模板分支：调度器先 `page(AgentQuery(template=name))` 找同模板空闲实例；找到就转第 20 步的在册路径复用，没有才调进程管理 `spawn(template, reason, meta)`，阻塞到 `Popen` 与登记都完成，输出 `ProcessInfo(state=ready)`（实例名 `template.name#n`）；没有「等注册」的轮询。
 16. 进程管理在 `spawn` 内部调注册表 `register(AgentDescriptor)`，把新 worker 的身份、能力与进程号登记进去；登记失败时回滚进程并返回错误，不会留下半个 worker。
 17. 调度器调进程管理 `channel(agent_id)`，取该代次的 `stdin`/`stdout` 原始管道、`workdir` 与 `generation`，输出 `AgentChannel`。
 18. 调度器调 ACP 客户端 `ensure_session(agent, channel, meta)`，在事件循环里包装管道并握手，输出 `SessionHandle(session_id, agent_id, capabilities)`。
@@ -1179,13 +1179,13 @@ sequenceDiagram
 | `goal` | `str` | 任务目标，≤ 8 KiB | 无 |
 | `acceptance` | `str` | 验收标准，≤ 2 KiB | 无 |
 | `deadline` | `Timestamp` | 截止时间，必须晚于当前时间 | 无 |
-| `worker` | `str` | 在册名或模板名，lead 点名 | 无 |
+| `worker` | `str` | 在册实例名或模板名，lead 点名 | 无 |
 | `capabilities` | `tuple[Capability, ...]` | 要求的能力标签 | `()` |
 
 - 返回：`TaskReceipt`（`task_id` + `queued`），**不等待执行**。
 - 错误：`invalid_argument`（超长、`deadline` 已过、`worker` 为空）、`conflict`（同 `client_request_id` 但参数不同）、`unavailable`（账本或调度器不可用）。
 - 幂等：按 `client_request_id` 去重；重复提交返回首次的 `TaskReceipt`。
-- 备注：工具面先调账本 `create_task(TaskSpec, meta)` 拿到 `Task`，再调调度器 `submit(Task, meta)`；`submit` 不建任务，`TaskSpec` 里也没有 `task_id`。`worker` 不在册不在这里报错——那是调度器派发时的 `not_found`/`conflict`，工具面只校验非空。派发路径：在册 worker 走 `occupy → channel → ensure_session → prompt → transition`，模板走 `spawn（内部 register）→ channel → ensure_session → occupy → prompt → transition`；两条路径都在 `submit` 返回后的异步段完成，不属于本次工具返回。
+- 备注：工具面先调账本 `create_task(TaskSpec, meta)` 拿到 `Task`，再调调度器 `submit(Task, meta)`；`submit` 不建任务，`TaskSpec` 里也没有 `task_id`。`worker` 不在册（既不是实例也不是模板）不在这里报错——那是调度器派发时的 `not_found`/`conflict`，工具面只校验非空。派发路径：在册 worker 走 `occupy → channel → ensure_session → prompt → transition`，模板走 `spawn（内部 register）→ channel → ensure_session → occupy → prompt → transition`；两条路径都在 `submit` 返回后的异步段完成，不属于本次工具返回。
 
 ### 8.3 task.status
 
