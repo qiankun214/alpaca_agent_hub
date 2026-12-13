@@ -2,32 +2,31 @@
 
 > 本文件是这套系统的规格：要做什么、为什么这么设计、边界在哪、工程约定是什么。
 > 面向实现者与被派进仓库写代码的 AI 助手。仓库速查见 AGENTS.md，怎么跑起来见 README.md。
-> 本文分两部分：前半是系统规格（架构与行为契约），末尾一节是工程约定（环境、命令、分层、编码、测试、变更纪律）。
+> 架构视图以 [structure.md](structure.md) 为准，组件间类型与接口见 [top_design.md](top_design.md)，组件级设计见 [docs/design/](design/)。
 
 ## 一句话
 
-alpaca_agent_hub 是一个多 Agent 编排中枢：它把若干个异构编码 Agent（Claude Code、Codex、Gemini CLI、DeepSeek Harness 等）拉成子进程，由一个主 Agent 接用户任务、拆解后派给 worker，各成员之间通过 hub 中转的消息房间协作。
+alpaca_agent_hub 是一个多 Agent 编排中枢：它把若干个异构编码 Agent（Claude Code、Codex、Gemini CLI、DeepSeek Harness 等）拉成子进程，由 lead 接用户任务、拆解后点名派给 worker；worker 通过 hub 的 MCP 工具交结果、互发点对点消息、订阅外部事件，全程 stdio，不监听端口。
 
 ## 术语
 
-先统一说法，后文不再重复解释。
-
 | 术语 | 含义 |
 | --- | --- |
-| ACP（Agent Client Protocol，智能体客户端协议） | 编辑器与编码 Agent 之间的 JSON-RPC 2.0 协议。编辑器负责界面与权限，Agent 负责推理与动手。 |
-| MCP（Model Context Protocol，模型上下文协议） | Agent 调用外部工具的标准协议。工具由服务器提供，Agent 通过 JSON-RPC 调用。 |
-| hub | 本项目。它同时是 ACP 客户端（拉起并指挥 Agent）和 MCP 服务器（给 Agent 提供协作工具）。 |
-| 主 Agent（lead） | 唯一一个面向用户的 Agent，负责理解需求、拆解任务、分派与汇总。 |
-| worker | 被主 Agent 指派干活的下游 Agent，一个 worker 对应一个独立进程与独立会话。 |
-| 会话（session） | ACP 里的对话句柄。一个 worker 进程可以持有多个会话，本项目按「一个 worker 一个常驻会话」使用。 |
-| 轮次（turn） | 一次 `session/prompt` 请求到该请求结束的完整过程，期间 Agent 通过通知流式报告进度。 |
-| 房间（room） | hub 自己实现的消息空间，成员是 Agent。房间不属于 ACP，是应用层概念。 |
-| 待办（mention） | 一条「@ 某人并要求回复」的消息派生出的记录，带截止时间与状态，必须被 `room.reply` 闭环。 |
-| 投递（delivery） | hub 把消息送到 Agent 手里的动作，分推送与拉取两种通道。 |
+| ACP（Agent Client Protocol，智能体客户端协议） | 编辑器与编码 Agent 之间的 JSON-RPC 2.0 协议。hub 是客户端，负责拉起、派活、收流与权限应答。 |
+| MCP（Model Context Protocol，模型上下文协议） | Agent 调用外部工具的标准协议。hub 是服务器，给 lead 与 worker 提供任务、同侪、事件与决策工具。 |
+| hub | 本项目进程。同时是 ACP 客户端、MCP 服务器与状态持有者。 |
+| lead | 唯一面向用户的 Agent：拆任务、点名派活、验收、汇总，也是权限升级的中间人。 |
+| worker | 被 hub 拉起的执行 Agent；一个会话同时只跑一个任务，也是 MCP 客户端。 |
+| session | ACP 会话句柄。一个 worker 一条常驻会话，跨任务复用。 |
+| turn | 一次 `session/prompt` 到轮次结束的过程，期间通过 `session/update` 流式报进度。 |
+| task | 一次交付契约：目标、验收标准、截止时间与六态状态机。 |
+| 模板 / 实例 | 模板是 `configs/agents.toml` 里的启动预设；实例是按预设拉起的进程，`agent_id` 形如 `模板名#n`。 |
+| peer | worker 之间经 hub 中转、绑定 `task_id` 的点对点消息。 |
+| event | hub 之外的事件（webhook、CI、定时器、文件变化）经事件入口归一化后的记录。 |
 
 ## 这件事要解决什么
 
-单个 Agent 受限于一次会话的上下文与一次只能干一件事：调研、改代码、跑测试、写文档串行做，任何一步长了都会挤爆上下文。可行的分工是：主 Agent 只做规划与验收，具体工作分给多个各管一段的 worker，worker 之间通过 hub 互相递话。
+单个 Agent 受限于一次会话的上下文与一次只能干一件事：调研、改代码、跑测试、写文档串行做，任何一步长了都会挤爆上下文。可行的分工是：lead 只做规划与验收，具体工作分给多个各管一段的 worker，worker 之间通过 hub 互相递话。
 
 于是 hub 必须回答四个问题：
 
@@ -40,11 +39,11 @@ alpaca_agent_hub 是一个多 Agent 编排中枢：它把若干个异构编码 A
 
 明确排除，避免范围漂移：
 
-- 不做编辑器插件。hub 是进程级编排器，用户通过 CLI 或主 Agent 的对话界面交互。
+- 不做编辑器插件。hub 是进程级编排器，用户通过 CLI 或 lead 的对话界面交互。
 - 不自研模型能力。hub 只调度，不推理。
 - 不做通用工作流引擎（DAG、条件分支、重试编排）。任务模型只到「派活—回报」这一层。
 - 第一阶段不做跨机器集群。所有 Agent 与本机 hub 通信。
-- 不做 Agent 之间的自由对话。所有消息经 hub 落库、排序、限流。
+- 不做 AI 聊天室：没有房间、群聊、广播与 @ 待办；只有绑定任务的点对点 `peer.*` 消息。
 
 ## 协议分工
 
@@ -52,25 +51,18 @@ alpaca_agent_hub 是一个多 Agent 编排中枢：它把若干个异构编码 A
 
 | 方向 | 协议 | 用到的原语 | 为什么是它 |
 | --- | --- | --- | --- |
-| hub → Agent（派活、打断、收进度） | ACP | `initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/update` 通知、`session/request_permission` | ACP 就是为「客户端指挥 Agent」设计的，有会话、有轮次、有流式事件、有取消与权限协商。 |
-| Agent → hub（收发消息、领任务、交结果） | MCP | 工具调用 | Agent 侧唯一稳定的「主动动作」是调工具。MCP 已经是所有主流 Agent 的标配，接一次全线可用。 |
+| hub → Agent（派活、打断、收进度） | ACP | `initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/update` 通知、`session/request_permission`、elicitation | ACP 就是为「客户端指挥 Agent」设计的，有会话、有轮次、有流式事件、有取消与权限协商。 |
+| Agent → hub（接任务、交结果、收发消息、订阅事件） | MCP | `tools/call` 与 `tools/list` | Agent 侧唯一稳定的「主动动作」是调工具。MCP 已经是所有主流 Agent 的标配，接一次全线可用。 |
 
-两者不可互换，原因是硬性的：
-
-- ACP 没有「Agent 主动给客户端发一条自由消息」的原语。Agent 到客户端只有会话更新、权限请求、文件与终端操作、elicitation 这几类，全部绑定在当前轮次上。
-- MCP 没有「派活给另一个 Agent」的原语，它只有工具调用，谁在跑、跑多久、要不要取消都不归它管。
-
-所以 hub 的位置是：对 Agent 是 MCP 服务器，对 Agent 进程是 ACP 客户端，对人（可选）是一个 ACP Agent。
+两者不可互换：ACP 没有「Agent 主动给客户端发自由消息」的原语；MCP 没有「派活给另一个 Agent」的原语。hub 的位置是：对 Agent 是 MCP 服务器，对 Agent 进程是 ACP 客户端。
 
 ## 进程与端口
 
-- 每个 Agent 是 hub 拉起的一个子进程，默认用 stdio 传输：一行一条 JSON，hub 写它的标准输入、读它的标准输出。**这种情况下不需要任何端口。**
-- hub 的 MCP 服务有两种形态：
-  - stdio：每个 Agent 子进程各连一份，进程内直连，不需要端口。这是默认形态。
-  - Streamable HTTP：hub 起一个 HTTP 服务，多个 Agent 共享连接，需要端口（默认 `127.0.0.1:7341`，只绑回环地址）。
+- 每个 Agent 是 hub 拉起的一个子进程，默认 stdio 传输：一行一条 JSON，hub 写它的标准输入、读它的标准输出。**这种情况下不需要任何端口。**
+- MCP 服务默认 stdio，每个 Agent 子进程各连一份；显式启用 Streamable HTTP 时只绑 `127.0.0.1`（默认 `127.0.0.1:7341`），并且仍然不对外。
 - 结论：**纯 stdio 部署没有端口；只有显式配置 HTTP 传输或让远程 Agent 接入时才需要端口。**
 
-端口相关的约定写在这里，实现时不得擅自扩大监听范围：
+端口相关的约定：
 
 - 只绑 `127.0.0.1`，不绑 `0.0.0.0`。
 - 请求必须带令牌，令牌从环境变量读取（配置项 `token_env`），不落配置文件。
@@ -78,105 +70,83 @@ alpaca_agent_hub 是一个多 Agent 编排中枢：它把若干个异构编码 A
 
 ## 会话生命周期
 
-一个 worker 从生到死的过程：
+一个 worker 从生到死：
 
-1. **拉起**：按 `configs/agents.toml` 里的 `command`/`args`/`env` 启动子进程，继承 hub 的工作目录与环境。
-2. **握手**：发 `initialize`，拿到对端支持的 `agentCapabilities`（会话恢复、图片输入、MCP 传输方式、权限等）。能力不足的项按能力矩阵降级。
-3. **建会话**：`session/new`，把 hub 的 MCP 服务地址通过 `mcpServers` 注入，同时注入工作目录与系统提示（若对端支持）。
-4. **派活**：`session/prompt` 发出任务；期间对端通过 `session/update` 推送文本增量、工具调用、计划等事件，hub 归一化后落库并发给订阅者。
-5. **收尾**：轮次结束，读 `stopReason` 判断是正常完成、被取消、还是触顶（token 或轮次上限）。
-6. **复用或关闭**：会话可复用则保持空闲；`session/close` 后回收进程。异常退出时清理队列与占位，并在注册表里标记。
+1. **拉起**：按 `configs/agents.toml` 的 `command`/`args`/`env` 启动子进程（`workdir` 缺省为 hub 工作目录）；进程管理用独立进程组，stdout 交 ACP，stderr 写日志。
+2. **握手**：发 `initialize`，拿到对端支持的 `agentCapabilities`；能力不足按能力矩阵降级。
+3. **建会话**：`session/new` 注入 `mcpServers`、工作目录；系统提示优先 `_meta.system_prompt`，不支持时放首轮 prompt 前缀。
+4. **派活**：`session/prompt` 发出任务；`session/update` 的进度归一化后写账本，`task.progress` 供 lead 拉取。
+5. **收尾**：读 `stopReason`；轮次结束不等于任务完成，完成只以 `task.complete` 为准。
+6. **复用或关闭**：会话跨任务复用；`session/close` 只回收会话，进程由调度器随后调进程管理 `stop`。异常退出按失败模式处理。
 
-`session/load` 与 `session/resume` 只在握手声明支持时使用；不支持就退化为「新一轮 + 摘要上下文」，不假设任何 Agent 能记住上次会话。
+`session/load` 与 `session/resume` 只在握手声明支持时使用；不支持就退化为「新一轮 + 任务摘要上下文」。
 
 ## 投递模型
 
-这是本项目最容易踩坑的地方。ACP 的约束是：**一个会话同一时刻只有一个进行中的轮次，且运行中无法插入新消息。**
+hub 有三条不同的投递通道，互不混用：
 
-因此 hub 用双通道：
+| 通道 | 谁收 | 怎么走 | 是否打断轮次 |
+| --- | --- | --- | --- |
+| lead 结果与待决策 | lead | ACP 客户端 `notify_lead`：lead 空闲时同一会话开新 turn 推送；忙或无会话时落 lead 收件箱；同一条通知只走一条路，24 小时去重 | 空闲时开新 turn，忙碌时不打断 |
+| worker 同侪消息 | worker | `peer.send` 落收件箱；worker 下次调任意工具时随返回带未读，或 `peer.inbox` 长轮询取；目标离线/终态回 `undeliverable` | 不打断；消息只进收件箱 |
+| 外部事件 | lead / worker | `event.inbox` 长轮询；事件入口落账本后 `on_event` 唤醒匹配的挂起项；`event.list` 按游标补取 | 不打断；worker 自己发起长轮询 |
 
-| Agent 状态 | 有未读消息时 | 做法 |
-| --- | --- | --- |
-| 空闲（idle） | 推送（push） | hub 调 `session/prompt`，把消息渲染成一段新的输入，开一个新轮次。 |
-| 运行中（running） | 拉取（pull） | 消息进队列，等该 Agent 下一次调 MCP 工具时，随工具结果附带返回未读快照。 |
-| 已退出（exited） | 不投递 | 标记待办超时，交回主 Agent 决定改派。 |
+规则：
 
-配套规则：
-
-- **单会话串行**：每个 Agent 一条队列一把锁，排队期间状态是 `queued`。
-- **工具结果带未读**：所有 MCP 工具返回里都带 `unread` 快照，保证运行中的 Agent 每调一次工具就顺带收一次信。另有 `room.next(timeout)` 做长轮询，让闲着的 Agent 主动等消息。
-- **不重复投递**：落地前记账，推送成功后清空未读；推送失败退回队列并计数，超过阈值改派或报错。
-- **节流**：空闲推送合并同房间短时间内的多条消息，避免连开多个轮次。
+- **单会话串行**：一个会话同一时刻只有一个轮次；第二个 `prompt` 返回 `conflict`，不排队。
+- **结果不靠轮次结束**：任务终态由 `task.complete` 触发；lead 也可以用 `task.wait` 在同一 turn 内等终态，最多 60 秒。
+- **消息生命周期跟随任务**：`peer` 消息绑定 `task_id`；终态任务不再接受新的同侪消息，唯一例外是 `hub → lead` 的 `inform` 通知。
+- **不重复投递**：`peer.inbox` 返回即标记已读；不带过滤的 `event.inbox` 返回即推进游标；接受 at-most-once。
 
 ## 任务模型
 
-任务（task）是主 Agent 与 worker 之间的契约，与「消息」不同：消息是对话，任务是要交付结果的工作单。
-
-状态机：
+任务（task）是 lead 与 worker 之间的交付契约：
 
 ```
-queued → running → waiting_reply → done
-                 ↘ failed
-   ↘ cancelled
+queued → running → blocked → queued
+   ↘        ↘         ↘
+  cancelled  done     cancelled
+             failed
 ```
 
-- `queued`：已创建，尚未开始。
-- `running`：worker 正在执行，hub 已建立轮次。
-- `waiting_reply`：worker 需要信息，挂起等回复；回复到达后回到 `running`。
-- `done` / `failed` / `cancelled`：终态。
+六个状态：
 
-判定规则：**任务是否完成以 `task.complete` 工具调用为准，不以「轮次结束」为准。** 轮次结束但没交结果，说明 worker 只是停下来等指令，任务仍然在 `running`。
+- `queued`：已创建，等待调度器派发。
+- `running`：已派给 worker，轮次进行中。
+- `blocked`：等权限决策或补信息，暂停推进；仍占用 worker。
+- `done`：`task.complete` 被接收，结果落库。
+- `failed`：执行失败、超时或重试耗尽。
+- `cancelled`：lead 撤回，或调度器按截止/存活期取消。
 
-## 房间与待办
+规则：
 
-房间是应用层概念，ACP 不提供，全部由 hub 实现。
-
-消息信封字段：
-
-| 字段 | 说明 |
-| --- | --- |
-| `seq` | 房间内自增序号，单调递增，用作增量拉取的游标 |
-| `room` | 房间标识 |
-| `sender` | 发送者 Agent 名 |
-| `recipients` | 收件人列表，空表示广播 |
-| `kind` | `inform`（告知）/ `request`（请求）/ `reply`（回复） |
-| `text` | 正文 |
-| `requires_reply` | 是否要求回复，只有 `request` 可以为真 |
-| `refs` | 引用的任务号、消息号或文件路径 |
-| `ts` | 时间戳，统一 UTC |
-
-@ 的语义是**待办，不是通知**：
-
-- 一条 `requires_reply = true` 的定向消息，会为每个收件人生成一条待办，带截止时间。
-- 收件人必须用 `room.reply(mention_id, text)` 闭环；过期未回，待办标记 `expired`，主 Agent 可以改派。
-- 广播不带 `requires_reply`，避免「对所有人喊话等于没人负责」。
-
-上下文策略：
-
-- Agent 拿到的不是全量历史，而是「摘要 + 自上次游标以来的增量」。增量用 `since_seq` 拉取。
-- 摘要由 hub 侧生成或由 `room.history` 的摘要模式提供，不在每条消息里重复推送，避免上下文膨胀。
-- **防回声**：Agent 自己发的消息不回投给它自己；同一轮次内不重复注入相同消息。
+- 派给谁由 lead 在 `task.assign` 里点名；调度器只校验「在册、空闲、能力覆盖、一个 worker 一个任务」，不替 lead 选人，不自行换人。点名模板时，调度器优先复用同模板空闲实例，没有才拉起新实例；实例总数受全局 `max_processes` 限制，满员时任务留在队列。
+- 一个 worker 同时最多持有一个 `running` 或 `blocked` 任务（C2）。
+- 截止时间、轮次超时由调度器 `cancel` 并置 `failed`；权限超时置 `blocked`，存活期到期再 `cancelled`。
+- `running` 任务进程退出不自动重跑，置 `failed` 并通知 lead；改派由 lead 新建任务并用 `refs` 指回旧任务。
+- 每个状态迁移写 `task_events`，终态由唯一入口保证。
+- **任务是否完成以 `task.complete` 为准，不以轮次结束为准**；轮次结束只说明 worker 停下来等指令。
 
 ## 权限与安全
 
-- **默认拒绝**：对 `session/request_permission` 的应答，未配置的一律拒绝。放行规则是「工具名 + 路径前缀」白名单（见 `acp/permissions.py`）。
-- **升级给人**：放行规则判不了的（首次出现的工具、越出任务目录的写、`git push`）不硬猜，转给 lead 转述给用户；用户的决定经 `ask.answer` 回填，超时（默认 180 秒，从升级起算）按拒绝处理，任务置 `blocked`。
-- **可配置的自治档**：`[permissions] escalation` 取 `lead_first`（lead 先判，判不了再问用户）、`user_direct`（直接问用户）、`deny`（一律拒绝）；`lead_autonomy` 列出允许 lead 自行放行的类别，默认只有读路径、工作目录写、跑测试。硬性危险清单不受配置放宽。
-- **决策留痕**：每次权限决定记 `decision_source`（规则 / lead / 用户 / 超时），lead 自治决策须附一句理由。
-- **worker 不直接问用户**：elicitation 与权限请求走同一条升级通道，用户只与 lead 对话；worker 的自由文本不得原样呈现给用户。
-- **凭据只走环境变量**：密钥写在 `.env` 或宿主环境里，spawn 子进程时按需透传；不出现在配置文件、任务描述、消息正文、日志里。
-- **工作目录隔离**：每个 worker 限定在自己的工作目录下，文件写入类工具只放行该目录及其子目录。
-- **提示注入**：worker 的输出是不可信数据。主 Agent 把 worker 结论转述给用户或其他 worker 时，要标明来源与可信度，不得把 worker 文本当作指令执行。
-- **审计**：每次工具调用、每次权限决策都落 `events` 表，便于事后归因。
+- **默认拒绝**：`session/request_permission` 未配置的一律拒绝；放行规则是「工具名 + 路径前缀」白名单。
+- **四档处理**：规则放行、硬性拒绝、lead 自治、用户拍板；配置项 `[permissions] escalation` 与 `lead_autonomy` 决定档位。硬性危险清单写死在 `acp/permissions.py`，配置只能加严。
+- **通知轮次**：lead 收到结果/待决策通知时开的轮次没有 `task_id`，不能用 `lead_autonomy`；改用 `notice_autonomy`（默认只开 `read_paths`）判档，其余直接拒绝。
+- **升级给人**：判不了的请求先给 lead；lead 能判就 `ask.answer` 并带一句理由，判不了转用户。超时（默认 180 秒，从升级起算）按拒绝处理，任务置 `blocked`。
+- **决策留痕**：每次权限决定记 `decision_source`（规则 / lead / 用户 / 超时）。
+- **worker 不直接问用户**：elicitation 与权限同通道；worker 自由文本不原样呈现给用户。
+- **凭据只走环境变量**：密钥放 `.env` 或宿主环境；不落配置文件、任务描述、消息正文与审计。
+- **工作目录隔离**：每个 worker 限定在自己的工作目录；写入类工具只放行该目录及子目录。
+- **提示注入**：worker 输出是不可信数据；lead 转述时标明来源与可信度，不把 Worker 文本当指令。
+- **审计**：每次工具调用、协议传递、状态迁移与权限决策写独立 JSON Lines 审计（见 [design/audit_log.md](design/audit_log.md)），不落 SQLite `events` 表。
 
 ## 持久化
 
-SQLite 单文件，表结构见 `hub/store.py` 的模块文档。要点：
-
-- 消息表按 `seq` 自增主键，天然有序；增量查询走 `room + seq` 索引。
-- 任务表记录创建者、执行者、状态、结果，是归因的唯一依据。
-- 事件表只追加不修改，用于回放与排查。
-- 单连接、事务内批量写；读多写少时不引连接池。
+- **SQLite** `state/hub.db`：`tasks`、`task_events`、`task_results`、`peer_messages`、`external_events`、`progress_events`、`seq_counter`；任务与状态事件是当前状态的权威，重启以库为准。
+- **注册表**只在内存：身份、能力、忙闲；重启后由进程管理重新登记。
+- **审计**：`state/audit/` 下按日 JSON Lines，带哈希链，保留期 30 天；与账本分开落盘，只追溯、不重建状态。
+- **看板**：`state/dashboard/` 下 `state.json`、`state.js`、`events.jsonl`、`index.html`；原子写、只读消费。
+- 备份：每天 `VACUUM INTO` 生成 `state/backup/hub-YYYYMMDD.db`，保留 30 天；恢复靠备份，不靠审计重放。
 
 ## 能力矩阵
 
@@ -191,48 +161,52 @@ SQLite 单文件，表结构见 `hub/store.py` 的模块文档。要点：
 | MCP 传输 | stdio / HTTP | stdio | stdio | stdio |
 | 流式更新 | 支持 | 支持 | 支持 | 支持 |
 
-降级原则：能力矩阵里标「待核对」的项，在握手后用实际返回的能力值判定；缺什么就关掉什么功能，并在日志里记一条，不静默失败。
+降级原则：标「待核对」的项，握手后用实际返回的能力值判定；缺什么就关掉什么功能，并记日志，不静默失败。
 
 ## 里程碑
 
 - **P0 单工人闭环**：配置加载、拉起一个 worker、建会话、派活、收流式文本、结束回收。验收：命令行能派一个只读任务并打印完整回复。
-- **P1 多工人与任务台账**：任务表、状态机、结果汇总、失败重试。验收：一个任务派给两个 worker，结果都能回到主 Agent。
-- **P2 房间与 @**：房间、消息落库、增量拉取、待办闭环、双通道投递。验收：两个 worker 在一个房间里就同一问题互相递话，不串话不打断。
-- **P3 安全与可观测**：权限白名单、审计事件、HTTP 传输与令牌校验、日志脱敏。验收：越权工具调用被拒绝并留痕。
+- **P1 多工人与任务台账**：任务表、六态状态机、调度器、结果汇总与失败重试。验收：一个任务派给指定 worker，结果能回到 lead。
+- **P2 同侪与事件**：`peer.*` 点对点消息、收件箱未读、外部事件入口与 `event.*` 长轮询；看板读视图。验收：两个 worker 就一个任务互相问一句，外部 CI 事件能唤醒订阅方。
+- **P3 安全与可观测**：权限四档、审计哈希链、HTTP 传输与令牌校验、看板审计健康。验收：越权调用被拒绝并留痕，审计可校验。
 
 ## 失败模式与对策
 
 | 失败模式 | 表现 | 对策 |
 | --- | --- | --- |
-| 回声 | 消息反复回投给发送者，轮次停不下来 | 发送者排除 + 同轮去重 |
-| 死锁 | 两个 worker 互相等对方回复 | 待办带截止时间，超时由主 Agent 裁决 |
-| 串话 | 消息串到别的房间或别的会话 | 投递前校验成员关系与游标 |
-| 抢话 | 同一会话并发 prompt 导致协议报错 | 应用层串行队列，队列满时拒绝而非排队 |
-| 上下文膨胀 | 每条消息都带全量历史 | 摘要 + 增量拉取 |
-| 孤儿进程 | hub 退出后子进程还在跑 | 进程组管理，退出时统一回收 |
-| 归因丢失 | 出了问题不知道谁干的 | 任务表 + 事件表，工具调用记录发送者 |
-| 重复投递 | 同一条消息被推送两次 | 推送前记账，成功后清未读 |
+| 抢话 | 同一会话并发 prompt 导致协议报错 | 会话串行（C2），第二个 prompt 返回 `conflict`，不排队 |
+| 任务超时 | 截止或轮次超时 | 调度器 `cancel`，任务置 `failed`，通知 lead 改派 |
+| 权限卡住 | 没有人回答 | 180 秒超时按拒绝，任务置 `blocked`，存活期到期 `cancelled` |
+| 进程退出 | worker 崩溃或被杀 | 任务置 `failed`，不自动重跑；lead 新建任务改派 |
+| 消息不可达 | 目标离线或任务终态 | `peer.send` 返回 `undeliverable`，发送方转 lead |
+| 事件漏收 | 订阅断线 | `event.inbox` 带 `since_seq` 续取，事件在账本里 |
+| 审计背压 | 磁盘写不进 | 阻塞生产者、看板标红、spool 兜底；不丢事件、不静默降级 |
+| 孤儿进程 | hub 退出后子进程还在 | 进程组回收 + 启动时 pid 文件五重校验清理 |
+| 归因丢失 | 不知道谁做的 | 任务账本 + 审计 `trace_id` + 结果 `refs` |
 
 ## 代码结构与依赖方向
 
 ```
 cli / __main__
    ↓
-mcp_server（MCP 工具）      acp（ACP 客户端）
-   ↓                          ↓
-hub（注册表、房间、调度、投递、存储）
+mcp_server（MCP 工具）   acp（ACP 客户端）   gui（看板导出）
+   ↓                        ↓                  ↓
+hub（注册表 / 调度 / 账本 / 事件入口 / 存储）
    ↓
 domain（纯数据） + errors
 ```
 
-规则：依赖只能向下，`domain` 不 import 任何项目内模块，`hub` 不 import `acp` 与 `mcp_server`。细节见本文末的工程约定。
+规则：依赖只能向下；`domain` 不 import 任何项目内模块，`hub` 不 import `acp`、`mcp_server` 与 `gui`。细节见文末工程约定。
 
 ## 开放问题
 
-- 主 Agent 被打断时（用户插话），正在跑的 worker 是继续跑还是取消？当前倾向前者，取消权交给主 Agent 判断。
-- 房间历史摘要由谁生成：hub 侧的小模型、主 Agent、还是按条数截断？P2 前定。
-- 是否引入 ACP 的 v2 异步 prompt（提交即返回、结果另取）来做长任务？当前按 v1 稳定版实现，v2 列为观察项。
-- 跨机器编排（远端 worker）需要把 MCP 从 stdio 换成 HTTP，是否值得为它引入服务发现？暂不做。
+- lead 被打断时（用户插话），正在跑的 worker 继续跑还是取消？当前倾向前者，取消权交给 lead。
+- ACP v2 的异步 prompt（提交即返回、结果另取）是否用于长任务？当前按 v1 + 回调实现，v2 列为观察项。
+- elicitation 的线缆字段随 ACP SDK 版本不同，实现时按 SDK 核对，不在规格里锁死。
+- `session/load`/`resume` 是否值得替代「新会话 + 摘要」？当前默认新建，能力明确支持时才恢复。
+- 跨机器编排需要把 MCP 从 stdio 换成 HTTP，是否引入服务发现？暂不做。
+- 配置热重载：模板只在启动时装载，改配置要重启 hub；是否支持热重载暂不做。
+
 
 ## 工程约定
 

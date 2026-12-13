@@ -10,9 +10,9 @@ ACP 客户端（下称「客户端」）是 hub 与 Agent 子进程之间的协�
 
 负责：
 
-- **连接与握手**：从进程管理拿 asyncio 子进程通道，发 `initialize` 协商协议版本与能力，把对端声明归一化成 `CapabilityProfile`，输出可用的连接。
+- **连接与握手**：从进程管理取当前代 `AgentChannel`（原始二进制管道），在事件循环里用 `loop.connect_read_pipe` / `loop.connect_write_pipe` 包装成 `StreamReader` / `StreamWriter`，发 `initialize` 协商协议版本与能力，把对端声明归一化成 `CapabilityProfile`，输出可用的连接。
 - **建会话与复用**：发 `session/new`，注入 hub 的 MCP（Model Context Protocol，模型上下文协议）工具面、工作目录与系统提示，缓存 `session_id` 与能力；一个 Agent 一条常驻会话。
-- **派活与收流**：`prompt` 只提交轮次并返回 `PromptTicket`；reader 协程读 `session/update`，归一化成 `ProgressEvent` 并经进度队列落账；轮次响应到达后映射 `stopReason`，触发 `on_round_finished` 回调。
+- **派活与收流**：`prompt` 只提交轮次并返回 `PromptTicket`；reader 协程读 `session/update`，归一化成 `ProgressDraft` 并经进度队列落账；轮次响应到达后映射 `stopReason`，触发 `on_round_finished` 回调。
 - **取消与关闭**：发 `session/cancel` 并等 `cancelled` 响应；`close` 回收会话、挂起 Future、待决策与内存白名单。
 - **权限与 elicitation（Agent 向客户端索取信息的请求）**：把 `session/request_permission` 与 elicitation 归一化成待决策，按四档裁决；超时拒绝并 `cancel`；用 `resolve` 回填 lead 或用户的答复。
 - **结果与待决策投递**：`notify_lead(notice, meta)` 是 lead 通知的唯一投递口——lead 会话空闲时在同一会话开新 turn 推送，忙、没有会话或推送失败时写账本 lead 收件箱；按 `(task_id, kind, summary 哈希)` 在内存去重 24 小时，同一条通知只走一条路。
@@ -20,7 +20,7 @@ ACP 客户端（下称「客户端」）是 hub 与 Agent 子进程之间的协�
 
 不负责：
 
-- **不拉起、不杀死进程**：子进程由进程管理负责；客户端只消费 `AgentChannel.proc`，`close` 不发 `stop`。这样进程生命周期只有一个归属，避免两边都杀。
+- **不拉起、不杀死进程**：子进程由进程管理负责；客户端只消费 `AgentChannel` 的原始管道，`close` 不发 `stop`、也不关闭底层 fd。这样进程生命周期只有一个归属，避免两边都杀。
 - **不选人、不派单、不推任务状态机**：派给谁由 lead 决定，四项校验在调度器；客户端只提交轮次、回调轮次结束与权限超时，`blocked` / `failed` 由调度器写账本。
 - **不决定权限**：规则清单与硬性拒绝清单在 `acp/permissions.py`，配置只能加严；升级路径的最终答复来自 lead 或用户，客户端只搬运。
 - **不生成通知正文、不判断任务结果**：`LeadNotice` 由调度器组装（待决策的 `awaiting_decision` 由客户端在 `handle_permission` 里组装），客户端只做渲染、2 KiB 截断与投递；`task_done` 的结果摘要来自调度器读到的 `TaskResult`。
@@ -35,7 +35,7 @@ ACP 客户端（下称「客户端」）是 hub 与 Agent 子进程之间的协�
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |
 | --- | --- | --- | --- |
 | 任务调度器 | `ensure_session`、`prompt`、`cancel`、`close`、`notify_lead` | `await` 异步调用 | `prompt` 提交成功即返回 `PromptTicket`，不阻塞等轮次结束；`notify_lead` 返回 `LeadDelivery`，推送与收件箱二选一 |
-| 进程管理 | 交 `AgentChannel`、报进程退出（EOF） | 初始化 / 通知 | 只给 asyncio 子进程与退出信号，不参与协议 |
+| 进程管理（经调度器转交） | `channel(agent_id)` 返回的 `AgentChannel` | 只读同步 | 调度器在 `spawn` 返回后取当前代通道并交给 `ensure_session`；客户端只包装原始管道，不创建、不关闭 |
 | MCP 工具面 | `pending`、`resolve` | 同步 / `await` | `ask.pending` / `ask.answer` 的读写端 |
 | hub 装配层 | 注册 `on_update`、`on_permission`、`on_round_finished` | 初始化 | 全局各注册一次，运行期不换 |
 | 客户端 → 任务账本 | `append_progress`（经注入的 `progress_sink`） | 同步调用 | 只写进度，不改任务状态 |
@@ -43,7 +43,7 @@ ACP 客户端（下称「客户端」）是 hub 与 Agent 子进程之间的协�
 | 客户端 → 调度器 | `on_round_finished`、`on_permission_timeout`、`track_question` | 回调 / 通知 | 轮次结果、权限超时与问题镜像，均在事件循环线程执行 |
 | 客户端 → 审计日志 | `emit(AuditRecord)` | 单向投递 | 入队即返回，失败不回滚协议状态 |
 
-客户端自身只依赖四样东西：asyncio 子进程通道、进程内会话表与问题表、注入的进度汇、审计投递；再加一个注入的收件箱汇（`inbox_sink`）用于忙时投递。它**不** import `mcp_server`（`ask.*` 由工具面反向调它），不 import 注册表、调度器或任务账本的实现，只依赖窄接口；它不监听任何端口，也不读写仓库文件。
+客户端自身只依赖四样东西：当前代 `AgentChannel` 的原始管道、进程内会话表与问题表、注入的进度汇、审计投递；再加一个注入的收件箱汇（`inbox_sink`）用于忙时投递。它**不** import `mcp_server`（`ask.*` 由工具面反向调它），不 import 注册表、调度器或任务账本的实现，只依赖窄接口；它不监听任何端口，也不读写仓库文件。
 
 ## 3. 设计结构
 
@@ -52,7 +52,7 @@ ACP 客户端（下称「客户端」）是 hub 与 Agent 子进程之间的协�
 ```mermaid
 flowchart TB
     SCH["任务调度器<br/>派活、取消、关闭"]
-    PM["进程管理<br/>asyncio 子进程与退出"]
+    PM["进程管理<br/>channel() 与 AgentChannel"]
     MCP["MCP 工具面<br/>ask.pending / ask.answer"]
     W["worker<br/>session/update / request_permission"]
 
@@ -95,8 +95,8 @@ flowchart TB
         RND["render_notice(notice)<br/>正文渲染与 2 KiB 截断"]
     end
 
-    RD["reader 协程<br/>逐行解码、按 id 与方法分发"]
-    WR["write_lock + StreamWriter<br/>逐帧写入并 drain"]
+    RD["reader 协程<br/>从包装后的 StreamReader 逐行解码、按 id 与方法分发"]
+    WR["write_lock + StreamWriter<br/>由 channel.stdin 包装，逐帧写入并 drain"]
     REQID["request_id 计数器<br/>每连接从 1 单调递增"]
     PF["pending_futures 表<br/>request_id → Future"]
     PBQ["progress_queue<br/>有界 asyncio.Queue"]
@@ -115,12 +115,13 @@ flowchart TB
     LED["任务账本 append_progress<br/>进度落库"]
     AUD["审计日志<br/>layer=acp"]
 
-    SCH -- "AgentDescriptor + RequestMeta" --> ES
+    SCH -- "AgentDescriptor + AgentChannel + RequestMeta" --> ES
     SCH -- "text + task_id + timeout_s + RequestMeta" --> PR
     SCH -- "reason + RequestMeta" --> CA
     SCH -- "reason + RequestMeta" --> CL
     SCH -- "LeadNotice + RequestMeta" --> NL
-    PM -- "AgentChannel(proc, generation, workdir)" --> ES
+    SCH -- "agent_id" --> PM
+    PM -- "AgentChannel 或 None" --> SCH
     PM -- "EOF / 退出" --> RD
     MCP -- "DecisionAnswer + RequestMeta" --> RS
     MCP -- "TaskId 或 None" --> PD
@@ -184,7 +185,7 @@ flowchart TB
     PB -- "append_progress(task_id, kind, summary, at)" --> OUS
     OUS -- "写进度" --> LED
     LED -- "Ack" --> OUS
-    PB -- "ProgressEvent" --> OU
+    PB -- "ProgressDraft" --> OU
     OU -- "唤醒 task.progress 等待" --> MCP
 
     PQQ -- "raw permission" --> HP
@@ -267,9 +268,9 @@ flowchart TB
 | `prompt` | 提交轮次并返回票据 | `SessionId`、正文、`task_id`、`timeout_s` | `PromptTicket` |
 | `cancel` | 中断当前轮次并等响应 | `SessionId`、原因 | `Ack` |
 | `close` | 回收会话与挂起项 | `SessionId`、原因 | `Ack` |
-| `on_update` | 接收归一化进度 | `SessionId`、`ProgressEvent` | 无 |
+| `on_update` | 接收归一化进度 | `SessionId`、`ProgressDraft` | 无 |
 | `normalize_update` | 把 update 变体归一化 | 原始 update | `ProgressDraft` 或忽略 |
-| `progress_worker` | 合并文本增量、落账并回调 | `ProgressDraft` | `ProgressEvent` |
+| `progress_worker` | 合并文本增量、落账并回调 | `ProgressDraft` | `ProgressDraft` |
 | `handle_permission` | 清洗、判档、登记并等待答复 | `SessionId`、原始权限请求 | `PermissionDecision` 或转交回调 |
 | `on_permission` | hub 注册的回调，接收待决策 | `SessionId`、`PermissionAsk` | `PermissionDecision \| None` |
 | `on_round_finished` | 轮次结束回调 | `TaskId`、`RoundOutcome` | 无 |
@@ -300,6 +301,7 @@ flowchart TB
 | `progress_summary_max` | `int` | 单条进度摘要字节上限 | `2048` |
 | `progress_queue_max` | `int` | 进度队列长度 | `4096` |
 | `permission_timeout_s` | `int` | 从升级起算的默认超时 | `180` |
+| `notice_autonomy` | `tuple[str, ...]` | 通知轮次（`task_id = None`）允许自动放行的类别 | `("read_paths",)` |
 | `pending_max` | `int` | 每会话挂起问题上限 | `8` |
 | `allow_always_max` | `int` | 会话白名单条目上限 | `32` |
 | `session_tombstone_s` | `int` | `close` 后保留墓碑的秒数 | `300` |
@@ -309,15 +311,19 @@ flowchart TB
 
 ### 4.2 AgentChannel
 
-进程管理交给客户端的一条 asyncio 子进程通道；客户端只消费，不负责创建与关闭。
+进程管理构造并持有的当前代通道；调度器从进程管理 `channel(agent_id)` 取到后转交，客户端只消费，不负责创建与关闭。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `agent_id` | `AgentId` | 通道属于哪个 Agent | 无 |
-| `proc` | `asyncio.subprocess.Process` | `asyncio.create_subprocess_exec(..., stdin=PIPE, stdout=PIPE)` 返回的进程；`proc.stdin` 是 StreamWriter，`proc.stdout` 是 StreamReader | 无 |
-| `generation` | `str` | 代际标识，建议 `{pid}-{started_at}` | 无 |
+| `stdin` | `BinaryIO` | 子进程标准输入的原始二进制写端，句柄归进程管理 | 无 |
+| `stdout` | `BinaryIO` | 子进程标准输出的原始二进制读端，句柄归进程管理 | 无 |
+| `generation` | `str` | 代际标识，建议 `{pid}-{started_at}`；变化即会话失效 | 无 |
 | `workdir` | `str` | 该 Agent 的工作目录，进 `session/new` 的 `cwd` | 无 |
 | `started_at` | `Timestamp` | 进程启动时间 | 无 |
+
+- `stdin` / `stdout` 不是 `asyncio.subprocess.Process`，也不是现成的 `StreamWriter` / `StreamReader`；客户端在 `ensure_session` 里用 `loop.connect_write_pipe` / `loop.connect_read_pipe` 包装，见 5.1。
+- 原始 fd 归进程管理所有：客户端 `close` 只释放自己包装出的流与缓冲，不关闭底层管道；退出或回滚后的回收由进程管理 `cleanup` 负责。
 
 ### 4.3 SessionState
 
@@ -460,11 +466,10 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 
 ### 4.13 ProgressDraft
 
-合并窗口内的一条进度草稿，尚未分配全局 `seq`。
+合并窗口内的一条进度草稿，尚未绑定 `task_id`、尚未分配全局 `seq`；`task_id` 由客户端按当前 `TurnRecord` 在落账前补齐。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `task_id` | `TaskId` | 所属任务 | 无 |
 | `kind` | `UpdateKind` | 进度类型 | 无 |
 | `summary` | `str` | 一行摘要，≤ 2 KiB | 无 |
 | `at` | `Timestamp` | 发生时间 | 无 |
@@ -530,12 +535,13 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 ### 5.1 传输、帧与协程
 
 - **传输**：stdio，UTF-8，一行一个 JSON 对象，行尾 `\n`；不美化输出，也不把一条 JSON 拆成多行。worker 的 `stderr` 不是协议面，由进程管理接管日志，客户端不读。
-- **子进程**：`AgentChannel.proc` 由进程管理/装配层用 `asyncio.create_subprocess_exec(..., stdin=PIPE, stdout=PIPE)` 创建；客户端只消费 `proc.stdin`（StreamWriter）与 `proc.stdout`（StreamReader），不重复 spawn，也不 `await proc.wait()`；进程回收归进程管理。
+- **子进程**：`AgentChannel.stdin` / `stdout` 由进程管理用 `Popen` 创建并持有，是原始二进制管道；客户端在 `ensure_session` 里用 `loop.connect_write_pipe` / `loop.connect_read_pipe` 包装成 `StreamWriter` / `StreamReader`，不重复 spawn、不 `await` 进程退出；进程回收归进程管理。
+- **fd 归属**：`connect_*` 默认的 transport 关闭时会尝试关闭底层 fd；实现需用自定义 protocol 或先 `dup` 一份，确保 `close` 只关客户端包装，不关进程管理持有的原始管柄。这条是 `close` 不杀进程、不关 fd 的实现前提。
 - **协议**：JSON-RPC 2.0（基于 JSON 的远程过程调用协议）。请求带 `id`、`method`、`params`；响应带 `id` 与 `result` 或 `error`；通知不带 `id`。`id` 只由客户端为 hub 发起的请求分配，每个连接从 `1` 开始单调递增，通知不占号；响应必须回显请求的 `id`。
-- **读**：每条连接一个 reader 协程，循环 `await proc.stdout.readline()`；按 `\n` 切分、兼容 `\r\n`，解码成 JSON-RPC 帧。reader 只做「解码 → 按 `id` 或方法分发」，不执行用户回调、不写账本、不等待权限答复。
-- **写**：每条连接一个 `write_lock`（`asyncio.Lock`）与 `StreamWriter`；所有写帧都走 `async with write_lock: write(); await drain()`。只有写者能写 `proc.stdin`；`prompt` 提交用 `asyncio.wait_for(写入 + drain, prompt_submit_timeout_s)`，超时返回 `unavailable`。
+- **读**：每条连接一个 reader 协程，循环 `await reader.readline()`（`reader` 是包装 `channel.stdout` 得到的 `StreamReader`）；按 `\n` 切分、兼容 `\r\n`，解码成 JSON-RPC 帧。reader 只做「解码 → 按 `id` 或方法分发」，不执行用户回调、不写账本、不等待权限答复。
+- **写**：每条连接一个 `write_lock`（`asyncio.Lock`）与 `StreamWriter`（包装 `channel.stdin`）；所有写帧都走 `async with write_lock: write(); await drain()`。只有写者能写这个 `StreamWriter`；`prompt` 提交用 `asyncio.wait_for(写入 + drain, prompt_submit_timeout_s)`，超时返回 `unavailable`。
 - **分发**：响应按 `id` 完成 `pending_futures`；`session/update` 放进 `progress_queue`；`request_permission` / elicitation 放进 `permission_queue`；其它对端请求回 `-32601`。队列有界，reader 不因队列满或回调慢而阻塞。
-- **单行上限**：1 MiB（`line_max_bytes`）；创建子进程时把 StreamReader 的 `limit` 设为同一值。超过上限时 `readline()` 抛 `LimitOverrunError`，reader 丢弃到下一个换行、计数并继续，不关闭连接。
+- **单行上限**：1 MiB（`line_max_bytes`）；包装 `channel.stdout` 时用 `asyncio.StreamReader(limit=line_max_bytes)` 构造读端。超过上限时 `readline()` 抛 `LimitOverrunError`，reader 丢弃到下一个换行、计数并继续，不关闭连接。
 - **坏帧处理**：JSON 解析失败、缺 `jsonrpc`、`id` 类型非法、响应 `id` 未知、请求方法为空、通知缺 `method`，一律丢弃该行、计数并写一条 WARN；坏帧累计数首次达到 1、10、100 时各写一条 `acp.bad_frame` 审计摘要。**不关闭连接、不影响后续请求**。
 - **未知方法**：对端发来请求但方法不认识，回 JSON-RPC `-32601`；是通知则忽略并计数。对端发来 `-32601` 错误，按「该方法不支持」降级（例如 `session/close` 不被支持），不重试。
 - **背压**：`progress_queue` 满时丢最旧的文本草稿并计数，工具与状态类不丢；`permission_queue` 满时直接按拒绝回应对端并记日志；写侧由 `drain()` 施加背压，等写超时返回 `unavailable`。
@@ -561,7 +567,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 
 - **一个 Agent 一条会话**：`sessions` 表按 `agent_id` 唯一。一个 worker 同时只跑一个任务（top_design C2），多开会话只会让上下文、权限与进度归属变乱，因此不做每轮一条。
 - **缓存键与失效**：键是 `agent_id`；有效的前提是 `channel.generation` 与 `SessionRecord.generation` 一致，且状态不是 `CLOSED` / `DEAD`。`ensure_session` 命中 `READY` / `BUSY` 时直接返回已有句柄；命中 `HANDSHAKING` 时等待首个握手完成（`session_open_timeout_s`）；命中终态时删记录后重建。
-- **`close` 回收什么**：置 `CLOSING` → 取消该会话的轮次等待、权限任务与超时任务 → 以 `unavailable` 失败全部挂起 Future → 清 `allow_always` → 发 `session/close`（对端不支持时跳过）→ 等 reader 协程退出（`close_wait_s`）→ 删除 `SessionRecord` 并留 `session_tombstone_s` 墓碑。**不杀进程、不动注册表、不写任务状态**；进程回收由调度器在 `close` 之后调进程管理的 `stop`。
+- **`close` 回收什么**：置 `CLOSING` → 取消该会话的轮次等待、权限任务与超时任务 → 以 `unavailable` 失败全部挂起 Future → 清 `allow_always` → 发 `session/close`（对端不支持时跳过）→ 等 reader 协程退出（`close_wait_s`）→ 删除 `SessionRecord` 并留 `session_tombstone_s` 墓碑。**不杀进程、不动注册表、不写任务状态、不关闭原始 fd**：只释放包装出的 `StreamWriter` / `StreamReader`，原始管道由进程管理的 `cleanup` 关闭；进程回收由调度器在 `close` 之后调进程管理的 `stop`。
 - **重启语义**：hub 重启后 `sessions`、`turn_registry` 与待决策表为空；未完成任务从账本恢复，进程管理重新拉起，`ensure_session` 以新代际重建。客户端不做跨重启的会话恢复，`session/load` / `session/resume` 只在能力声明支持时作为可选优化（见 5.3）。
 
 ### 5.3 握手与能力降级
@@ -637,7 +643,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 | 其它未知变体 | —（忽略） | — | 计数，同类只 WARN 一次 |
 
 - **批量与去向**：客户端每 250 ms 或累计 2 KiB 调一次 `append_progress`；账本再按 200 ms / 1000 条批量提交（task_ledger 8.6）。进度只落账本并唤醒 `task.progress`，**不进 lead 收件箱**；需要时由 lead 主动拉。两层都只保证「已受理」，不保证立刻可读。
-- **任务绑定**：`prompt` 的 `task_id` 决定进度落到哪个任务；为空时客户端仍提交轮次，但不写进度（记一条 WARN），`PromptTicket.task_id` 为 `None`；此轮若出现权限请求，按 `deny` 处理并记 WARN，因为问题无法归因到任务。调度器派活时必须传。lead 的通知轮次也走 `task_id = None` 的口径（见 5.9），因此通知轮次里的权限请求同样按拒绝处理并记 WARN；lead 依赖 MCP 工具（`task.*` / `agent.list`）而不是本地工具来响应通知。
+- **任务绑定**：`prompt` 的 `task_id` 决定进度落到哪个任务；为空时客户端仍提交轮次，但不写进度（记一条 WARN），`PromptTicket.task_id` 为 `None`；此轮若出现权限请求，按 5.5 的 `notice_autonomy` 处理：硬性拒绝优先，命中类别的 `allow_once`，其余 `reject_once`；不再升级给 lead/用户，因为 lead 就是请求方。调度器派活时必须传 `task_id`。lead 的通知轮次也走 `task_id = None` 的口径（见 5.9），因此同样适用 `notice_autonomy`。
 - **系统提示**：能力声明 `_meta.system_prompt` 时，在 `session/new` 的 `_meta` 里传一次；否则在首轮 prompt 前置一段 `<hub_system>…</hub_system>` 文本。两种方式都只做一次，`system_prompt_sent` 置真。
 
 ### 5.5 权限与 elicitation 四档
@@ -653,6 +659,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 
 - **硬性拒绝清单写死在 `acp/permissions.py`**：仓库外路径写入、`sudo` / `doas`、凭证文件（`.env`、`~/.ssh`、`~/.aws`）、递归删除（`rm -rf /`、`git clean -fdx`）、`git push --force`、`chmod 777`、`curl | sh`。配置文件只能追加拒绝项、不能删除或放宽；放行清单也不能覆盖硬性拒绝。
 - **自治类别**：`read_paths`（读工作目录内路径）、`workspace_write`（工作目录内写）、`run_tests`（`pytest` / `npm test` / `make test` 等测试命令）、`network`、`git_write`、`process_spawn`。默认只开前三类；判不出类别的一律进第四档，不做猜测。
+- **通知轮次（`task_id = None`）**：先查硬性拒绝清单；类别在 `notice_autonomy` 且 `escalation = "lead_first"` 时直接 `allow_once`，审计 `decision_source = rule`、`args.policy = notice_autonomy`；其余 `reject_once`，审计 `reason = notice_turn_denied`。`user_direct` 下不放开，避免把请求甩给不在场的用户；lead 需要更多本地能力时，由运维显式加类别或改回任务内处理。
 - **`question_id`**：`q-{n}`，`n` 是进程内单调计数，从 1 开始不复用；会话号、任务号与工具名放在记录与审计里，不拼进编号，避免长度与转义问题。hub 重启后计数归零，待决策表也清空，不会与旧问题冲突。
 - **先登记镜像**：升级时 `handle_permission` 先调调度器 `track_question(ask, task_id, agent_id, session_id, trace_id)`，再调 `on_permission`；调度器据此在超时回调里按 `question_id` 找回任务，客户端不替调度器维护镜像。
 - **登记与超时**：登记时写 `expires_at = now + permission_timeout_s`（从升级起算，含 lead 思考时间）；每个问题一个 `asyncio.Task`。任务用 `await asyncio.wait_for(resolve_future, timeout_s)` 等答复，到点按 `reject_once` 回应（对端没有拒绝选项时回 `cancelled` outcome），发 `session/cancel`，调调度器 `on_permission_timeout(question_id)`，审计 `decision_source = timeout`、`remaining_s = 0`；任务置 `blocked` 由调度器写。超时只触发一次，已答复的问题不再触发。
@@ -673,7 +680,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 | --- | --- | --- |
 | 入站单行 | 1 MiB | 整行丢弃、计数、WARN，不影响后续行 |
 | `prompt.text` | 64 KiB | `AcpError(invalid_argument)`，不提交轮次 |
-| `ProgressEvent.summary` | 2 KiB | 截断并加省略号 |
+| `ProgressDraft.summary` | 2 KiB | 截断并加省略号 |
 | 权限 `tool` | 128 B | 截断 |
 | 权限 `command` | 2 KiB | 截断，审计只留前缀 |
 | 权限 `paths` | 16 项、每项 512 B | 超出部分丢弃并记日志 |
@@ -703,19 +710,19 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 
 ### 5.8 启动、重启与关闭对齐
 
-- **启动**：客户端不主动建会话；调度器在进程管理拉起并登记后 `await ensure_session`。启动时不加载任何旧会话，`sessions`、`turn_registry` 与 `pending_questions` 为空。
+- **启动**：客户端不主动建会话；调度器在目标进程已 `ready` 后（模板路径刚 `spawn` 返回，在册路径已完成 `occupy`）调 `pm.channel(agent_id)` 取 `AgentChannel`，再 `await ensure_session(agent, channel, meta)`。启动时不加载任何旧会话，`sessions`、`turn_registry` 与 `pending_questions` 为空。
 - **重启**：hub 退出会关闭 stdio，子进程随管道断开退出；新 hub 没有旧会话。未完成任务由账本恢复，调度器重新排队或改派，进程管理重新拉起后重新握手。客户端不尝试复用旧 `session_id`。
-- **关闭顺序**：hub 停止接收新请求 → 对每个 `BUSY` 会话发 `session/cancel` → 对每个会话 `await close`（置 closing、取消任务、失败挂起 Future、等 reader 退出）→ 刷进度 → 写审计 → 进程退出。进程管理随后回收子进程；顺序反了会留下「会话还在、进程已死」的半截记录。
-- **与进程管理的边界**：EOF 由 reader 感知，客户端只把会话置 `DEAD` 并通知调度器，不调用 `stop`、不写注册表；进程状态归进程管理，Agent 忙闲归注册表。
+- **关闭顺序**：hub 停止接收新请求 → 对每个 `BUSY` 会话发 `session/cancel` → 对每个会话 `await close`（置 closing、取消任务、失败挂起 Future、等 reader 退出）→ 刷进度 → 写审计 → 进程退出。客户端只释放包装出的流，不关闭原始管道；进程管理随后回收管道与子进程。顺序反了会留下「会话还在、进程已死」的半截记录。
+- **与进程管理的边界**：EOF 由 reader 感知，客户端只把会话置 `DEAD` 并通知调度器，不调用 `stop`、不写注册表、不关闭原始 fd；进程状态与管道回收归进程管理，Agent 忙闲归注册表。
 
 ### 5.9 lead 通知与投递
 
-- **lead 会话从哪来**：与 worker 同一套机制，装配层在 lead 进程拉起后调 `ensure_session`，`sessions` 表里 `agent_id = lead`；lead 不接任务；hub 侧对 lead 会话的轮次主要是通知轮次，若用户输入也经同一会话进入，则共用这把 `turn_lock`，忙闲判定同样适用。没有记录、`CLOSED` / `DEAD` 或代际不符即视为「没有会话」，落收件箱。
+- **lead 会话从哪来**：与 worker 同一套机制，调度器在 lead 进程 `spawn` 返回后取 `pm.channel(lead)`，再调 `ensure_session`，`sessions` 表里 `agent_id = lead`；lead 不接任务；hub 侧对 lead 会话的轮次主要是通知轮次，若用户输入也经同一会话进入，则共用这把 `turn_lock`，忙闲判定同样适用。没有记录、`CLOSED` / `DEAD` 或代际不符即视为「没有会话」，落收件箱。
 - **空闲判定**：会话状态为 `READY` 且 `turn_lock` 未锁才走推送；`BUSY`（有轮次在飞）、`NEW` / `HANDSHAKING` / `CLOSING` / `CLOSED` / `DEAD`、或表里没有记录都走收件箱。`HANDSHAKING` 不等待，直接落收件箱——通知不是派活，没必要为它挡在握手上。
 - **先查去重，再判路径**：键是 `(task_id, kind, sha256(summary))`，内存保留 24 小时；命中就把首次 `LeadDelivery` 原样返回（`LeadRoute.DEDUP`），不再判忙闲、不再投递。去重表按条数上限与过期时间淘汰，hub 重启即清空，这是已知的「跨重启可能重复投递一次」。
 - **恰好一次**：一次调用只选 push 或 inbox 之一。选了 push 但 `session/prompt` 帧写出失败（`conflict` 来自抢锁失败或对端忙、`unavailable` 来自写锁或断连）时，回退到 inbox；此时还没有落过账，所以仍然只投一次。回退后写收件箱也失败（`unavailable`）才抛 `unavailable`，本次不产生 `LeadDelivery`；调度器记日志，任务状态不回滚。
 - **不排队**：通知轮次与普通轮次共用 `turn_lock`，不等待、不排队；lead 忙就是落收件箱，一次都不重试。理由与 5.4 的「第二个 prompt 返回 conflict」一致：排队会把「lead 正忙着」藏起来，而收件箱本来就是为忙时准备的。
-- **通知轮次**：推送复用 `prompt` 的抢锁与 `TurnRecord` 流程，但 `task_id = None`、`round_id = ln-{task_id}-{n}`、`TurnRecord.notice = True`；帧写出即 `delivered`，不等轮次结束。该轮次的响应照常由 reader 收尾、释放 `turn_lock`、写 `acp.prompt` 汇总，但**不调 `on_round_finished`**（调度器不需要 lead 轮次的结果）；轮次内若出现权限请求，按 5.4 的 `task_id = None` 口径拒绝并记 WARN。
+- **通知轮次**：推送复用 `prompt` 的抢锁与 `TurnRecord` 流程，但 `task_id = None`、`round_id = ln-{task_id}-{n}`、`TurnRecord.notice = True`；帧写出即 `delivered`，不等轮次结束。该轮次的响应照常由 reader 收尾、释放 `turn_lock`、写 `acp.prompt` 汇总，但**不调 `on_round_finished`**（调度器不需要 lead 轮次的结果）；轮次内若出现权限请求，按 5.5 的 `notice_autonomy` 处理；默认只自动放行 `read_paths`，其余 `reject_once`。
 - **正文渲染**：`render_notice` 按固定模板拼正文：`【任务 #12 task_done】状态 done`、`目标：<TaskSpec.goal 前 512 B>`、`结果：<TaskResult.summary 前 2 KiB>`、`原因：<reason>`、`refs：…`；总长超过 2 KiB 时先截结果、再截目标，保留任务号、kind、状态与 `refs` 前 8 项。待决策通知写明 `question_id`、工具、命令前缀、路径与 `remaining_s`，并提示用 `ask.answer` 回答。
 - **worker 文本处理**：调度器传进来的 `summary` 里可能含 worker 原文。客户端按 5.5 的规则清洗 C0 控制字符（保留换行与制表）、压缩连续空白、按 2 KiB 截断，并在包含 worker 原文的段落前加一行「以下为 worker 原文，未经改写」；客户端不改写、不总结、不把 worker 文本拼成指令。
 - **收件箱消息**：`inbox` 路径生成 `PeerMessage(sender = hub, recipient = lead, task_id, kind = inform, body = 渲染后的正文, refs = 通知 refs)`，`message_id = ln-{task_id}-{n}`，再调账本 `append_message`；返回的 `Seq` 不回传给调度器（`LeadDelivery.message_id` 用 `message_id`）。任务已终态时账本按 7.9 的系统通知例外接受，见任务账本 7.9。
@@ -728,7 +735,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 | 调用方 | 可调接口 | 身份来源 | 说明 |
 | --- | --- | --- | --- |
 | 任务调度器 | `ensure_session`、`prompt`、`cancel`、`close`、`notify_lead` | 进程内调用；`meta.actor` 必须是 `hub`（调度器以 hub 身份调用） | 唯一能提交轮次、关会话与投递 lead 通知的部件 |
-| 进程管理 | 交 `AgentChannel`、报 EOF | 进程内回调 | 不调业务接口 |
+| 进程管理（通道来源） | `channel(agent_id)`（只读）、报 EOF | 进程内只读 | 调度器通常代为取通道并转交；客户端不调业务接口，也不关闭原始 fd |
 | MCP 工具面（`ask.pending`） | `pending` | 工具面已完成 lead 鉴权；客户端只按 `task_id` 过滤 | 只读，不泄露别的 worker 的问题 |
 | MCP 工具面（`ask.answer`） | `resolve` | `meta.actor` 必须是 `lead` | 写，答复来源只接受 `lead` / `user` |
 | hub 装配层 | 注册 `on_update`、`on_permission`、`on_round_finished` | 启动时一次 | 运行期不换注册 |
@@ -737,7 +744,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 
 ### 6.2 协程与调用纪律
 
-- **单事件循环**：所有协议 I/O、回调、账本调用都在 hub 事件循环线程上执行；客户端不另起协议线程。`asyncio.create_subprocess_exec` 的子进程由事件循环的 child watcher 管理，回调仍回事件循环。
+- **单事件循环**：所有协议 I/O、回调、账本调用都在 hub 事件循环线程上执行；客户端不另起协议线程。原始子进程由进程管理用 `Popen` 创建、由它的监督线程 `waitpid`；客户端不创建子进程、不 `await` 进程退出，只在事件循环线程把 `channel.stdout` / `channel.stdin` 用 `loop.connect_read_pipe` / `loop.connect_write_pipe` 包成 `StreamReader` / `StreamWriter`，此后读写与回调都回事件循环。
 - **reader 协程**：每连接一个；只做解码、完成 `id → Future`、把 update 放 `progress_queue`、把权限请求放 `permission_queue`。**不得**直接执行 `on_update` / `on_permission` / `on_round_finished`，不得写账本，不得等待权限答复。
 - **写锁**：每条连接一把 `write_lock`；只包住 `write()` 与 `await drain()`，不把长等待放在锁内。`prompt` 的提交等待由 `asyncio.wait_for` 限时，超时返回 `unavailable`。
 - **`prompt` 协程**：提交成功即返回 `PromptTicket`；`turn_lock` 一直持有到 `on_round_finished` 删除轮次为止，期间第二个 `prompt` 直接返回 `conflict`。
@@ -763,13 +770,13 @@ async def ensure_session(agent: AgentDescriptor, channel: AgentChannel,
 | `agent.agent_id` | `AgentId` | 要建会话的 Agent | 无 |
 | `agent.template` | `TemplateName` | 来源模板，写审计 | 无 |
 | `agent.capabilities` | `tuple[Capability, ...]` | 能力标签，用于校验与日志 | `()` |
-| `channel` | `AgentChannel` | 进程管理给的 asyncio 子进程通道，见 4.2 | 无 |
+| `channel` | `AgentChannel` | 进程管理构造、调度器从 `pm.channel(agent_id)` 取来转交的当前代通道，见 4.2 | 无 |
 | `meta` | `RequestMeta` | 追踪号与调用方 | 无 |
 
 - 返回：`SessionHandle`，`session_id` 来自对端，`agent_id` 回填，`capabilities` 是 `CapabilityProfile`。
-- 错误：`AcpError`，码为 `invalid_argument`（通道的 `agent_id` 与 `agent.agent_id` 不一致、`workdir` 为空、通道已关闭）、`unavailable`（握手或建会话失败、版本不符、`asyncio.wait_for` 超时）、`internal`。
+- 错误：`AcpError`，码为 `invalid_argument`（通道的 `agent_id` 与 `agent.agent_id` 不一致、`workdir` 为空、`channel.stdin` / `stdout` 已被进程管理关闭）、`unavailable`（握手或建会话失败、版本不符、`asyncio.wait_for` 超时）、`internal`。
 - 幂等：同一 `(agent_id, generation)` 重复调用返回同一句柄，不重复握手；`HANDSHAKING` 时等待首个调用完成；代际变化视为新会话。
-- 备注：不 spawn 进程，只消费 `channel.proc`；不校验能力覆盖（调度器的事），不写任务状态；`session/new` 的 `mcpServers` 用配置的 `mcp_command` / `mcp_args`，身份只通过 `mcp_env_keys` 指定的环境变量传，不写进命令行。
+- 备注：不 spawn 进程、不创建也不关闭原始管道；在事件循环里用 `loop.connect_read_pipe` 包装 `channel.stdout`、用 `loop.connect_write_pipe` 包装 `channel.stdin`，得到 `StreamReader` / `StreamWriter`。不校验能力覆盖（调度器的事），不写任务状态；`session/new` 的 `mcpServers` 用配置的 `mcp_command` / `mcp_args`，身份只通过 `mcp_env_keys` 指定的环境变量传，不写进命令行。
 
 ### 7.2 prompt
 
@@ -829,7 +836,7 @@ async def close(session: SessionId, reason: str, meta: RequestMeta) -> Ack
 ### 7.5 on_update
 
 ```python
-def on_update(session: SessionId, update: ProgressEvent) -> None
+def on_update(session: SessionId, update: ProgressDraft) -> None
 ```
 
 | 名称 | 类型 | 功能 | 默认值 |
@@ -842,7 +849,7 @@ def on_update(session: SessionId, update: ProgressEvent) -> None
 - 返回：无；回调不向协议层回传结果。
 - 错误：没有错误通道；回调抛异常或超时只记日志并继续，不能中断轮次。
 - 幂等：不保证；重复投递同一条摘要只会在账本多一行，不影响任务状态。
-- 备注：由 `progress_worker` 在事件循环线程调用，**不在 reader 协程里直接调用**；调用前进度已经经 `progress_sink` 写入账本，`on_update` 只负责唤醒 `task.progress` 长轮询与看板。工具类 update 的审计由客户端自己写（见 10），不在回调里写。
+- 备注：入参是 4.13 的 `ProgressDraft`，尚未绑定 `task_id`、尚未分配全局 `seq`；它不是账本的 `ProgressEvent`（后者带 `seq` 与 `task_id`，见 12.2）。由 `progress_worker` 在事件循环线程调用，**不在 reader 协程里直接调用**；调用前进度已经按当前 `TurnRecord` 绑定 `task_id` 并经 `progress_sink` 写入账本，`on_update` 只负责唤醒 `task.progress` 长轮询与看板。工具类 update 的审计由客户端自己写（见 10），不在回调里写。
 
 ### 7.6 on_permission
 
@@ -943,7 +950,7 @@ async def notify_lead(notice: LeadNotice, meta: RequestMeta) -> LeadDelivery
 - 返回：`LeadDelivery`，见 top_design 5.33。`status = delivered` 时 `session_id` 有值、`message_id` 为 `None`；`status = inboxed` 时 `message_id` 有值、`session_id` 为 `None`。两条路径互斥，见 5.9。
 - 错误：抛 `AcpError`，码为 `invalid_argument`（`kind` 不在四值内、`task_id` 非正整数）、`unavailable`（推送与收件箱都失败、hub 正在关闭）、`internal`；**不因 lead 忙返回错误**，忙是正常分支，落收件箱。
 - 幂等：**按通知键幂等 24 小时**。`(task_id, kind, sha256(summary))` 相同，重复调用返回首次 `LeadDelivery`，不重复推送、不重复写收件箱；键不同就是另一条通知。hub 重启后去重表清空，此时重复调用可能再投递一次，这是已知限制。
-- 备注：这是 top_design 6.5 新增的接口，也是调度器终态通知的唯一出口；客户端不组装 `task_*` 通知正文，只组装 `awaiting_decision`（在 `handle_permission` 里）。推送走通知轮次（`task_id = None`、`TurnRecord.notice = True`），轮次内的权限请求按 5.4 拒绝；正文渲染与 worker 文本处理见 5.9。
+- 备注：这是 top_design 6.5 新增的接口，也是调度器终态通知的唯一出口；客户端不组装 `task_*` 通知正文，只组装 `awaiting_decision`（在 `handle_permission` 里）。推送走通知轮次（`task_id = None`、`TurnRecord.notice = True`），轮次内的权限请求按 `notice_autonomy` 处理；正文渲染与 worker 文本处理见 5.9。
 
 ## 8. 调用时序
 
@@ -956,7 +963,7 @@ async def notify_lead(notice: LeadNotice, meta: RequestMeta) -> LeadDelivery
 
 ### 8.1 ensure_session
 
-过程：为一个刚拉起的 Agent 建会话；调用方：任务调度器；输入：`AgentDescriptor`、`AgentChannel`、`RequestMeta`；输出：`SessionHandle`。
+过程：为一个刚拉起的 Agent 建会话；调用方：任务调度器；输入：`AgentDescriptor`、`AgentChannel`、`RequestMeta`（`AgentChannel` 由调度器从进程管理 `channel(agent_id)` 取得）；输出：`SessionHandle`。
 
 ```mermaid
 sequenceDiagram
@@ -974,9 +981,11 @@ sequenceDiagram
     participant SESS as sessions 表
     participant AUD as 审计日志
 
+    SCH->>PM: channel(agent.agent_id)
+    PM-->>SCH: AgentChannel 或 None
     SCH->>ES: await ensure_session(agent, channel, meta)
-    PM-->>ES: AgentChannel(proc, generation, workdir)
-    ES->>RD: create_task(reader(proc.stdout))
+    ES->>ES: loop.connect_read_pipe / connect_write_pipe 包装 channel.stdout / stdin
+    ES->>RD: create_task(reader(StreamReader))
     RD-->>ES: reader_task
     ES->>HS: await handshake(...)
     HS->>WR: initialize 帧（id=1）
@@ -1000,30 +1009,32 @@ sequenceDiagram
     ES->>AUD: emit(acp.initialize, acp.session_new)
 ```
 
-1. 任务调度器把 `AgentDescriptor` 与 `RequestMeta` 交给 `ensure_session`；`AgentChannel` 由进程管理直接交来（第 2 步），调用方不转手。
-2. 进程管理把用 `asyncio.create_subprocess_exec(..., stdin=PIPE, stdout=PIPE)` 建好的 `AgentChannel(proc, generation, workdir)` 交给 `ensure_session`。
-3. `ensure_session` 用 `proc.stdout` 启动 reader 协程，输入是子进程的读管道，输出一个 `reader_task`。
-4. reader 协程返回已启动的任务句柄；此后所有响应都由它按 `id` 分发给 `pending_futures`。
-5. `ensure_session` 调 `handshake`，发 `protocol_version=1` 与 `clientCapabilities`（不读文件、不开终端）。
-6. `handshake` 把 `initialize` 帧交给 `write_lock`，`id=1`。
-7. `write_lock` 持有锁，把帧序列化成一行 JSON-RPC，写 `proc.stdin` 并 `await drain()`。
-8. worker 处理握手，把 `initialize` 响应写回标准输出。
-9. `reader 协程` 读到响应行，按 `id=1` 找到 `pending_futures` 表项并填入结果。
-10. `pending_futures` 唤醒等待的 `handshake`，交出 `initialize result`。
-11. `handshake` 把对端 `agentCapabilities` 交给 `capability_profile`，要求归一化并算出降级项。
-12. `capability_profile` 返回 `CapabilityProfile`：会话恢复、图片、MCP 传输、权限、elicitation、系统提示逐项判定，不支持的写进 `degraded` 并记日志。
-13. `handshake` 把能力画像交回 `ensure_session`。
-14. `ensure_session` 调 `new_session`，输入是 `cwd`、stdio 形态的 `mcpServers` 与可选 `_meta.system_prompt`。
-15. `new_session` 把 `session/new` 帧交给 `write_lock`，`id=2`。
-16. `write_lock` 写帧并 `drain()`，等待子进程接收。
-17. worker 建会话，把 `sessionId` 写回标准输出。
-18. `reader 协程` 读到响应行，按 `id=2` 完成对应 Future。
-19. `pending_futures` 把 `sessionId` 交回 `new_session`。
-20. `new_session` 把 `session_id` 交回 `ensure_session`。
-21. `ensure_session` 向 `sessions 表` 写 `SessionRecord`：状态 `ready`、代际、能力缓存、`cwd`、`reader_task`、`write_lock`，`allow_always` 为空。
-22. `sessions 表` 确认登记，返回已写入的记录。
-23. `ensure_session` 把 `SessionHandle` 返回给调度器，后续 `prompt` 用它。
-24. `ensure_session` 向审计日志投递 `acp.initialize` 与 `acp.session_new` 两条记录（`args` 含版本、`degraded`、`mcpServers` 名称，不含环境变量值）。
+1. 调度器在目标进程已 `ready` 后（模板路径刚 `spawn` 返回，在册路径已完成 `occupy`），用 `agent.agent_id` 调进程管理 `channel(agent_id)`；输入是在册名，输出期望是这一代的原始通道。
+2. 进程管理返回 `AgentChannel`（`stdin` / `stdout` 原始二进制管道、`generation`、`workdir`、`started_at`）或 `None`；`None` 表示记录不存在或未 `ready`，`ensure_session` 不进入，调度器按自己的失败补偿处理（通常映射为 `unavailable`）。
+3. 调度器把 `AgentDescriptor`、上一步的 `AgentChannel` 与本次派发的 `RequestMeta` 交给 `ensure_session`；`channel.agent_id` 必须与 `agent.agent_id` 一致，否则 `invalid_argument`。
+4. `ensure_session` 在事件循环里用 `loop.connect_read_pipe` 包装 `channel.stdout`、用 `loop.connect_write_pipe` 包装 `channel.stdin`，得到 `StreamReader` / `StreamWriter`；`StreamReader` 的 `limit` 取 `line_max_bytes`。原始 fd 仍归进程管理，这里只建传输对象。
+5. `ensure_session` 用第 4 步的 `StreamReader` 启动 reader 协程，输入是包装后的读端，输出一个 `reader_task`。
+6. reader 协程返回已启动的任务句柄；此后所有响应都由它按 `id` 分发给 `pending_futures`。
+7. `ensure_session` 调 `handshake`，发 `protocol_version=1` 与 `clientCapabilities`（不读文件、不开终端）。
+8. `handshake` 把 `initialize` 帧交给 `write_lock`，`id=1`。
+9. `write_lock` 持有锁，把帧序列化成一行 JSON-RPC，写包装 `channel.stdin` 得到的 `StreamWriter` 并 `await drain()`。
+10. worker 处理握手，把 `initialize` 响应写回标准输出。
+11. `reader 协程` 读到响应行，按 `id=1` 找到 `pending_futures` 表项并填入结果。
+12. `pending_futures` 唤醒等待的 `handshake`，交出 `initialize result`。
+13. `handshake` 把对端 `agentCapabilities` 交给 `capability_profile`，要求归一化并算出降级项。
+14. `capability_profile` 返回 `CapabilityProfile`：会话恢复、图片、MCP 传输、权限、elicitation、系统提示逐项判定，不支持的写进 `degraded` 并记日志。
+15. `handshake` 把能力画像交回 `ensure_session`。
+16. `ensure_session` 调 `new_session`，输入是 `cwd`、stdio 形态的 `mcpServers` 与可选 `_meta.system_prompt`。
+17. `new_session` 把 `session/new` 帧交给 `write_lock`，`id=2`。
+18. `write_lock` 写帧并 `drain()`，等待子进程接收。
+19. worker 建会话，把 `sessionId` 写回标准输出。
+20. `reader 协程` 读到响应行，按 `id=2` 完成对应 Future。
+21. `pending_futures` 把 `sessionId` 交回 `new_session`。
+22. `new_session` 把 `session_id` 交回 `ensure_session`。
+23. `ensure_session` 向 `sessions 表` 写 `SessionRecord`：状态 `ready`、代际、能力缓存、`cwd`、`reader_task`、`write_lock`，`allow_always` 为空。
+24. `sessions 表` 确认登记，返回已写入的记录。
+25. `ensure_session` 把 `SessionHandle` 返回给调度器，后续 `prompt` 用它。
+26. `ensure_session` 向审计日志投递 `acp.initialize` 与 `acp.session_new` 两条记录（`args` 含版本、`degraded`、`mcpServers` 名称，不含环境变量值）。
 
 ### 8.2 prompt（提交轮次）
 
@@ -1041,7 +1052,7 @@ sequenceDiagram
     participant W as worker
     participant AUD as 审计日志
 
-    SCH->>PR: await prompt(session, text, task_id, timeout_s, meta)
+    SCH->>PR: await prompt(session, text, meta, task_id, timeout_s)
     PR->>SESS: 读 SessionRecord
     SESS-->>PR: state=ready
     PR->>TL: acquire()
@@ -1174,7 +1185,7 @@ sequenceDiagram
 
 ### 8.5 on_update
 
-过程：把一条 `session/update` 归一化、落账并唤醒读取方；调用方：reader 协程；输入：原始 update；输出：`ProgressEvent` 与一条进度行。
+过程：把一条 `session/update` 归一化、落账并唤醒读取方；调用方：reader 协程；输入：原始 update；输出：`ProgressDraft` 与一条进度行。
 
 ```mermaid
 sequenceDiagram
@@ -1194,12 +1205,12 @@ sequenceDiagram
     PB->>PBQ: get()
     PBQ-->>PB: raw update
     PB->>NU: normalize_update(raw update)
-    NU-->>PB: ProgressDraft(task_id, kind, summary, at)
+    NU-->>PB: ProgressDraft(kind, summary, at)
     PB->>PB: 合并同窗口的文本增量
     PB->>OUS: append_progress(task_id, kind, summary, at)
     OUS->>LED: 写入进度
     LED-->>OUS: Ack（已受理，可能未落盘）
-    PB->>OU: ProgressEvent(kind, summary, at)
+    PB->>OU: ProgressDraft(kind, summary, at)
     OU->>MCP: 唤醒 task.progress 等待
 ```
 
@@ -1208,12 +1219,12 @@ sequenceDiagram
 3. `progress_worker` 从 `progress_queue` 取一批，输入是队列里的原始 update。
 4. `progress_queue` 返回本批 raw update；队列满时 reader 侧丢最旧的文本草稿并计数。
 5. `progress_worker` 调 `normalize_update`，要求判定变体并归一化。
-6. `normalize_update` 返回 `ProgressDraft`（`task_id`、`kind`、`summary`、`at`）；未知变体返回忽略标记。
+6. `normalize_update` 返回 `ProgressDraft`（`kind`、`summary`、`at`），此时还没有 `task_id` 与 `seq`；未知变体返回忽略标记。
 7. `progress_worker` 合并同窗口的文本增量：250 ms 窗口内拼接、按 2 KiB 截断；同一 `toolCallId` 的连续状态只保留最后一条。
-8. `progress_worker` 把一批草稿交给 `progress_sink`；`progress_sink` 是装配层注入的窄接口，背后是账本。
+8. `progress_worker` 按当前 `TurnRecord.task_id` 绑定任务号，再把一批草稿交给 `progress_sink`；`progress_sink` 是装配层注入的窄接口，背后是账本。
 9. `progress_sink` 调任务账本 `append_progress`，写入 `task_id`、`kind`、`summary`、`at`。
 10. 账本返回 `Ack`，表示「已受理进缓冲」，不表示已经落盘；批量刷写口径见 task_ledger 8.6。
-11. `progress_worker` 把归一化后的 `ProgressEvent` 交给 `on_update`，只含 `kind`、`summary`、`at`。
+11. `progress_worker` 把 4.13 的 `ProgressDraft` 交给 `on_update`，只含 `kind`、`summary`、`at`；此时尚未绑定 `task_id`、尚未分配全局 `seq`。
 12. `on_update` 唤醒 MCP 工具面的 `task.progress` 长轮询与看板；回调不写账本、不改任务状态。
 
 ### 8.6 on_permission
@@ -1499,7 +1510,11 @@ flowchart TD
     C -- 是 --> D["allow_once，审计 rule"]
     C -- 否 --> E{"命中硬性拒绝？"}
     E -- 是 --> F["reject_once，审计 rule"]
-    E -- 否 --> G{"escalation 与类别允许 lead 自治？"}
+    E -- 否 --> R{"task_id 为空（通知轮次）？"}
+    R -- 是 --> S{"类别在 notice_autonomy 且 escalation = lead_first？"}
+    S -- 是 --> T["allow_once，审计 rule（policy=notice_autonomy）"]
+    S -- 否 --> U["reject_once，审计 rule（notice_turn_denied）"]
+    R -- 否 --> G{"escalation 与类别允许 lead 自治？"}
     G -- 是 --> H["track_question + 登记待决策，route=lead"]
     G -- 否 --> I["track_question + 登记待决策，route=user"]
     H --> J["on_permission 回调"]
@@ -1516,9 +1531,11 @@ flowchart TD
     F --> Q
     L --> Q
     P --> Q
+    T --> Q
+    U --> Q
 ```
 
-`escalation = "deny"` 时，`G` 直接走 `F`；`user_direct` 时跳过 `H` 直接到 `I`。权限与 elicitation 共用这条流程，区别只在答案形态与 `AskRecord.kind`。
+`task_id` 为空的通知轮次先走 `notice_autonomy` 分支：命中类别直接 `allow_once`，否则 `reject_once`；不再进 `G`（lead 就是请求方，无法升级）。`escalation = "deny"` 时，`G` 直接走 `F`；`user_direct` 时跳过 `H` 直接到 `I`。权限与 elicitation 共用这条流程，区别只在答案形态与 `AskRecord.kind`。
 
 ### 9.3 断连与清理
 
@@ -1585,7 +1602,7 @@ flowchart TD
 | 层次 | 用例 |
 | --- | --- |
 | 传输 | 一行一帧、`\r\n`、空行、超 1 MiB 行、坏 JSON、缺 `jsonrpc`、未知 `id` 响应、通知与方法请求混排，都不影响下一行 |
-| 子进程 | `AgentChannel.proc` 来自 `asyncio.create_subprocess_exec`；reader 用 `proc.stdout`、writer 用 `proc.stdin`；客户端不重复 spawn、不读 stderr |
+| 子进程 | `AgentChannel` 的 `stdin` / `stdout` 是进程管理的原始二进制管道；`ensure_session` 用 `loop.connect_read_pipe` / `connect_write_pipe` 包装；客户端不 `create_subprocess`、不读 stderr；`close` 后原始 fd 仍由进程管理关闭 |
 | 编号 | `id` 从 1 单调递增，通知不占号，响应必须回显；重连后新连接重新从 1 开始 |
 | 握手 | 版本 1 成功；版本 2 返回 `unavailable` 且不建会话；能力缺省按不支持；每一项降级都有日志与 `degraded` 项 |
 | 建会话 | `cwd`、`mcpServers`、`_meta.system_prompt` 按能力传；不支持 `_meta` 时首轮前缀只发一次；`session_id` 缓存命中不重复握手 |
@@ -1602,7 +1619,7 @@ flowchart TD
 | 通知投递 | lead 空闲时 `delivered` 并带 `session_id`、收件箱无新消息；lead `BUSY`、无会话、推送 `conflict` / `unavailable` 时 `inboxed` 并带 `message_id`；同一条通知不会双发 |
 | 通知去重 | 同一 `(task_id, kind, sha256(summary))` 24 小时内重复调用返回首次 `LeadDelivery`，不重复推送、不重复写收件箱；`summary` 变化即视为新通知 |
 | 通知正文 | 渲染保留任务号、kind、状态与 `refs` 前 8 项；超过 2 KiB 先截结果再截目标；worker 原文标注来源、清洗控制字符、不改写 |
-| 通知轮次 | 推送开 `notice` 轮次且 `task_id=None`；帧写出即返回；该轮不调 `on_round_finished`；轮次内权限请求按拒绝处理并记 WARN |
+| 通知轮次 | 推送开 `notice` 轮次且 `task_id=None`；帧写出即返回；该轮不调 `on_round_finished`；轮次内权限请求按 `notice_autonomy` 处理 |
 | 通知审计 | 每次实际投递一条 `acp.lead_notice`；去重命中不写；`args` 无正文，只有 `summary_hash`、长度、`route`、`status` |
 | 镜像 | 升级时先 `track_question` 再 `on_permission`；超时回调能按 `question_id` 找回任务；重复登记不覆盖任务号 |
 | 白名单 | `allow_always` 只在本会话生效；32 条上限；`close` / `DEAD` 清空；对端没提供 `allow_always` 时降级为 `allow_once` |
@@ -1633,18 +1650,18 @@ flowchart TD
 
 | top_design 6.5 的接口 | 本文 | 说明 |
 | --- | --- | --- |
-| `ensure_session(agent) -> SessionHandle` | 7.1 | 增加 `channel`、`meta`，改为 `async`；`SessionHandle.capabilities` 是 `CapabilityProfile` |
-| `prompt(session, text) -> RoundOutcome` | 7.2 | 改为 `async -> PromptTicket`；轮次结果走 7.7 的 `on_round_finished` |
-| `cancel(session) -> Ack` | 7.3 | 改为 `async`；增加 `reason`、`meta`；等 `cancelled` 响应 |
-| `close(session) -> Ack` | 7.4 | 改为 `async`；增加 `reason`、`meta`；不回收进程 |
-| `on_update(session, update) -> None` | 7.5 | 一致；回调在事件循环线程，由 `progress_worker` 调用 |
-| `on_permission(session, ask) -> PermissionDecision` | 7.6 | 返回改为 `PermissionDecision \| None`；`None` 表示等待 `resolve` |
+| `ensure_session(agent, channel, meta) -> SessionHandle` | 7.1 | 一致；`channel` 是进程管理 `channel(agent_id)` 返回的 `AgentChannel`，`SessionHandle.capabilities` 是 `CapabilityProfile` |
+| `prompt(session, text, meta, task_id, timeout_s) -> PromptTicket` | 7.2 | 一致；轮次结果走 7.7 的 `on_round_finished` |
+| `cancel(session, reason, meta) -> Ack` | 7.3 | 一致；等 `cancelled` 响应 |
+| `close(session, reason, meta) -> Ack` | 7.4 | 一致；不回收进程、不关闭原始 fd |
+| `on_update(session, update: ProgressDraft) -> None` | 7.5 | 一致；回调在事件循环线程，由 `progress_worker` 调用 |
+| `on_permission(session, ask) -> PermissionDecision \| None` | 7.6 | 一致；`None` 表示等待 `resolve` |
 | `notify_lead(notice, meta) -> LeadDelivery` | 7.8 | 一致；增加 `async`、24 小时去重与推送失败回退收件箱的规则 |
 | 未列：`on_round_finished(task_id, outcome)` | 7.7 | 新增出站回调，对齐调度器 7.3 |
 | 未列：`resolve(...)` | 7.6 | 新增，供 `ask.answer` 回填；改为 `async` |
 | 未列：`pending(...)` | 7.6 | 新增，供 `ask.pending` 读取 |
 
-`PromptTicket`、`RoundOutcome` 与 `ProgressEvent` 的字段见 4.15、4.16 与 4.7；`ProgressEvent` 保持 `{kind, summary, at}` 三字段，`task_id` 由客户端在内部绑定，不写进回调类型。
+`PromptTicket`、`RoundOutcome` 与 `ProgressDraft` 的字段见 4.15、4.16 与 4.13。`on_update` 的入参是 `ProgressDraft`：客户端绑定 `task_id` 后交给 `append_progress`，此时还没有全局 `seq`；账本的 `ProgressEvent`（top_design 5.30）是落库后的行，带 `seq` 与 `task_id`，用于 `task.progress` 增量拉取。两者不要混用。
 
 ### 12.3 接口覆盖表
 
@@ -1665,26 +1682,27 @@ flowchart TD
 
 以下几处是本文与上游的差异；本次已在上游同步的条目直接注明「已同步」，其余待后续 MR。本文以 ACP 客户端的职责边界与调度器已定稿的提交模型为准：
 
-- **`prompt` 的模型**：top_design 6.5 写 `prompt(session, text) -> RoundOutcome`，第 7 节写「异步（开轮次即返回控制权）」，两者互相矛盾。本文按调度器 7.2 / 8.2 的用法：`async prompt(...) -> PromptTicket`，轮次结束走 `on_round_finished`；建议同步 top_design 6.5 与第 7 节。
-- **`prompt` 的任务绑定**：top_design 6.5 没有 `task_id` 与 `timeout_s`，而 `PromptTicket`、进度落账与 `RoundOutcome` 都需要它。本文增加可选 `task_id` 与 `timeout_s`；调度器 8.2 的 `prompt(session_id, brief)` 也需补 `task_id` 与 `meta`，否则进度与回调无法归因。建议同步 6.5 与调度器 8.2。
-- **`PromptTicket` / `RoundOutcome` 字段**：top_design 6.2 只写 `RoundOutcome = {task_id, stop_reason, error?}`。本文补 `round_id`、`session_id`、`trace_id`、`finished_at`，并新增 `PromptTicket`；调度器 4.3 已按同样字段使用，建议同步 top_design 6.2。
-- **`stop_reason` 口径**：本文按调度器 4.3 的五值（`end_turn` / `max_tokens` / `max_turns` / `cancelled` / `error`）设计；top_design 没有列值，建议同步。对端 `max_turn_requests` 归一成 `max_turns`，`refusal` 归一成 `error`。
-- **`ensure_session` 的签名**：top_design 6.5 只收 `AgentDescriptor`，但握手需要 asyncio 子进程与 `workdir`。本文增加 `AgentChannel`（含 `proc`，见 4.2），建议 top_design 补 `AgentChannel` 或在 `ProcessInfo` 里带通道与工作目录。
-- **子进程的创建方式**：本文按 `asyncio.create_subprocess_exec(..., stdin=PIPE, stdout=PIPE)` 消费 `AgentChannel.proc`。进程管理 design 目前写 `Popen` + `StdioPair`；建议进程管理改用 asyncio 子进程，或在装配层提供等价的 `proc` 包装，否则 ACP 拿不到 `StreamReader` / `StreamWriter`。
-- **`meta` 参数**：top_design 6.5 的四个状态变更接口没有 `meta`；本文按跨文档口径加上，理由同任务账本与注册表——C3 要求 `trace_id`，审计要能串起来。建议同步 6.5。
-- **`on_permission` 的返回类型**：top_design 6.5 写 `-> PermissionDecision`，但四档里的 lead / 用户答复是异步的。本文改为 `PermissionDecision \| None`，`None` 表示「已登记、等 `resolve`」；建议同步 6.5 并说明语义。
-- **新增 `on_round_finished`**：top_design 6.5 没有这个出站回调，但调度器 6.2 / 7.3 已把它作为轮次收尾入口。本文在 7.7 定义；建议 top_design 6.5 补上，或在 6.2 明确它由 ACP 客户端调用。
-- **新增 `resolve` 与 `pending`**：top_design 6.5 没有这两个接口；`ask.answer` 需要回填答案，`ask.pending` 需要列待决策。本文在 7.6 定义，并把 `resolve` 改为 `async`；建议 top_design 6.5 补上，mcp_tool_surface 3.11 的 `resolve(question_id, decision)` 改为 `await resolve(question_id, decision, text, source, meta)`。
-- **`track_question`**：调度器 2 / 8.5 要求 ACP 在升级时调 `track_question(ask, task_id, agent_id, session_id, trace_id)` 登记问题镜像；top_design 6.5 没有这个回调。本文在 5.5 与 8.6 写了调用点，建议 top_design 6.2 / 6.5 补上，否则权限超时收尾找不到任务。
-- **异步错误通道**：top_design 约定错误放在 `Ack` 或结果里；本文的 `ensure_session` / `prompt` / `resolve` 是 `async`，失败抛 `AcpError`（内含 `ErrorEnvelope`）。建议在 top_design 的类型约定里补一句「异步接口允许抛带错误码的异常」。
-- **elicitation 的待决策形态**：top_design 5.23 只有 `PermissionAsk`，5.24 的 `PendingQuestion` 只有 `ask` 与 `remaining_s`。本文新增 `ElicitationAsk`，并让 `pending` 返回的每条带 `kind` 与 `elicitation`；建议同步 5.23 / 5.24，否则 `ask.pending` 无法展示 elicitation。
-- **系统提示的注入位置**：structure.md「ACP 调用面」写 `session/new` 注入「工作目录与系统提示」，但 ACP 稳定版没有标准 `systemPrompt` 字段。本文在能力声明 `_meta.system_prompt` 时走 `session/new._meta`，否则退化为首轮 prompt 前缀；建议在 structure 与 spec 里改成「按能力选择两种方式」。
+- **`prompt` 的模型（已同步）**：top_design 6.5 已改为 `async prompt(...) -> PromptTicket`，第 7 节也已注明异步；轮次结果走 `on_round_finished`，与调度器 7.2 / 8.2 一致。
+- **`prompt` 的任务绑定（已同步）**：top_design 6.5 已有可选 `task_id` 与 `timeout_s`；调度器 8.2 也按 `prompt(session_id, brief, meta, task_id, timeout_s)` 调用，进度与回调可归因。
+- **`PromptTicket` / `RoundOutcome` 字段（已同步）**：top_design 5.36 / 5.37 已补 `round_id`、`session_id`、`trace_id`、`finished_at` 与 `PromptTicket`；调度器 4.3 使用同一组字段。
+- **`stop_reason` 口径（已同步）**：top_design 4.9 已列五值（`end_turn` / `max_tokens` / `max_turns` / `cancelled` / `error`），本文 4.8 与调度器 4.3 一致；对端 `max_turn_requests` 归一成 `max_turns`，`refusal` 归一成 `error`。
+- **`ensure_session` 的签名（已同步）**：top_design 6.5 已收 `AgentDescriptor`、`AgentChannel`、`RequestMeta`，`AgentChannel` 见 top_design 5.39；`channel` 来自进程管理的 `channel(agent_id)`，由调度器在 `spawn` 后取得并转交。
+- **子进程的创建方式（已同步）**：现口径统一为进程管理保持 `Popen` + `StdioPair` + 监督线程；客户端不要求 PM 改用 `asyncio.create_subprocess_exec`，也不要求它交出 `proc`，而是在 `ensure_session` 里用 `loop.connect_read_pipe` / `loop.connect_write_pipe` 包装 `AgentChannel.stdout` / `stdin`。原始 fd 由进程管理持有与关闭，客户端 `close` 不关闭它。
+- **`on_update` 的入参（已同步）**：top_design 5.30 已写明回调传 `ProgressDraft`，不是账本的 `ProgressEvent`；本文 7.5 与 8.5 已按此修正。`ProgressDraft` 由客户端绑定 `task_id` 后交给 `append_progress`，尚未分配 `seq`；`ProgressEvent` 是账本落库后的行，带 `seq` 与 `task_id`。
+- **`meta` 参数（已同步）**：top_design 6.5 的四个状态变更接口已补 `meta`；理由同任务账本与注册表——C3 要求 `trace_id`，审计要能串起来。
+- **`on_permission` 的返回类型（已同步）**：top_design 6.5 已写 `-> PermissionDecision \| None`，`None` 表示「已登记、等 `resolve`」。
+- **`on_round_finished`（已同步）**：top_design 6.5 已补这个出站回调，调度器 6.2 / 7.3 已把它作为轮次收尾入口；本文 7.7 与之一致。
+- **`resolve` 与 `pending`（已同步）**：top_design 6.5 已补这两个接口；`resolve` 为 `async`，mcp_tool_surface 3.11 已按 `await resolve(question_id, decision, text, source, meta)` 调用。
+- **`track_question`（已同步）**：top_design 6.2 已补 `track_question(ask, task_id, agent_id, session_id, trace_id)`，调度器 2 / 8.5 与本文 5.5 / 8.6 的调用点一致。
+- **异步错误通道（已同步）**：top_design 第 1 节已约定异步接口失败抛带 `ErrorEnvelope` 的异常（如 `AcpError`）；本文的 `ensure_session` / `prompt` / `resolve` 按此实现。
+- **elicitation 的待决策形态（已同步）**：top_design 5.23.1 / 5.24 已有 `ElicitationAsk` 与带 `kind`、`elicitation` 的 `PendingQuestion`，`ask.pending` 可展示两类问题。
+- **系统提示的注入位置（已同步）**：structure.md「ACP 调用面」已改为「系统提示优先 `_meta.system_prompt`，对端不支持时放首轮 prompt 前缀」，与本文 5.3 / 5.4 一致。
 - **进度不进 lead 收件箱，结果与待决策才进**：structure.md 一次派活的时序图原来写「进度摘要进收件箱（lead 空闲时 ACP 推送）」，与 top_design 5.30 及 MCP 工具面的 `task.progress` 拉取模型冲突。本文只把进度落账本并唤醒 `task.progress`；终态结果与待决策走 `notify_lead` 投递（见 5.9）。本次已同步 structure.md 的时序图，把「进度」与「结果/待决策」分开描述，理由见 13.1。
 - **忙闲与去重口径**：structure.md 只写「lead 空闲时 ACP 推送、忙则收件箱」，没有定义什么叫空闲、也没有去重。本文在 5.9 定义空闲 = `READY` 且 `turn_lock` 未锁，`HANDSHAKING` 也算忙；同一条通知按 `(task_id, kind, sha256(summary))` 去重 24 小时；推送失败回退收件箱但只投一次。本次已在 structure.md 的投递规则与 top_design 5.32 / 5.33、C7 中同步。
-- **通知轮次的权限归属**：top_design 没有规定「无任务轮次」的权限怎么处理。本文按 5.4 既有的 `task_id = None` 口径，拒绝通知轮次里的权限请求并记 WARN；代价是 lead 在通知轮次里不能用本地工具，只能调 MCP 工具。建议后续在 top_design 定「无任务轮次」的权限归属，或给 lead 会话单独一条规则。
+- **通知轮次的权限归属（已决策）**：新增 `notice_autonomy`，默认 `("read_paths",)`；通知轮次（`task_id = None`）按它判档，命中类别 `allow_once`，其余 `reject_once`，不再升级给 lead/用户。理由与代价见 13.1。
 - **终态任务上的收件箱消息**：忙时落收件箱要求账本允许 `hub → lead` 的 `inform` 通知挂到终态任务上；本文按任务账本 7.9 的例外设计，本次已在 top_design 6.4 的接口说明里补上这一条。
-- **`close` 与进程回收**：structure.md 与 spec.md 都写「`session/close` 后回收进程」。本文让 `close` 只回收会话，进程由调度器随后调进程管理 `stop`；建议把措辞改成「close 后再 stop」，避免 ACP 越权杀进程。
-- **审计粒度**：structure.md 的审计表把 `session/update` 列进 ACP 下行记录。本文不逐条记 update，改为每轮一条 `acp.prompt` 汇总加每个工具调用一条；建议同步审计表的「记录内容」，否则审计会被文本增量撑爆。
+- **`close` 与进程回收（已同步）**：structure.md 与 spec.md 都已改为「进程由调度器随后调进程管理 `stop`，不由 ACP 杀」；本文 7.4 / 8.4 与之一致。
+- **审计粒度（已同步）**：structure.md 的审计表已改为「进度每轮汇总一条，不逐条记增量」；本文 10 的 `acp.prompt` 汇总加每个工具调用一条与之一致。
 - **旧代码模型**：现有 `src/agent_hub/acp/client.py` 的 `WorkerHandle` 与 `open_worker`、`events.py` 的 `EventKind`、`permissions.py` 的 `PermissionPolicy`，都与本文不一致；实现时按本文与 top_design 重写，不沿用原型字段。另外 `cli.py` 目前只有 `run` 与 `version`，`mcpServers` 依赖的 `mcp --stdio` 子命令需要一并补上。这不涉及上游文档改动。
 - **旧规格**：`spec.md` 里的房间、待办与 `waiting_reply` 已被 `structure.md` 的 `peer.*` 与六态状态机取代；本文只对齐 `structure.md` / `top_design.md`，不实现房间模型（与任务账本 design 的处理一致）。
 
@@ -1692,7 +1710,8 @@ flowchart TD
 
 ### 13.1 已决策
 
-- **asyncio 传输（2026-12-13）**：子进程用 `asyncio.create_subprocess_exec(..., stdin=PIPE, stdout=PIPE)`，每会话一个 reader 协程，`id → asyncio.Future` 表，写侧 `StreamWriter + write_lock`；协议 I/O 全在事件循环，不另起协议线程。理由：调度器与 MCP 工具面都跑在事件循环上，线程模型会让 `await` 与回调跨线程；asyncio 子进程能把读写、超时与取消统一到同一时钟。代价是进程管理必须交出 `proc` 而不是 `StdioPair`。
+- **通知轮次权限（2026-12-13）**：新增 `notice_autonomy` 配置，默认 `("read_paths",)`。通知轮次（`task_id = None`）先查硬性拒绝清单；类别在 `notice_autonomy` 且 `escalation = "lead_first"` 时直接 `allow_once`（`decision_source = rule`、`args.policy = notice_autonomy`），其余 `reject_once`（`reason = notice_turn_denied`）；`user_direct` 下不放开。理由：lead 就是请求方，通知轮次无法再升级给 lead/用户；默认只读路径既让 lead 能核验结果，又不扩大写权限。代价：写/命令仍需用户确认或改在任务内执行。
+- **asyncio 传输（2026-12-13）**：进程管理保持 `Popen` + 原始 `stdin` / `stdout` 管道，客户端在事件循环里用 `loop.connect_read_pipe` / `loop.connect_write_pipe` 包装 `AgentChannel.stdout` / `stdin`，每会话一个 reader 协程、`id → asyncio.Future` 表、写侧 `StreamWriter + write_lock`；协议 I/O 全在事件循环，不另起协议线程。理由：调度器与 MCP 工具面都跑在事件循环上，线程模型会让 `await` 与回调跨线程；`connect_*` 包装能把读写、超时与取消统一到同一时钟，同时保留进程管理对子进程与 fd 的所有权。代价是客户端多一层管道包装，包装出的流不拥有 fd，`close` 不能关闭原始管道（由进程管理的 `cleanup` 负责）。
 - **`prompt` 提交即返回（2026-12-13）**：`prompt` 只抢 `turn_lock`、写 `session/prompt`、建 `TurnRecord`，返回 `PromptTicket(round_id, task_id, session_id, started_at, deadline_at)`；轮次结束由 reader 触发 `on_round_finished(task_id, RoundOutcome)`。理由：调度器 7.2 / 8.2 已按这个模型实现，阻塞式 `prompt` 会占住事件循环；回调模型还能让调度器按 `round_id` 去重。代价是调度器必须处理异步回调与迟到轮次。
 - **轮次超时归调度器（2026-12-13）**：客户端不自行判轮次超时；`ROUND_TIMEOUT` / `ROUND_GRACE` 由调度器 arm，超时后调 `cancel`。客户端只负责 `session_open_timeout_s`、`prompt_submit_timeout_s` 与 `cancel_wait_s` 三个 `asyncio.wait_for`。理由：任务状态与超时后果归调度器，客户端只做协议动作；代价是调度器要同时维护轮次定时器与回调。
 - **stopReason 五值（2026-12-13）**：按调度器 4.3 归一到 `end_turn` / `max_tokens` / `max_turns` / `cancelled` / `error`；断连进 `error` 并带错误码，提交超时和预检失败抛 `AcpError`。理由：跨文档只保留一套值，避免调度器同时认两套；代价是 `refusal` 等对端语义被压进 `error.details`。
@@ -1707,7 +1726,7 @@ flowchart TD
 - **审计粒度（2026-12-13）**：`layer = acp`，握手/建会话/提交轮次/轮次收尾/取消/关闭/断连各一条，每个工具调用一条，每个权限决定一条；prompt 只留哈希与长度，进度每轮一条 `acp.prompt` 汇总。理由：逐条 update 审计成本不可控，工具与决策才是事后归因的关键；代价是文本级回放要靠任务结果。
 - **事件循环并发模型（2026-12-13）**：reader 只解码分发，写侧 `StreamWriter + write_lock`，`pending_futures` 按 `id` 配对，`turn_lock` 每会话一把；回调在事件循环线程，reader 不直接调回调、不写账本；`close` 先置 closing、再取消任务、再失败挂起、最后等 reader 退出。理由：单事件循环避免线程间状态共享与死锁，回调出 reader 避免卡流；代价是所有回调都必须短小，不能 `await`。
 - **lead 通知的唯一投递口（2026-12-13）**：新增 `notify_lead(notice, meta) -> LeadDelivery`；调度器是终态通知的唯一触发者，ACP 在 `handle_permission` 里发 `awaiting_decision`。lead 会话空闲（`READY` 且 `turn_lock` 未锁）时在同一会话开通知轮次推送，忙、无会话或推送失败时写账本 lead 收件箱；同一条通知只走一条路，按 `(task_id, kind, sha256(summary))` 去重 24 小时。理由：结果与待决策必须有推送口，但 lead 忙时不能打断它，收件箱是现成的补充通道；去重保证调度器重试与任务完成竞态下不刷屏。代价：hub 重启后去重表清空，可能重复投递一次；lead 忙时只能下次调工具才看到。
-- **通知轮次复用轮次机制、不排队（2026-12-13）**：`notify_lead` 的推送走 `prompt` 的抢锁与 `TurnRecord` 流程，`task_id = None`、`round_id = ln-{task_id}-{n}`、`TurnRecord.notice = True`；帧写出即 `delivered`，不等轮次结束；该轮不调 `on_round_finished`，轮次内权限请求按 `task_id = None` 口径拒绝。理由：协议上「同会话开新 turn」只有这一条路，复用能保证写锁、编号、审计与收尾不出现第二套实现；不排队是因为通知不是派活，不该把 lead 的忙藏起来。代价：通知轮次内 lead 不能用本地工具；若将来需要，得单独设计无任务轮次的权限归属（见 13.2）。
+- **通知轮次复用轮次机制、不排队（2026-12-13）**：`notify_lead` 的推送走 `prompt` 的抢锁与 `TurnRecord` 流程，`task_id = None`、`round_id = ln-{task_id}-{n}`、`TurnRecord.notice = True`；帧写出即 `delivered`，不等轮次结束；该轮不调 `on_round_finished`，轮次内权限请求按 `notice_autonomy` 处理。理由：协议上「同会话开新 turn」只有这一条路，复用能保证写锁、编号、审计与收尾不出现第二套实现；不排队是因为通知不是派活，不该把 lead 的忙藏起来。代价是通知轮次默认只能读路径，写/命令仍拒绝。
 
 ### 13.2 仍未决
 
@@ -1718,4 +1737,3 @@ flowchart TD
 - **`PromptTicket.deadline_at` 的用途**：调度器已有自己的 `ROUND_TIMEOUT`，票据里的 `deadline_at` 目前只是建议值。是让调度器完全忽略它，还是用它做二次校验？当前倾向忽略，等出现「票据截止与调度器定时器不一致」的真实案例再定。
 - **进度摘要的截断策略**：文本增量当前取合并后的前 2 KiB；如果读者更关心结尾（最新输出），改成保留尾部会更有用，但会让「一行摘要」失去开头语境。当前保留开头，等实际看板反馈再定。
 - **HTTP 形态的 MCP 工具面**：能力矩阵里 Claude 支持 stdio / HTTP，本项目默认 stdio；若将来为了远程 worker 切 HTTP，`mcpServers` 的写法、令牌注入与能力降级都要另定，本文只覆盖 stdio。
-- **通知轮次里的 ACP 权限**：当前按 `task_id = None` 拒绝。若 lead 需要在自己的通知轮次里执行本地工具（读文件、跑命令），就要给「无任务轮次」设计权限归属与 `ask.pending` 的展示方式；当前倾向让 lead 只调 MCP 工具响应通知，先不放开。

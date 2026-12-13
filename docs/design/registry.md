@@ -25,7 +25,7 @@
 - **不裁决权限**：不判断谁能调用哪个接口；调用方是 hub 进程内的固定几个部件，边界见 6；
 - **不做持久化**：不写 SQLite、不写文件；hub 重启后注册表为空，任务从账本恢复，Agent 由进程管理重新拉起并重新登记；
 - **不管理进程与会话**：只保存进程管理给的 `pid` 与 `started_at` 快照，不 spawn、不 kill、不建 ACP 会话，也不保存 `session_id`；
-- **不做心跳**：没有 `heartbeat` 接口；在线与否以进程管理的退出事件和 MCP 连接断开为准（见 12.4 与 13.2）；
+- **不做心跳**：没有 `heartbeat` 接口；在线与否以进程管理的退出事件和 MCP 连接断开为准（见 12.4 与 13.1）；
 - **不做业务重试**：失败原样返回错误码或 `false`，由调度器决定重试、改派还是报给 lead。
 
 关于「一个 Agent 一个任务」：注册表用 `current_task` 和反向索引 `task_owners` 同时守住两个方向——一个 Agent 至多持有一个任务，一个任务至多被一个 Agent 持有。它不判断任务是否真的在跑，也不判断状态机是否允许完成；那些在账本与调度器。
@@ -195,11 +195,12 @@ flowchart TB
 
 ### 4.2 AgentQuery
 
-`agent.list` 与看板共用的查询条件；top_design 只在 6.1 行内写了 `{capability: Capability | None}`，这里补成正式结构。
+`agent.list`、看板与调度器共用的查询条件；top_design 6.1 行内写 `{capability, template}`，这里补成正式结构。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `capability` | `Capability \| None` | 只返回具备该标签的 Agent；`None` 或空串表示不过滤 | `None` |
+| `template` | `TemplateName \| None` | 只返回由该模板拉起的实例；`None` 表示不过滤 | `None` |
 
 ### 4.3 TemplateCatalog
 
@@ -247,7 +248,7 @@ flowchart TB
 
 | 列 | 类型 | 约束 | 说明 |
 | --- | --- | --- | --- |
-| `name` | `TemplateName` | 主键，唯一，≤ 64 字符 | 模板名，lead 点名时用 |
+| `name` | `TemplateName` | 主键，唯一，≤ 64 字符，不含 `#` | 模板名，lead 点名时用 |
 | `adapter` | `str` | 非空 | `claude` / `codex` / `dsh` / `gemini` 等适配器名 |
 | `command` | `str` | 非空 | 启动命令 |
 | `args` | `tuple[str, ...]` | 只读 | 命令参数 |
@@ -311,7 +312,7 @@ flowchart TB
 
 | 字段 | 上限 | 超限行为 |
 | --- | --- | --- |
-| `agent_id` | 1..64 字符，匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*$` | `invalid_argument` |
+| `agent_id` | 1..64 字符，匹配 `^[A-Za-z0-9][A-Za-z0-9._#-]*$`（`#` 只用于模板实例序号） | `invalid_argument` |
 | `capabilities` | 至多 16 个标签，每个 1..32 字符，不含空白与控制字符 | `invalid_argument` |
 | `template` | 1..64 字符，且必须在模板目录里 | `invalid_argument` |
 | `reason` | ≤ 512 B | `invalid_argument` |
@@ -378,7 +379,7 @@ flowchart TB
 
 ## 7. 接口规格
 
-约定：`meta` 是 top_design 5.3 的 `RequestMeta`；注册表只用 `trace_id` 与 `actor` 写审计，`client_request_id` 不参与去重（写操作可安全重放，见各接口的幂等说明）。所有接口都在内存写入后立即返回，没有异步回调。
+约定：`meta` 是 top_design 5.3 的 `RequestMeta`；注册表只用 `trace_id` 与 `actor` 写审计，`client_request_id` 不参与去重（写操作可安全重放，见各接口的幂等说明）。所有接口都在内存写入后立即返回，没有异步回调。四个写接口（`register` / `occupy` / `release` / `mark_offline`）的 `meta` 由调用方**必传**：注册表靠它写 `registry.*` 审计，缺失属于调用方实现错误，不按缺省值补。调用方分工：`register` / `mark_offline` 由进程管理传，`occupy` / `release` 由任务调度器传。
 
 ### 7.1 register
 
@@ -400,7 +401,7 @@ register(descriptor: AgentDescriptor, meta: RequestMeta) -> Ack
 - 返回：`Ack(ok = true)`；登记后记录为 `idle`、`current_task = None`、`last_reason = None`、`updated_at = now`。
 - 错误：`invalid_argument`（`agent_id` 非法、模板不存在、能力或时间格式不合法、`current_task` 非空、新增时在册数已满）、`conflict`（同名记录仍持有任务）、`internal`。
 - 幂等：重复登记同一 Agent 不会产生第二行。**未占用时**返回成功并刷新 `pid` / `started_at` / `updated_at`；**已占用时**返回 `conflict`，说明它已在工作，按已有记录处理，不要循环重试。它不是无操作，调用方不能用 `register` 当心跳。
-- 备注：只有进程管理能调。`descriptor.state` 即使传 `busy` 也被忽略并强制成 `idle`，防止「登记即占用」绕过调度器；不符时审计参数里保留 `requested_state`，便于发现调用方错误。进程崩溃后重新拉起前，调度器要先 `release` 掉旧占用；否则带占用的记录会让 `register` 返回 `conflict`，避免新进程接管一个旧任务却没人改账本。
+- 备注：只有进程管理能调，且调用时必须带 `meta`（`trace_id` 与 `actor = 进程管理`），否则写不出 `registry.register` 审计。`descriptor.state` 即使传 `busy` 也被忽略并强制成 `idle`，防止「登记即占用」绕过调度器；不符时审计参数里保留 `requested_state`，便于发现调用方错误。进程崩溃后重新拉起前，调度器要先 `release` 掉旧占用；否则带占用的记录会让 `register` 返回 `conflict`，避免新进程接管一个旧任务却没人改账本。
 
 ### 7.2 occupy
 
@@ -427,7 +428,7 @@ occupy(agent_id: AgentId, task_id: TaskId, meta: RequestMeta) -> bool
 | `invalid_task` | `task_id` 非正整数 | 调用方 bug，修代码 |
 
 - 幂等：**是**。同一 `(agent_id, task_id)` 重复调用返回 `true`，不再写状态、也不改 `since`，不写审计；同一 Agent 换一个 `task_id` 调用返回 `false`。
-- 备注：`occupy` 只检查「在册、非离线、空闲、任务未被别人持有」，**不**检查能力覆盖、截止时间、任务状态；那些是调度器派发前的职责。能力覆盖要看 `get` 返回的 `capabilities`。失败原因只进日志；调度器拿到 `false` 后应重新 `get` 一次，把当时状态写进自己的派发失败记录。
+- 备注：调度器调用时必须带 `meta`，`trace_id` 用于把 `registry.occupy` 与同一次 `sched.dispatch` 串起来。`occupy` 只检查「在册、非离线、空闲、任务未被别人持有」，**不**检查能力覆盖、截止时间、任务状态；那些是调度器派发前的职责。能力覆盖要看 `get` 返回的 `capabilities`。失败原因只进日志；调度器拿到 `false` 后应重新 `get` 一次，把当时状态写进自己的派发失败记录。
 
 ### 7.3 release
 
@@ -443,7 +444,7 @@ release(agent_id: AgentId, meta: RequestMeta) -> Ack
 - 返回：`Ack(ok = true)`。若有占用，清空 `current_task`、删除 `task_owners` 对应行；`busy` 变 `idle`，`offline` 保持 `offline`，`idle` 无操作。
 - 错误：`not_found`（不在册）、`internal`。
 - 幂等：**是**。重复释放返回成功；已空闲时不清任何东西——不更新 `updated_at`、不写审计。
-- 备注：接口不带 `task_id`，注册表释放的是该 Agent 当前持有的任务；调用方必须确信释放的就是自己那一单。当前调度器一个 Agent 只派一个任务，这个前提成立；若将来允许一个 Agent 排队多个任务，需要给 `release` 加 `task_id` 做校验（见 13.2）。
+- 备注：调用方（调度器）必须带 `meta`。接口不带 `task_id`，注册表释放的是该 Agent 当前持有的任务；调用方必须确信释放的就是自己那一单。当前调度器一个 Agent 只派一个任务，这个前提成立；若将来允许一个 Agent 排队多个任务，需要给 `release` 加 `task_id` 做校验（见 13.2）。
 
 ### 7.4 mark_offline
 
@@ -460,7 +461,7 @@ mark_offline(agent_id: AgentId, reason: str, meta: RequestMeta) -> Ack
 - 返回：`Ack(ok = true)`；记录 `state = offline`、`last_reason = reason`、`updated_at = now`，**保留 `current_task` 与 `task_owners`**。
 - 错误：`not_found`（不在册）、`invalid_argument`（原因为空或超长）、`internal`。
 - 幂等：**是**。重复标记且原因相同视为无操作，不写审计；原因不同则刷新 `last_reason` / `updated_at` 并写一条审计；状态始终 `offline`。
-- 备注：只有进程管理能调。它不释放任务、不写账本、不取消轮次；调度器看到 `offline` 后自己决定 `release` 并把任务回队列或判失败。
+- 备注：只有进程管理能调，且调用时必须带 `meta`。它不释放任务、不写账本、不取消轮次；调度器看到 `offline` 后自己决定 `release` 并把任务回队列或判失败。
 
 ### 7.5 get
 
@@ -486,11 +487,12 @@ page(query: AgentQuery) -> AgentPage
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `query.capability` | `Capability \| None` | 只返回具备该标签的 Agent；空表示全部 | `None` |
+| `query.template` | `TemplateName \| None` | 只返回由该模板拉起的实例；空表示全部 | `None` |
 
 - 返回：`AgentPage`；`agents` 含全部状态，按 `agent_id` 升序；`templates` 全量，按 `name` 升序。
 - 错误：无；查询对象由进程内调用方构造，类型错误属于代码缺陷。
 - 幂等：天然幂等，只读。
-- 备注：`page` 不缓存、不分页；每次调用都生成新快照。看板导出与 `agent.list` 共用它，但看板只读 `agents`，不看 `templates`。
+- 备注：`page` 不缓存、不分页；每次调用都生成新快照。`capability` 与 `template` 可同时使用，取交集。看板导出与 `agent.list` 共用它，但看板只读 `agents`，不看 `templates`；调度器用 `template` 找同模板空闲实例。
 
 ## 8. 调用时序
 
@@ -834,7 +836,7 @@ flowchart TD
 
 - **同一次实际变更允许两条记录**：调度器写 `layer = sched` 的派发/释放记录，注册表写 `layer = hub` 的「注册表视角」记录；两者用同一个 `trace_id` 串起来，视角不同，不互相替代。
 - **失败不在这里写**：所有失败的写调用（`invalid_argument` / `conflict` / `not_found` / `occupy` 的 `false`）都不写注册表审计；由调用方按自己的层记一条（进程管理 `layer = proc`、调度器 `layer = sched`），避免一次失败出现两三条重复记录。`occupy` 的内部原因写应用日志（`agent_id`、`task_id`、`not_found` / `offline` / `busy` / `task_owned` / `invalid_task`），供排障。
-- **只记摘要**：`reason` 原样记（≤ 512 B），不记模板的 `command`、环境变量值、任务正文；`args_hash` 用规整化参数算 `sha256`。
+- **只记摘要**：`reason` 原样记（≤ 512 B），不记模板的 `command`、环境变量值、任务正文；`args_hash` 由审计按脱敏后的参数重算，注册表不自行计算。
 - **读接口不写**：`agent.list` 每次调用已经由 MCP 工具面写一条 `layer = mcp` 的记录；注册表再写会重复，且高频轮询会把审计撑大。`get` / `page` 不带 `meta`，理由同任务账本：读不写审计，`trace_id` 由调用方的记录提供。
 - **投递失败不回滚**：内存状态已经生效，审计投递失败只按 top_design 的审计失败策略处理（日志告警、看板标红、stderr 兜底），不把接口返回改成失败。
 
@@ -871,15 +873,15 @@ flowchart TD
 
 | top_design 6.3 的接口 | 本文 | 说明 |
 | --- | --- | --- |
-| `register(descriptor) -> Ack` | 7.1 | 增加 `meta`；明确登记后一律 `idle`，`current_task` 必须为空 |
-| `occupy(agent_id, task_id) -> bool` | 7.2 | 增加 `meta`；`false` 不区分原因，内部原因写应用日志、不写审计 |
-| `release(agent_id) -> Ack` | 7.3 | 增加 `meta`；不传 `task_id`，释放当前持有 |
-| `mark_offline(agent_id, reason) -> Ack` | 7.4 | 增加 `meta`；`reason` 上限 512 B；保留占用 |
+| `register(descriptor, meta) -> Ack` | 7.1 | 上游 6.3 已同步 `meta`；调用方（进程管理）必传；明确登记后一律 `idle`，`current_task` 必须为空 |
+| `occupy(agent_id, task_id, meta) -> bool` | 7.2 | 上游 6.3 已同步 `meta`；调用方（调度器）必传；`false` 不区分原因，内部原因写应用日志、不写审计 |
+| `release(agent_id, meta) -> Ack` | 7.3 | 上游 6.3 已同步 `meta`；调用方（调度器）必传；不传 `task_id`，释放当前持有 |
+| `mark_offline(agent_id, reason, meta) -> Ack` | 7.4 | 上游 6.3 已同步 `meta`；调用方（进程管理）必传；`reason` 上限 512 B；保留占用 |
 | `get(agent_id) -> AgentDescriptor \| None` | 7.5 | 一致 |
 | `page(query) -> AgentPage` | 7.6 | 一致；明确不分页、含离线 Agent、模板全量返回 |
 
 - `AgentDescriptor` / `AgentTemplate` / `AgentPage` 沿用 top_design 5.5 / 5.4 / 5.6；`AgentQuery` 在 top_design 6.1 只是行内写法，本文在 4.2 补成正式结构。
-- 四个写接口增加的 `meta` 是为了满足 top_design C3（跨部件请求带 `trace_id`）并让注册表自己写审计；这是对 6.3 签名的扩展，建议同步上游。
+- 四个写接口的 `meta` 是为了满足 top_design C3（跨部件请求带 `trace_id`）并让注册表自己写审计；top_design 6.3 已同步，调用方（进程管理 / 调度器）必须传，不能由注册表补默认值。
 
 ### 12.3 函数覆盖表
 
@@ -905,15 +907,15 @@ flowchart TD
 
 ### 12.4 与上游文档的差异
 
-以下几处需要在后续 MR 同步，本文以注册表的职责边界为准：
+以下是本文与上游文档的差异；已同步的标「已同步」，仍需上游 MR 跟进的标「待同步」。
 
-- **心跳没有接口**：`structure.md` 的注册表职责写了「进程管理报来的启停、心跳」，但 `top_design` 6.3 没有 `heartbeat`。本文不实现心跳，在线判定只靠进程退出与 MCP 连接断开；建议要么在 structure 里删掉「心跳」，要么补一个 `heartbeat(agent_id, meta) -> Ack` 并说明超时阈值（见 13.2）。
-- **「登记即 busy」的措辞**：`structure.md` 一次派活的时序图里写「注册身份与能力，置 busy」，同一节的文字又写「占用由调度器写」。本文按后者设计：`register` 一律 `idle`，`busy` 只能由 `occupy` 写；建议把时序图那一步改成「登记身份与能力，置 idle」或「登记后由调度器占用」。
-- **`meta` 参数**：`top_design` 6.3 的四个写接口没有 `meta`，本文加上了；理由与任务账本相同——C3 要求跨部件请求带 `trace_id`，注册表成功变更要写审计。建议同步 6.3 的签名。
-- **配置字段缺口**：`AgentTemplate` 需要 `workdir` 与 `env_keys`（只存键名），但现有 `configs/agents.example.toml` 与 `config.py` 的 `AgentSpec` 没有 `workdir`，`env` 是键值对。装配层需要补这两项的映射，否则构造不出 `AgentTemplate`；建议同步配置结构与示例。
-- **`release` 缺 `task_id`**：当前签名只按 `agent_id` 释放，注册表无法校验「释放的是不是调度器以为的那一单」。现在一个 Agent 只持有一个任务，风险可控；如果将来允许排队，需要给 `release` 加 `task_id`（见 13.2）。
-- **离线原因不外露**：`AgentDescriptor` 没有 `last_reason` 与 `updated_at`，`agent.list` 看不到「为什么离线」；本文把原因留在内部记录与日志里，成功离线时写一条审计。若 lead 需要在选人时看到原因，得给 `AgentDescriptor` 加可选字段，属于破坏性变更，先在 13.2 记着。
-- **分页问题关闭**：`top_design` 12 留的「`page` 是否需要分页游标」，本文结论是不分页，用 256 个在册上限兜住；建议同步删除该未决项。
+- **已同步：心跳没有接口**：structure 的注册表职责已删掉「心跳」，只保留启停与占用；top_design 6.3 也没有 `heartbeat`。本文 1 / 5.3 按「不做心跳」设计，在线判定只靠进程退出、MCP 连接断开与轮次超时；13.1 已决策不做。
+- **已同步：「登记即 busy」的措辞**：structure 一次派活的时序图已改成「注册身份与能力，置 idle」，占用由调度器写；本文 5.3 / 7.1 的「登记一律 `idle`」与之一致。
+- **已同步：`meta` 参数**：top_design 6.3 的四个写接口已补 `meta`；本文 7.1–7.4 按上游签名执行，且要求调用方（进程管理 / 调度器）必传，注册表不补默认值。
+- **已对齐：配置形态**：`AgentTemplate` 的 `workdir` 缺省为 `.`（hub 工作目录），`env_keys` 取现有 `AgentSpec.env` 的键名（值可为 `${VAR}` 或字面值，审计只记键名）；`[process]` 缺失时用默认值。现有示例与领域模型不需要扩字段，装配层按 top_design 6.10 映射即可。
+- **保留的取舍：`release` 缺 `task_id`**：当前签名只按 `agent_id` 释放，注册表无法校验「释放的是不是调度器以为的那一单」。现在一个 Agent 只持有一个任务，风险可控；如果将来允许排队，需要给 `release` 加 `task_id`（见 13.2）。
+- **保留的取舍：离线原因不外露**：`AgentDescriptor` 没有 `last_reason` 与 `updated_at`，`agent.list` 看不到「为什么离线」；本文把原因留在内部记录与日志里，成功离线时写一条审计。若 lead 需要在选人时看到原因，得给 `AgentDescriptor` 加可选字段，属于破坏性变更，先在 13.2 记着。
+- **已同步：分页问题关闭**：top_design 12 已删掉「`page` 是否需要分页游标」；本文 5.4 / 7.6 的「不分页，用 256 个在册上限兜住」是唯一结论。
 - **旧代码模型**：现有 `src/agent_hub/hub/registry.py` 是早期原型，用 `AgentSpec` 与 `AgentState.IDLE/RUNNING/QUEUED/EXITED`，没有 `AgentDescriptor`、`AgentTemplate`、`AgentQuery`，也没有 `occupy` / `release` / `mark_offline`。实现时应按本文与 top_design 重写，不沿用原型字段；这不涉及上游文档改动。
 - **旧规格**：`spec.md` 里的房间、待办与 `waiting_reply` 已被 `structure.md` 的 `peer.*` 与六态状态机取代；本文只对齐 `structure.md` / `top_design.md`，不实现房间模型（与任务账本 design 的处理一致）。
 
@@ -921,6 +923,7 @@ flowchart TD
 
 ### 13.1 已决策
 
+- **不做心跳与僵死检测（2026-12-13）**：不提供 `heartbeat` 接口；在线判定只用进程退出、MCP 连接断开与轮次超时三种信号。理由：进程级心跳只能证明进程活着，证明不了 Agent 没卡死；真正的卡死由调度器的轮次超时/截止时间 `cancel` 后释放，注册表不重复判定。代价：进程活着但 Agent 卡死时，看板在任务截止或轮次超时前可能一直显示 `busy`，需要看审计与任务状态判断。
 - **登记一律 `idle`（2026-12-12）**：`register` 忽略 `descriptor.state`，写 `idle`、`current_task = None`；`busy` 只由 `occupy` 写。理由：占用必须经过调度器的四项校验，不能让进程管理用一次登记绕过。
 - **一个任务至多一个持有者（2026-12-12）**：增加 `task_owners` 反向索引，`occupy` 在任务已被别的 Agent 持有时返回 `false`。理由：调度器重复派发时早失败，避免两个 worker 同跑一个任务；成本只是一次字典查询。
 - **不分页（2026-12-12）**：`page` 一次返回全部；在册上限 256，超过时 `register` 报错。理由：候选规模由进程数决定，分页会让 lead 的选人逻辑复杂化，收益不足。
@@ -932,7 +935,6 @@ flowchart TD
 
 ### 13.2 未决问题
 
-- **心跳与僵死检测**：进程还在但 Agent 卡死时，注册表会一直显示 `busy`。要不要加 `heartbeat(agent_id, meta)`，由进程管理定期报活，超过阈值自动置 `offline`？还是交给 ACP 轮次超时与 `session/cancel` 处理？当前倾向暂不加 heartbeat，先靠轮次超时、进程退出与 MCP 连接断开三种信号，等真实卡死案例出现再补。
 - **离线原因是否外露**：`AgentDescriptor` 加 `last_reason` 会让 lead 选人时更清楚，但属于 wire 类型变更，且可能带出进程退出细节。是加可选字段，还是让 lead 查审计？当前只有内部记录、应用日志与成功离线的那条审计。
 - **`release` 的任务校验**：要不要给 `release` 加可选 `task_id`，不匹配时返回 `conflict`？当前一个 Agent 一个任务，按 `agent_id` 释放足够；将来支持排队时需要。
 - **模板热重载**：不重启 hub 追加或修改模板，需要处理「已拉起 Agent 的模板被删」与「模板版本变化」；当前选择重启。

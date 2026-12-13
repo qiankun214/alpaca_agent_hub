@@ -87,21 +87,23 @@ flowchart LR
 - **用户**：根据收到的答复与进度提出需求、给验收意见，输出新的要求或验收结论。
 - **lead 主 Agent**：根据用户需求与 hub 推回的进度和结果，把需求拆成子任务、定验收标准，先用 `agent.list` 看清能力与忙闲再在 `task.assign` 里点名派给哪个 worker，必要时用 `peer.*` 追问、用 `task.wait` 在同一个 turn 内等结果，输出面向用户的汇总答复。
 - **MCP 工具面**：根据 Agent 的工具调用校验身份与参数，翻译成入队、查询（成员问注册表、任务问账本）、收件箱读写、交结果，以及同一 turn 内等待结果（`task.wait` 长轮询），输出任务快照或投递回执。
-- **任务调度器**：根据 lead 在 `task.assign` 里点名的 worker 与注册表的占用状态，校验「在册、空闲、能力覆盖、一个 worker 一个任务」并下发派活指令，超时 `cancel` 后回报 lead；目标不可用就退回队列并说明原因，不自行换人。任务进入终态后，它读结果并经 ACP 客户端把终态通知投回 lead，再唤醒 `task.wait` 的等待者。
-- **注册表**：根据进程管理报来的启停、心跳与调度器写回的占用，维护每个 Agent 的身份、能力与忙闲，输出供 lead 选人的快照（附可拉起的模板）。
+- **任务调度器**：根据 lead 在 `task.assign` 里点名的 worker 与注册表的占用状态，校验「在册、空闲、能力覆盖、一个 worker 一个任务」并下发派活指令，超时 `cancel` 后回报 lead；目标不可用就退回队列并按退避重试，重试耗尽或不可重试才说明原因，不自行换人。任务进入终态后，它读结果并经 ACP 客户端把终态通知投回 lead，再唤醒 `task.wait` 的等待者。
+- **注册表**：根据进程管理报来的启停与调度器写回的占用，维护每个 Agent 的身份、能力与忙闲，输出供 lead 选人的快照（附可拉起的模板）。
 - **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，并负责把结果与待决策投给 lead：lead 会话空闲时同一会话开新 turn 推送，忙或没有会话时落 lead 收件箱。
-- **进程管理**：根据配置里的 Agent 定义与 lead 指定的模板拉起子进程并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
+- **进程管理**：根据配置里的 Agent 定义与 lead 指定的模板维护实例池（复用空闲实例或拉起新实例）并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
 - **任务账本**：根据调度器写入的任务、消息与事件变更落 SQLite，输出重启后供调度器恢复的历史。它只存「现在是什么状态」，发生过什么由审计日志承担。
 - **审计日志**：根据协议层、工具面、调度、进程管理与事件入口的每一次信息传递，按序追加 JSON Lines 并算哈希链，负责脱敏、按日轮转与保留期清理，输出可离线检索的事件流。它不参与业务判定，只记不改。
 - **事件入口**：根据外部系统经本机 Unix socket 或 `alpaca_agent_hub event` 命令行投来的事件（webhook、CI 回调、定时器、文件变化），校验来源、归一化成统一格式，写入任务账本并唤醒挂起的订阅者，输出标准事件。
-- **看板导出**：根据注册表快照与账本事件，原子写出 state.json、state.js 与 events.jsonl 到状态目录，供浏览器页与桌面窗口读取，不监听端口、不修改状态。
+- **看板导出**：根据注册表快照、账本事件、进程状态与审计摘要，原子写出 state.json、state.js 与 events.jsonl 到状态目录，供浏览器页与桌面窗口读取，不监听端口、不修改状态。
 - **worker**：根据下发的任务在自己的工作目录执行工具链，用 `peer.*` 与其他 worker 交换信息，流式汇报进度并用 `task.complete` 交结果。
 
 一个框只做一件事，所以不是一句话能说清的都被拆开了：hub 里的 MCP 工具面、调度器、注册表、ACP 客户端、进程管理、任务账本各占一个框，而不是笼统画一个「hub」。
 
+装配与 CLI 不属于运行部件：`build` / `start` / `stop` / `main` 的接线契约、配置映射与线程网关见 [top_design.md](top_design.md) 6.10，不单列组件框。
+
 ## 一次派活：谁在哪一步做什么
 
-派给谁由 lead 决定：lead 先用 `agent.list` 看清谁在线、谁空闲、各自能做什么，再在 `task.assign` 里点名。hub 的调度器不参与比较与打分，只做「在册、空闲、能力覆盖、一个 worker 一个任务」四项校验后下发；点名的对象不可用就退回队列并把原因告诉 lead，不自行换人。
+派给谁由 lead 决定：lead 先用 `agent.list` 看清谁在线、谁空闲、各自能做什么，再在 `task.assign` 里点名。hub 的调度器不参与比较与打分，只做「在册、空闲、能力覆盖、一个 worker 一个任务」四项校验后下发；点名的对象不可用就退回队列并按退避重试，重试耗尽或不可重试才把原因告诉 lead，不自行换人。
 
 ```mermaid
 sequenceDiagram
@@ -122,7 +124,7 @@ sequenceDiagram
     M->>R: 取在册 Agent 的能力、忙闲与模板
     R-->>M: 快照
     M-->>L: 快照
-    L->>L: 决定派给谁（在册 worker 或某个模板新建）
+    L->>L: 决定派给谁（在册 worker 或某个模板）
     L->>M: MCP task.assign(goal, acceptance, deadline, worker)
     M->>K: 校验参数，建任务入队（queued）并落库
     M-->>L: 任务号 + queued，立即返回
@@ -132,11 +134,12 @@ sequenceDiagram
     alt 在册且可用
         R-->>S: 可用
         S->>R: 标记占用
-    else lead 点名的是模板（需要新建）
+    else lead 点名的是模板（有空闲实例则复用，否则新建）
         S->>P: 按该模板拉起新 worker
         P->>P: 启动子进程（工作目录、环境变量、凭据）
-        P->>R: 注册身份与能力，置 busy
-        P-->>A: stdio 连接
+        P->>R: 注册身份与能力，置 idle
+        P-->>S: AgentChannel（stdio 与工作目录）
+        S->>A: ensure_session(agent, channel)
         A->>W: initialize（协商协议版本与能力）
         W-->>A: 支持的方法与能力
         A->>W: session/new（mcpServers 指向 hub 工具面）
@@ -145,7 +148,7 @@ sequenceDiagram
     else 点名对象不可用（忙 / 离线 / 能力不符）
         R-->>S: 原因
         S->>K: 任务回 queued 并附原因
-        K-->>L: 改派建议进收件箱
+        Note over S,L: 可重试的忙/离线先自动退避重排；能力不符或重试耗尽才通知 lead
     end
     S->>A: 派活（任务号、目标、验收标准）
     A->>W: session/prompt
@@ -174,7 +177,7 @@ sequenceDiagram
 四点说明：
 
 - **选人归 lead**：候选比较、任务与人的匹配、拆分粒度都在 lead 的推理里完成；hub 只维护可被查询的事实（谁在、谁忙、会什么），并守住「一个 worker 一个任务」这条硬约束。这样同一条任务每次派给谁可以被复盘（lead 的决策在对话里），hub 侧也不需要模型。
-- **复用与新建**：lead 点名在册 worker 就直接 `session/prompt`；点名模板才走「进程管理拉起 → initialize → session/new」的完整握手。新建贵在握手与冷启动，所以 lead 在 `agent.list` 里能直接看到谁空闲。
+- **复用与新建**：lead 点名在册 worker 就直接 `session/prompt`；点名模板时，调度器先找该模板的空闲实例，找到就复用，没有才走「进程管理拉起 → initialize → session/new」的完整握手。每个实例的 `agent_id` 形如 `模板名#n`，模板名本身不是实例名；同一模板可以有多个实例；实例都忙且全局进程数未满时再拉起，全局满时任务留在队列，等实例释放再派；实例总数受全局进程上限约束。新建贵在握手与冷启动，所以 lead 在 `agent.list` 里能直接看到谁空闲。
 - **注册与占用分工**：进程管理只负责把进程拉起来、向注册表登记在线与能力，占用由调度器写；两者都完成，这个 worker 才进入可派活状态。
 - **结果怎么回 lead**：`task.complete` 落账后由调度器读结果、经 ACP 客户端投递；lead 会话空闲就同一会话开新 turn 推送，忙或没有会话就落收件箱，同一条通知只走一条路。lead 也可以不等推送，在同一个 turn 里用 `task.wait` 长轮询等任务到终态（最多 60 秒），到点返回当前快照。
 
@@ -187,7 +190,7 @@ sequenceDiagram
 | MCP 工具面 | 校验身份与参数，转成账本与注册表的动作 | 任务号、快照、回执、`task.wait` 的等待结果 |
 | 任务调度器 | 取队列、校验 lead 点名的 worker、下发、超时 `cancel` 并回报；终态后读结果、`notify_lead` 投递、`wake_task` 唤醒等待者 | 派活与启停指令、`LeadNotice` |
 | 注册表 | 回答能力与忙闲，登记与释放占用 | 候选快照、占用状态 |
-| 进程管理 | lead 点名模板时启动子进程、登记在线、交回连接 | stdio 连接 |
+| 进程管理 | lead 点名模板时复用空闲实例或启动子进程、登记在线、交回连接 | stdio 连接 |
 | ACP 客户端 | 新 worker 走 initialize 与 session/new，之后发 prompt、收 update；按忙闲把结果与待决策推给 lead 或落收件箱 | 轮次、进度事件、`LeadDelivery` |
 | 任务账本 | 落任务、结果与事件，供重启恢复 | 可重放的历史 |
 | worker | 执行任务、报进度、交结果 | `task.complete` |
@@ -266,8 +269,8 @@ sequenceDiagram
 
 外部事件怎么进来：
 
-- **本机 Unix socket**：hub 启动时在运行目录开一个 Unix 域套接字（不是 TCP 端口，不占端口号），外部脚本直接写 JSON 行；有它才能在无人值守时被动接收。
-- **命令行投递**：`alpaca_agent_hub event --type ci --task 12 --payload - < payload.json`，把标准输入的一行 JSON 交给运行中的 hub；适合 hooks 与手工补发。
+- **本机 Unix socket**：hub 启动时在 `state/run/events.sock` 开一个 Unix 域套接字（不是 TCP 端口，不占端口号），文件 `0600`、目录 `0700`、只接受同 uid，外部脚本直接写 JSON 行（单行 ≤ 64 KiB）；有它才能在无人值守时被动接收。
+- **命令行投递**：`alpaca_agent_hub event --type ci_status --task 12 --payload - < payload.json`，把标准输入的一行 JSON 交给运行中的 hub；适合 hooks 与手工补发。
 - **定时器与文件监视**：定时触发、文件变化这两类由事件入口自己产生，不需要外部配合，但走同一条入库与唤醒路径。
 
 为什么 worker 不能直接收：
@@ -279,7 +282,7 @@ sequenceDiagram
 规则：
 
 - **挂起有上限**：`timeout_s` 默认 30 秒、上限 60 秒；超时返回空列表，worker 必须重新发起，不靠长连接续命。
-- **过滤在 hub 侧做**：`types`、`task_id`、`from` 三个过滤字段，避免订阅方收到无关事件。
+- **过滤在 hub 侧做**：`types`、`task_id`、`source` 三个过滤字段，避免订阅方收到无关事件。
 - **游标续取**：每轮返回 `since_seq`，worker 用上次的最大序号继续，断线重连不漏事件。
 - **不能拿来忙等**：长轮询是等事件，不是等时间；同一 worker 连续空轮询超过阈值，hub 记一条事件并在返回里提示「暂无新事件，建议先做本地工作」。
 - **hub 重启即断**：挂起表在内存，随进程消失；事件在账本里，worker 重连后按 `since_seq` 补齐。
@@ -295,6 +298,7 @@ sequenceDiagram
     participant W as worker
     participant A as ACP 客户端
     participant K as 任务账本
+    participant AUD as 审计日志
     participant L as lead
     participant U as 用户
     participant S as 任务调度器
@@ -302,30 +306,31 @@ sequenceDiagram
     W->>A: ACP session/request_permission(工具、命令、路径、选项)
     A->>A: 规则判定：放行清单 / 硬性拒绝清单 / 是否属 lead 自治类别
     alt 命中放行清单
-        A->>K: 审计 decision_source=rule
+        A->>AUD: 审计 decision_source=rule
         A-->>W: allow_once
     else 命中硬性拒绝清单
-        A->>K: 审计（拒绝原因）
+        A->>AUD: 审计（拒绝原因）
         A-->>W: reject_once
     else 需要升级
         A->>L: 待决策摘要（任务号、工具、路径、选项）
         L->>L: 按任务目标与验收标准判断
         alt lead 能定（落在 lead_autonomy 类别）
             L-->>A: ask.answer(decision, 理由一句)
-            A->>K: 审计 decision_source=lead
+            A->>AUD: 审计 decision_source=lead
             A-->>W: allow_once 或 reject_once
         else 超出自治，转用户
             L->>U: 转述：工具、命令、路径、建议与理由
             U-->>L: 允许一次 / 拒绝 / 记住此路径
             L-->>A: ask.answer(decision)
-            A->>K: 审计 decision_source=user
+            A->>AUD: 审计 decision_source=user
             A-->>W: allow_once 或 reject_once
         end
     end
     opt 超时无人应答
         A-->>W: reject_once + session/cancel
-        A->>S: 权限超时事件
-        S->>K: 任务置 blocked，通知 lead 补充信息
+        A->>S: on_permission_timeout(question_id)
+        S->>K: 任务置 blocked
+        S->>A: notify_lead(awaiting_decision)
     end
 ```
 
@@ -344,12 +349,14 @@ askuser 与权限走同一条通道：worker 用 elicitation 要信息时，同�
 [permissions]
 escalation = "lead_first"                              # lead_first | user_direct | deny
 lead_autonomy = ["read_paths", "workspace_write", "run_tests"]  # 允许 lead 自行放行的类别
+notice_autonomy = ["read_paths"]                       # 通知轮次（无 task_id）允许自动放行的类别
 timeout_s = 180                                        # 从升级起算，含 lead 思考时间
 ```
 
 - `user_direct`：跳过第三档，一步到用户，适合多人共用、lead 不可信的场合。
 - `deny`：不升级，判不了直接拒绝，适合无人值守跑批。
 - 自治类别取值：`read_paths`（读仓库内路径）、`workspace_write`（任务工作目录内写）、`run_tests`（跑仓库内的测试命令）、`network`、`git_write`（含 push）、`process_spawn`（起新进程）。默认只开前三类。
+- **通知轮次**：lead 收到结果/待决策通知时开的轮次没有 `task_id`，不能用 `lead_autonomy` 升级给 lead（lead 就是请求方），改用 `notice_autonomy` 判档：硬性拒绝优先；类别在名单内且 `escalation = "lead_first"` 时直接 `allow_once`；其余 `reject_once`。默认只开 `read_paths`。
 
 规则：
 
@@ -369,8 +376,8 @@ timeout_s = 180                                        # 从升级起算，含 l
 
 | 层面 | 传递 | 记录内容 |
 | --- | --- | --- |
-| ACP 下行 | `initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/update`、`session/request_permission`、elicitation | 方法名、会话号、任务号、方向、参数摘要、应答与耗时；prompt 正文默认只存哈希与长度 |
-| MCP 上行 | `tools/list`、`tools/call`（`task.*`、`peer.*`、`ask.*`、`event.*`、`agent.list`） | 调用方身份、工具名、脱敏后的参数、返回状态、耗时、回执里带的任务快照 |
+| ACP 下行 | `initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/update`、`session/request_permission`、elicitation | 方法名、会话号、任务号、方向、参数摘要、应答与耗时；prompt 正文默认只存哈希与长度；进度每轮汇总一条，不逐条记增量 |
+| MCP 上行 | `tools/list`、`tools/call`（`task.*`、`peer.*`、`ask.*`、`event.*`、`agent.list`） | 调用方身份、工具名、脱敏后的参数、返回状态、耗时；任务类回执带任务快照 |
 | 调度内部 | 建任务、入队、占用、下发、超时 `cancel`、重排、完成 | 任务号、worker、迁移前后状态、触发原因 |
 | 进程管理 | 拉起、退出、重启 | 模板名、工作目录、环境变量的键名（不记值）、退出码 |
 | 事件入口 | 外部事件接收、归一化、落库、唤醒订阅 | 来源、类型、任务号、载荷哈希 |
@@ -409,19 +416,20 @@ timeout_s = 180                                        # 从升级起算，含 l
 
 - 每行 `hash = sha256(prev_hash + 规范化后的该行)`，卷首记录上一卷末哈希；删一行或改一个字节，下一条就对不上。
 - 目录 0700、文件 0600；**不提供删除接口**，保留期到期时由清理任务删除并写一条 `tombstone`（留文件名与末哈希）。
-- 与任务账本互补：账本是当前状态，审计是发生过什么。账本损坏可从审计重放业务事件恢复；审计丢失则状态还在、但「为什么变成这样」没了。
+- 与任务账本互补：账本是当前状态，审计是发生过什么。账本损坏从 SQLite 在线备份恢复，审计只做追溯、不做状态重建；审计丢失则状态还在、但「为什么变成这样」没了。
 
 写入路径：
 
 - 生产者只把事件投进内存队列（容量 8192），后台线程批量追加并 `fsync`，落盘成功才算记录完成。
 - 队列满时**阻塞生产者**并在看板标「审计背压」，既不许丢事件，也不许静默降级。
-- 写盘失败：hub 继续服务但看板标红、日志告警；失败期间的事件先落 stderr 兜底文件，恢复后按 `seq` 补写。
+- 写盘失败：hub 继续服务但看板标红、日志告警；失败期间的事件先落 `state/audit/spool/` 兜底文件，连它都写不进才逐行写 stderr，恢复后按 `seq` 补写。
 
 查询与保留：
 
 - `alpaca_agent_hub audit --since 2026-12-12 --task 12 --layer acp --actor worker-A` 输出匹配行，默认 JSONL，`--format text` 给人读。
 - 只读；**不开放 MCP 工具查询**，避免把全量日志暴露给 Agent 自己。
 - 按日一卷 `state/audit/audit-YYYYMMDD.jsonl`，单卷超过 64 MiB 提前轮转；默认保留 30 天，配置 `audit.retention_days`。
+- 卷顺序按首行 `seq` 排，不按文件名；时钟回拨或同日续卷 `-02` 时仍能按链顺序读。
 
 ## 看板（浏览器与桌面）
 
@@ -439,9 +447,9 @@ timeout_s = 180                                        # 从升级起算，含 l
 | 文件 | 内容 |
 | --- | --- |
 | `state.json` | 全量快照：agents、tasks、processes、统计、生成时间 |
-| `state.js` | 同内容包成 `window.__HUB_STATE__`，供 `file://` 页面直接加载 |
+| `state.js` | `window.__HUB_STATE__`（快照）+ `window.__HUB_EVENTS__`（事件尾部 200 条），供 `file://` 页面直接加载 |
 | `events.jsonl` | 追加写的事件流，一行一个事件；页面只读尾部若干条 |
-| `index.html` | 静态页，随仓库分发，复制进状态目录即可双击打开 |
+| `index.html` | 静态页，随仓库分发；导出在状态目录缺失时首次复制，已存在不覆盖 |
 
 两种渲染，同一份数据：
 
@@ -454,15 +462,15 @@ timeout_s = 180                                        # 从升级起算，含 l
 | --- | --- | --- |
 | Agent 卡片 | 名称、能力标签、在线或忙闲、当前任务、进程号与已运行时长、最近事件 | 注册表 |
 | 任务看板 | 按 `queued` / `running` / `blocked` / `done` / `failed` / `cancelled` 分列，卡片显示目标、截止时间、占用者、重试次数 | 任务账本 |
-| 进程表 | 进程号、命令行、启动时间、退出码、重启次数、stdio 是否在握 | 进程管理写进注册表的状态 |
+| 进程表 | 进程号、命令行、工作目录、启动时间、退出码、重启次数、stdio 是否在握 | 进程管理 `status` |
 | 时间线 | 最近 200 条事件（派活、进度、交结果、重启、失败），可按任务号过滤 | 任务账本与 events.jsonl |
 
 约束：
 
 - **零端口**：hub 与看板都不 socket 监听，SSH 会话里也能看；这同时把「忘记关端口」这类风险消掉了。
 - **原子写**：先写临时文件再 `rename`，读者不会读到半截 JSON；导出间隔默认 2 秒，状态变更时立即再写一次。
-- **默认不落仓库**：状态目录默认在仓库外的 `.state/dashboard/`，权限 `0600`；里面含命令行与工作目录，不入库。
-- **只读**：看板不发指令；暂停、重派、重启这类写操作推迟到读视图稳定之后。
+- **默认不落仓库**：状态目录默认在工作目录下的 `state/dashboard/`，已被 `.gitignore` 忽略，目录 `0700`、文件 `0600`；里面含命令行与工作目录，不入库。
+- **只读**：看板不发指令；暂停、重派、重启这类写操作推迟到读视图稳定之后。浏览器页与桌面窗口是只读消费方，其内部布局与控件不在组件设计范围，按看板导出的文件契约实现。
 
 ## MCP 工具面
 
@@ -473,10 +481,10 @@ timeout_s = 180                                        # 从升级起算，含 l
 | 工具 | 调用方 | 参数 | 返回与副作用 |
 | --- | --- | --- | --- |
 | `agent.list` | lead / worker | `capability`（可选） | 在册 Agent 的能力、忙闲、当前任务号与可拉起模板，供 lead 选人 |
-| `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（必填，在册名或模板名） | 建任务入队；`worker` 不在册或忙则报错并附候选，由 lead 改派；立即返回任务号与 `queued`，不阻塞等结果 |
+| `task.assign` | lead | `goal`、`acceptance`、`deadline`、`worker`（必填，在册实例名或模板名）、`capabilities`（可选） | 建任务入队，立即返回任务号与 `queued`；派发时目标不可用则回队列并按退避重试，重试耗尽或不可重试才通知 lead，不自行换人、不在工具面同步报错 |
 | `task.status` | lead / worker | `task_id` | 任务状态机当前值、最近状态变化、占用者 |
-| `task.list` | lead | `state`、`worker`、`limit` | 任务清单，用于盘点在飞与积压 |
-| `task.complete` | worker | `task_id`、`summary`、`refs` | 任务置 `done`，结果推给 lead，写审计；重复调用幂等 |
+| `task.list` | lead | `state`、`worker`、`limit`、`cursor` | 任务清单，用于盘点在飞与积压 |
+| `task.complete` | worker | `task_id`、`summary`、`refs`、`usage`（可选） | 任务置 `done`，结果由调度器投给 lead，释放 worker；重复调用幂等 |
 | `task.cancel` | lead | `task_id`、`reason` | 取消或改派前置动作，释放 worker |
 | `task.progress` | lead | `task_id`、`since_seq`（可选）、`limit` | 进度事件增量：文本、工具调用、状态变化 |
 | `task.wait` | lead | `task_id`、`timeout_s`（1..60，默认 30） | 同一 turn 内等任务到终态：已终态立即返回，未终态挂起到被调度器 `wake_task` 唤醒或到点；返回快照与结果（`done` 时），到点置 `timed_out`；只读，不改任务状态、不写业务审计 |
@@ -485,35 +493,35 @@ timeout_s = 180                                        # 从升级起算，含 l
 
 | 工具 | 调用方 | 参数 | 返回与副作用 |
 | --- | --- | --- | --- |
-| `peer.send` | lead / worker | `to`、`kind`（`inform` / `request`）、`text`、`task_id` | 投递到目标收件箱并写审计；目标不可达返回 `undeliverable` |
-| `peer.inbox` | worker | `timeout_s`、`task_id`（可选） | 长轮询取未读消息与剩余未读数；超时返回空列表，不阻塞轮次 |
+| `peer.send` | lead / worker | `to`、`kind`（`inform` / `request`）、`text`、`task_id`、`refs`（可选） | 投递到目标收件箱并写审计；目标不可达返回 `undeliverable`；回复走 `peer.reply` |
+| `peer.inbox` | worker | `timeout_s`、`task_id`（可选）、`since_seq`（可选） | 长轮询取未读消息与剩余未读数；超时返回空列表，不阻塞轮次 |
 | `peer.reply` | worker | `message_id`、`text` | 回复一条 `request` 消息，回执进入原发送方收件箱 |
 
 外部事件工具：
 
 | 工具 | 调用方 | 参数 | 返回与副作用 |
 | --- | --- | --- | --- |
-| `event.inbox` | lead / worker | `types`（可选）、`task_id`（可选）、`since_seq`（可选）、`timeout_s` | 长轮询取外部事件；有匹配立即返回，超时返回空列表与剩余未读数 |
-| `event.list` | lead / worker | `types`、`task_id`、`since_seq`、`limit` | 按游标补取历史事件，用于重连或补漏 |
+| `event.inbox` | lead / worker | `types`（可选）、`task_id`（可选）、`source`（可选）、`since_seq`（可选）、`timeout_s` | 长轮询取外部事件；有匹配立即返回，超时返回空列表与剩余未读数 |
+| `event.list` | lead / worker | `types`、`task_id`、`source`、`since_seq`、`limit` | 按游标补取历史事件，用于重连或补漏 |
 
 人工决策工具：
 
 | 工具 | 调用方 | 参数 | 返回与副作用 |
 | --- | --- | --- | --- |
-| `ask.pending` | lead | `task_id`（可选） | 待决策清单：任务号、工具、命令、路径、选项、剩余秒数 |
+| `ask.pending` | lead | `task_id`（可选） | 待决策清单：类型（权限 / elicitation）、任务号、工具、命令、路径、选项、剩余秒数 |
 | `ask.answer` | lead | `question_id`、`decision`（`allow_once` / `reject` / `allow_always`）、`text` | 回填给 worker 的 ACP 应答；`text` 在 elicitation 时是答案、在 lead 自治时是一句理由；`allow_always` 只进本会话白名单；重复回答幂等 |
 
-工具面默认 stdio；启用 HTTP 传输时只绑 `127.0.0.1`。所有工具返回都带任务状态快照与未读消息计数，worker 不需要额外查询接口。
+工具面默认 stdio；启用 HTTP 传输时只绑 `127.0.0.1`。所有工具返回都带 `unread_peer` / `unread_event` 两个未读计数；任务类工具再带任务快照，worker 不需要额外查询接口。
 
 ## ACP 调用面
 
 | 方向 | 方法 | 用途 |
 | --- | --- | --- |
 | hub 发起 | `initialize` | 握手，拿对端能力声明 |
-| hub 发起 | `session/new` | 建会话，注入 `mcpServers`（hub 的工具面地址）、工作目录与系统提示 |
+| hub 发起 | `session/new` | 建会话，注入 `mcpServers`（hub 的工具面地址）与工作目录；系统提示优先用 `_meta.system_prompt`，对端不支持时放首轮 prompt 前缀 |
 | hub 发起 | `session/prompt` | 派活，开一个轮次 |
 | hub 发起 | `session/cancel` | 中断当前轮次（超时、改派、lead 撤回） |
-| hub 发起 | `session/close` | 回收会话与进程 |
+| hub 发起 | `session/close` | 回收会话；进程由调度器随后调进程管理 `stop`，不由 ACP 杀 |
 | hub 接收 | `session/update` | 流式进度：文本增量、工具调用、计划 |
 | hub 接收 | `session/request_permission` | 权限协商：先查放行与拒绝规则，判不了的升级给 lead，默认拒绝 |
 | hub 接收 | `elicitation` | Agent 向客户端要信息（askuser），同样升级给 lead，答案回填 |
@@ -526,7 +534,7 @@ timeout_s = 180                                        # 从升级起算，含 l
 - 内存：注册表（身份、能力、忙闲）、每个 worker 的当前任务与轮次句柄、各 Agent 的收件箱索引。
 - 持久：SQLite 存任务、消息、事件、结果；重启以库为准，内存重建。
 - 审计：`state/audit/` 下按日 JSON Lines，带哈希链，与 SQLite 账本分开落盘；写盘失败时看板标红，不静默。
-- 凭据缺失启动即报错，不静默降级；进程异常退出把任务置 `failed` 并按策略改派；hub 崩溃时子进程随 stdio 关闭退出，重启后从库里恢复未完成任务与待投递消息；peer 消息投递不到不静默丢弃，回执发送方；权限请求默认拒绝，待决策超时或无人应答也按拒绝并 cancel，任务置 blocked；Agent 输出只当数据，绝不进系统指令。
+- 凭据缺失启动即报错，不静默降级；进程异常退出把任务置 `failed`，改派由 lead 按策略决定（hub 不自动重跑）；hub 崩溃时子进程随 stdio 关闭退出，启动时再按 pid 文件做五重校验的孤儿清理兜底；重启后从库里恢复未完成任务与待投递消息；peer 消息投递不到不静默丢弃，回执发送方；权限请求默认拒绝，待决策超时或无人应答也按拒绝并 cancel，任务置 blocked；Agent 输出只当数据，绝不进系统指令。
 
 ## 推迟项
 

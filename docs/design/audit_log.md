@@ -374,6 +374,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | `generated_at` | `Timestamp` | 发布时间 | 无 |
 | `mode` | `str` | `ok` / `degraded` / `fatal` | `"ok"` |
+| `last_ok_at` | `Timestamp \| None` | 最近一次 `mode = ok` 的发布时间：`mode = ok` 时为本次 `generated_at`，否则为 `None`；看板直接映射为 `audit_last_ok_at`，`None` 记 `0` | `None` |
 | `backpressure` | `bool` | 是否处于审计背压 | `False` |
 | `queue_depth` | `int` | 当前队列深度 | `0` |
 | `queue_capacity` | `int` | 队列容量 | `8192` |
@@ -564,7 +565,7 @@ flowchart TB
 5. 尾部修复：末行没有换行或 JSON 不完整 → `ftruncate` 到最后完整行末并 `fsync`；末行完整但哈希或 `seq` 不连续 → 拒绝启动（见 5.4）；
 6. 恢复 `chain_tail`、`last_seq`、`last_durable_seq`；再扫描兜底目录与 `spill_path`（若配置），取最大 `seq` 校正 `last_seq`；
 7. 若兜底非空，先 `replay_spool` 补写；补写失败则进入 `degraded`，仍然拉起写线程——新记录会继续进兜底，只有兜底也不可写时队列才会堆满并出现背压；
-8. 拉起写线程，发布一次 `status.json`，进入就绪。
+8. 拉起写线程，按当前 `writer_state` 发布一次 `status.json`：`mode = ok` 时 `last_ok_at = generated_at`，补写失败进入的 `degraded` 则 `last_ok_at = null`；随后进入就绪。
 
 **重启语义**：
 
@@ -578,7 +579,7 @@ flowchart TB
 2. 投一个 `kind = "close"` 的屏障，等写线程把屏障之前的记录全部处理完；
 3. 最后一批 `write_batch` + `fsync`；若失败，整批进兜底并 `fsync`；
 4. 尝试一次 `replay_spool`；失败则保留兜底文件，留给下次启动；
-5. 发布最终 `status.json`（`mode` 保持 `degraded` 如果仍有兜底）；
+5. 发布最终 `status.json`（`mode` 保持 `degraded` 如果仍有兜底；`mode` 不是 `ok` 时 `last_ok_at = null`，`ok` 时取本次 `generated_at`）；
 6. 关闭卷与兜底文件句柄，释放 `writer.lock`，`join` 写线程（总时长受 `close_timeout_ms` 限制）；
 7. 超时未退出时不再等待，文件系统状态仍可被下次启动的尾部检查接住；进程退出前不 `unlink` 任何卷。
 
@@ -940,7 +941,7 @@ sequenceDiagram
 17. 卷文件返回新卷句柄。
 18. `rotate_if_needed` 把新卷路径返回给 `write_batch`（不轮转时返回原路径）。
 19. `write_batch` 更新 `writer_state.current_path` 与 `current_size`。
-20. `write_batch` 调 `publish_status()`，把新的链尾、序号与状态发布出去。
+20. `write_batch` 调 `publish_status()`，把新的链尾、序号与状态发布出去；成功路径 `mode = ok`，同时把 `last_ok_at` 置为本次 `generated_at`。
 21. `publish_status` 先写 `status.json.tmp`，再 `rename` 成 `status.json`。
 22. `status.json` 返回替换成功。
 23. `publish_status` 返回「已发布」。
@@ -1044,7 +1045,7 @@ sequenceDiagram
 7. 兜底文件返回成功。
 8. `write_batch` 把 `writer_state` 置为 `degraded`，把 `chain_tail` 前移到本批末行哈希（该批已在兜底文件里），并记录 `last_error`、`degraded_since` 与 `spool_pending`。
 9. `write_batch` 调 `publish_status()`，让看板读到降级。
-10. `publish_status` 原子替换 `status.json`，`mode = "degraded"`。
+10. `publish_status` 原子替换 `status.json`，`mode = "degraded"`、`last_ok_at = null`，让看板知道当前不是正常态。
 11. `write_batch` 通过应用日志打一条 error，只带 `first_seq`、`last_seq`、文件大小与错误类别，不带正文。
 12. `write_batch` 把 `BatchResult(ok = false, spooled = true)` 返回给 `drain_loop`；本条记录没有丢，只是不在主卷。
 13. 降级期间，新批次继续进兜底文件、不写主卷，保证顺序；`drain_loop` 每隔 `replay_interval_s` 或在空闲时调 `replay_spool()`，请求补写。
@@ -1059,7 +1060,7 @@ sequenceDiagram
 22. 兜底文件确认删除。
 23. `replay_spool` 把 `writer_state` 恢复为 `ok`，清 `last_error` 与 `degraded_since`。
 24. `replay_spool` 调 `publish_status()`，恢复看板为绿色。
-25. `publish_status` 原子替换 `status.json`，`mode = "ok"`。
+25. `publish_status` 原子替换 `status.json`，`mode = "ok"`，并把 `last_ok_at` 置为本次 `generated_at`。
 26. `replay_spool` 把 `ReplayReport` 返回给 `drain_loop`；主卷与兜底重新一致。
 
 ### 8.7 verify
@@ -1338,19 +1339,19 @@ flowchart TD
 
 ### 12.4 与上游文档的差异
 
-以下几处需要后续 MR 同步，本文以审计的职责边界为准：
+以下是本文与上游文档的差异；已同步的标「已同步」，仍需上游 MR 跟进的标「待同步」。
 
-- **`AuditRecord` 的链字段由谁填**：`top_design` 5.27 把 `seq` / `prev_hash` / `hash` 列成记录字段，6.8 的 `emit(record)` 也收完整记录。本文规定这三个字段由审计覆盖，生产者只填业务字段；建议在 5.27 里注明，或拆一个不含链字段的 `NewAuditRecord` 供生产者使用。
-- **`args_hash` 的口径**：`mcp_tool_surface` 的 11 写「规整化参数的 `sha256`」，本文改为「脱敏后、收缩前的 `sha256`」，避免把低熵密钥的摘要写进日志；建议同步工具面的措辞，并明确 `args_hash` 由审计重算。
-- **单行 8 KiB 与全文模式**：`top_design` 9 规定审计单行 8 KiB，`structure.md` 又允许 `audit.payload = "full"`。本文的规则是「全文模式仍受 8 KiB 预算，放不下就回到哈希」，两者不冲突但需要写明；建议在 `top_design` 9 的「审计单行」一行补注。
-- **兜底文件的形态**：`structure.md` 写「失败期间的事件先落 stderr 兜底文件」。本文把兜底分成两层：常规兜底是 `state/audit/spool/*.jsonl`，只有连它都写不进时才逐行写 stderr（带 `AUDIT-SPILL` 前缀），并置 `fatal`；建议把 `structure.md` 的措辞改成「兜底文件优先，stderr 仅作最后一道」。
-- **账本重放**：`structure.md` 的完整性一节写「账本损坏可从审计重放恢复」，但 `task_ledger` 的 12.4 已移除 `rebuild_from_audit`，本文也不提供重建接口。建议删掉 `structure.md` 的这句，改为「账本从 SQLite 备份恢复，审计只做追溯」。
-- **审计落点**：`spec.md` 的「权限与安全」写「每次工具调用、每次权限决策都落 `events` 表」，「持久化」又写「事件表只追加」。本文的审计是独立 JSON Lines 目录，不进 SQLite 的 `events` 表；建议把 `spec.md` 的两处改成指向审计目录，避免读者以为审计在库里。
-- **状态目录口径**：`structure.md` 的审计用 `state/audit/`，看板一节用 `.state/dashboard/`。本文按 `state/audit/` 设计；建议统一状态目录根，避免备份脚本漏拷。
-- **`top_design` 12 的 `rebuild_from_audit` 未决项**：本文与 `task_ledger` 的结论一致——不做重放；建议把该未决项关闭。
-- **`top_design` 6.8 缺只读查询**：6.8 只有 `emit` / `flush` / `last_hash`，本文补了 `query` / `verify` 两个命令行接口与两个内部接口；建议在 6.8 或第 7 节总表补一行「CLI → 审计（只读）」。
-- **`meta` 口径**：跨文档约定「改变状态的接口加 `meta`」，本文的 `emit` 不加：它不改变业务状态，`trace_id` 已在 `AuditRecord` 里；建议把审计列入该约定的例外（基础设施组件）。
-- **文件名不是排序键**：`structure.md` 说 `seq` 跨卷连续，本文补充「卷顺序按首行 `seq`，不按文件名」；提前轮转的 `-02` 与时钟回拨都需要这条，建议在上游加一句。
+- **已同步：`AuditRecord` 的链字段由谁填**：`top_design` 5.27 已注明 `seq` / `prev_hash` / `hash` / `args_hash` 由审计覆盖，生产者只填业务字段；6.8 的 `emit(record)` 仍收完整记录，但链字段不生效。
+- **已同步：`args_hash` 的口径**：工具面已按「脱敏后、收缩前」表述，并明确 `args_hash` 由审计按脱敏后的 `args` 重算；本文 5.7 / 8.1 与之一致，生产者不自行算哈希。
+- **已同步：单行 8 KiB 与全文模式**：top_design 9 的「审计单行 8 KiB」与 structure 的 `audit.payload = "full"` 已按「全文模式仍受 8 KiB 预算、放不下就回到哈希」统一；本文 5.3 / 5.7 按此执行。
+- **已同步：兜底文件的形态**：structure 已改成「失败期间先落 `state/audit/spool/` 兜底文件，连它都写不进才逐行写 stderr」；本文 5.9 / 8.6 / 9.2 的「spool 优先、stderr 最后一道」与之一致。
+- **已同步：账本重放**：structure 的完整性说明已按「账本从 SQLite 备份恢复，审计只做追溯」同步；本文与 `task_ledger` 12.4 的结论一致，不提供重建接口。
+- **已同步：审计落点**：`spec.md` 已加「早期规格、房间/待办/审计落 `events` 表已被 structure/top_design/design 取代」的说明，并把审计句改为指向 `design/audit_log.md`；本文的独立 JSON Lines 目录是唯一审计落点。
+- **已同步：状态目录口径**：`structure.md` 的审计与看板已统一到 `state/` 根（`state/audit/`、`state/dashboard/`），与本文 4.1 / 5.2 一致，不再出现 `.state/`。
+- **已同步：`top_design` 12 的 `rebuild_from_audit` 未决项**：本文与 `task_ledger` 的结论一致——不做重放；该未决项已按「关闭、只走 SQLite 备份」处理。
+- **已同步：`top_design` 6.8 的只读查询**：6.8 已补 `query(filter) -> AuditPage` 与 `verify(filter) -> VerifyReport` 两个命令行接口；本文 7.6 / 7.7 与 12.2 的接口数（7 个）不变。
+- **已同步：`meta` 口径**：跨文档约定「改变状态的接口加 `meta`」，审计作为基础设施组件已列入例外：`emit` 不改变业务状态，`trace_id` 已在 `AuditRecord` 里；本文 7 的约定与之一致。
+- **已同步：文件名不是排序键**：structure 已补「卷顺序按首行 `seq` 排，不按文件名」；本文 5.4 / 5.6 / 7.7 按同一口径处理提前轮转与时钟回拨。
 
 ## 13. 未决问题
 
@@ -1365,6 +1366,7 @@ flowchart TD
 - **失败策略（2026-12-13）**：写主卷失败先 `ftruncate` 回提交偏移并重试一次；仍失败则整批进 `spool/` 并 `fsync`；兜底也失败才逐行写 stderr（`AUDIT-SPILL` 前缀）并置 `fatal`；主卷恢复后按 `seq` 补写；期间看板标红、日志告警，不丢事件、不静默降级。理由：整批兜底保证链顺序；先截断再重试避免半批污染；stderr 是最后一道，且必须让人看见。
 - **CLI 查询（2026-12-13）**：`alpaca_agent_hub audit --since --task --layer --actor --format text|jsonl` 只读，不开放 MCP 查询；`audit verify` 单独做完整性校验；`query` 不判链，`verify` 不替代查询。理由：全量日志给 Agent 会扩大泄露面；查询与校验的目标不同，混在一起会让「查得快」和「查得准」互相牵制。
 - **审计自身不写审计（2026-12-13）**：启动、轮转、清理、补写、查询、校验、关闭都只写应用日志与 `status.json`，不调用 `emit`。必须 `flush` 的时点：测试断言前、hub 关闭流程、备份脚本拷走 `state/audit/` 前；轮转与清理在写线程内天然串行，不需要额外 `flush`。理由：避免递归与链污染；这三个时点是「外部要读一个确定已落盘的目录」的仅有场景。
+- **`AuditStatus.last_ok_at`（2026-12-13）**：`status.json` 新增 `last_ok_at`；`mode = ok` 时等于本次 `generated_at`，`degraded` / `fatal` 时为 `null`。看板直接读它，不再由消费方用 `generated_at` 推断。理由：把「最近一次正常」作为发布状态的一部分，消费方不必自己保留历史；代价是降级期间该字段为 `null`，看板只能知道「当前不正常、上次正常时间未知」，算不出已降级时长；需要时长时看应用日志或看板的失败窗口。
 - **与账本/看板的边界（2026-12-13）**：账本记「现在是什么状态」，审计记「发生过什么」；账本在 `COMMIT` 之后投递摘要，不等待审计落盘；审计不读账本、不查任务是否存在；看板只读 `status.json` 与卷尾部若干行，不读 `spool/`、`tombstones.jsonl`，也不重建链。理由：两边职责单一，审计故障不影响业务判定，看板的读路径保持廉价。
 - **启动尾部处理（2026-12-13）**：末行没有换行或 JSON 不完整视为崩溃半行，`ftruncate` 后继续；末行完整但哈希或 `seq` 不连续则拒绝启动并提示先 `audit verify`。理由：半行是预期故障，截断安全；完整行对不上更像删改，静默截断会销毁证据。
 - **`tombstone` 的位置（2026-12-13）**：放在独立的 `tombstones.jsonl`，不是 `AuditRecord`，不参与链，自带自哈希；`verify` 单独校验并把它当作「已删除卷的链头凭证」。理由：审计不写自己，保留动作不能变成审计事件；独立文件也让删除凭证的体量与卷分开。
