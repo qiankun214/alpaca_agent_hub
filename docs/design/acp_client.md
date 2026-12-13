@@ -30,6 +30,50 @@ ACP 客户端（下称「客户端」）是 hub 与 Agent 子进程之间的协�
 
 本模块守住的硬约束：**一个会话同一时刻至多一个轮次；reader 协程不直接写账本、不等待权限答复；所有回调都在 hub 事件循环线程上执行；同一条 lead 通知只能推送或进收件箱一次。**
 
+### 1.1 P0 部分：核心闭环
+
+分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+
+| 能力 / 机制 | 对应章节或接口 | P0 说明 |
+| --- | --- | --- |
+| `ensure_session`：`initialize` 握手、`session/new` 建会话、会话缓存与代际复用 | 5.1、5.2、5.3、7.1 | 派活前的必经步骤。只发 `protocolVersion = 1` 且 `clientCapabilities` 不读写文件、不开终端；版本不符或握手失败返回 `unavailable`，不猜字段。一个 Agent 一条常驻会话，按 `(agent_id, generation)` 复用，终态或代际变化后重建。stdio 是唯一的 P0 传输，身份只走 `mcp_env_keys` 指定的环境变量。 |
+| `prompt`：`session/prompt` 提交轮次、`turn_lock`、返回 `PromptTicket` | 5.4、7.2 | 闭环的起点。只抢锁、写帧、建 `TurnRecord` 并返回，不等待轮次结束；同一会话第二个提交返回 `conflict`，不排队。轮次本身由 reader 收尾并经出站回调交回调度器。 |
+| `cancel`：`session/cancel` 通知、等 `cancelled` 响应、幂等 | 5.4、7.3 | 调度器超时、改派与关闭路径的唯一中断通道。`cancel_wait_s` 内收到响应按已停止处理，收不到仍返回成功并记日志，任务侧不依赖它。 |
+| `close`：`session/close` 帧、失败挂起项、清待决策与白名单、墓碑 | 5.2、7.4 | 正常结束与 hub 退出时的回收路径。顺序固定为置 closing、取消在飞轮次与权限任务、失败挂起 Future、清 `allow_always`、发关闭帧、等 reader 退出；对端不支持 `session/close` 时跳过，本地清理照做。不杀进程、不关原始 fd。 |
+| `on_update` 与 `session/update`：归一化、合并、落账、唤醒读取方 | 5.4、7.5、9.1 | reader 只把 update 放进 `progress_queue`，`progress_worker` 按 250 ms / 2 KiB 合并后调 `append_progress`，再回调唤醒 `task.progress` 与看板。工具与状态类不丢，思考与回显类只计数。 |
+| `on_permission`：权限与 elicitation 的清洗、四档判定、`track_question` 镜像、超时 | 5.5、7.6、9.2 | 安全边界与人工确认的主路径。规则放行、硬性拒绝、lead 自治、用户拍板四档；硬性拒绝清单不能被配置放宽。登记前先调调度器 `track_question`，超时按 `reject_once` 加 `session/cancel` 收敛并触发调度器的权限超时回调。 |
+| `resolve`：答复回填（选项校验、幂等、`allow_always` 降级为 `allow_once`） | 7.6 | `ask.answer` 的写端。同一 `(question_id, decision, text_hash, source)` 重复提交返回首次 `Ack`；决定不在选项里、文本超 4 KiB、来源不是 `lead` / `user` 都返回明确错误码。 |
+| `pending`：待决策清单（按 `expires_at` 升序，带 `remaining_s` 与 `kind`） | 7.6 | `ask.pending` 的读端。只给结构化字段与剩余秒数，不搬 worker 自由文本；任务不存在返回空页而不是 `not_found`。 |
+| `on_round_finished`：轮次收尾回调（先 flush 进度、每 `round_id` 一次、`stopReason` 五值映射） | 5.4、7.7 | 交结果的关键路径。回调前先 `flush()`，保证调度器看到的结果不早于最后一条进度；调度器靠 `round_id` 去重，并按 `stop_reason` 决定等结果、催办或判失败。 |
+| `notify_lead`：投递去重、忙闲判定、推送或收件箱、渲染与 2 KiB 截断、worker 文本清洗 | 5.9、7.8 | lead 汇总的唯一投递口。lead 空闲时开通知轮次推送，忙、无会话或推送失败时写账本收件箱，同一条通知只走一条路；正文不组装、原文不改写、截断与审计口径固定。 |
+| 通知轮次复用轮次机制：`task_id = None`、`TurnRecord.notice = True`、帧写出即送达 | 5.5、5.9 | 与普通轮次共用 `turn_lock` 与写锁，不排队、不重试。该轮不触发出站轮次回调；轮次内权限按 `notice_autonomy` 判档，默认只放行 `read_paths`，避免 lead 被通知中的写请求卡住。 |
+| 权限白名单 `allow_always`：会话内存、32 条上限、关闭或断连时清空 | 5.5、5.6 | 只影响当前会话；hub 重启即失效，长期放行只能改配置并重启对应 Agent。对端没提供 `allow_always` 时降级为 `allow_once`。 |
+| stdio 传输、JSON-RPC 2.0 分帧、单行 1 MiB 上限、坏帧与未知方法处理 | 5.1、9.1 | 一行坏数据只丢弃、计数并写 WARN，不关闭连接、不影响后续请求；坏帧数首次达到 1、10、100 各写一条审计摘要；未知方法回 `-32601`，不重试。 |
+| 背压与进度缓冲：`progress_queue` / `permission_queue` 有界，队列满丢最旧文本草稿 | 5.1、5.4 | 工具与状态类进度不丢；权限队列满按拒绝回应对端并记日志；写侧由 `drain()` 施加背压，提交写超时返回 `unavailable`。 |
+| 序列化、配额与超时：ISO 8601 UTC 毫秒、字段上限、`pending_max`、三个 `asyncio.wait_for` | 5.6 | 派活正文 64 KiB、进度摘要 2 KiB、待决策 8 条、白名单 32 条、通知去重表 1024 条；超限按 5.6 截断或拒绝，越界一律 `invalid_argument`。 |
+| 错误映射与错误通道：`AcpError` 与 `Ack.error`，只用 top_design 8 的错误码 | 5.7 | 调用方靠 `invalid_argument` / `not_found` / `conflict` / `unavailable` / `timeout` / `denied` / `internal` 决定重试、改派或报错；不发明新码，更细原因写 `details` 与日志。 |
+| 能力降级矩阵的 P0 项：系统提示注入位置、权限请求未声明、elicitation 未声明、终端与文件系统请求 | 5.3 | 每关掉一项必须有一条日志并进 `CapabilityProfile.degraded`；缺省按不支持处理，不静默失败；对端请求 `fs/*`、`terminal/*` 一律回 `-32601`，worker 用自己的工具链。 |
+| 启动与关闭对齐：不主动建会话、关闭顺序固定、不杀进程、不关闭原始 fd | 5.8 | 启动由调度器在进程 `ready` 后取通道再调本模块；关闭顺序反了会留下「会话还在、进程已死」的半截记录；进程与管道回收归进程管理。 |
+| 身份与协程纪律：`meta.actor` 防御性校验、单事件循环、reader 不调回调不写账本、`turn_lock` 先于 `write_lock` | 6.1、6.2 | 只有调度器能提交轮次、关会话与投递通知；工具面只能读待决策清单与回填答复；回调各在 100 ms 内同步返回，不 `await`、不 `sleep`。 |
+| 审计输出：`layer = acp` 的握手、建会话、提交、收尾、取消、关闭、工具终态、权限决定、通知投递 | 10 | 看板与事后归因依赖它。prompt 正文只留哈希与长度，权限决策五项齐全，通知不记正文，投递失败不回滚协议状态。 |
+
+只实现 P0 时本模块的形态：客户端在单次 hub 生命周期内以 stdio 为唯一传输，为每个 worker 与 lead 维持一条常驻会话，握手、建会话、提交轮次、收 update、四档权限与 elicitation、取消、关闭、轮次回调、lead 通知与审计全部可用；进度经账本供 `task.progress` 与看板读取，不需要 ACP 的额外接口。不存在的路径是 `session/load` / `session/resume`、图片输入、MCP HTTP / SSE 传输、异常断连的即时判死与跨重启的通知去重；这些能力在能力画像里按「不支持」记录并写日志，配置强开只会走 5.3 的降级或返回 `unavailable`。进程异常退出时，P0 的 reader 只记日志并退出循环，不失败挂起项、不触发出站轮次回调，挂起项由 `session_open_timeout_s` 与调度器的轮次超时、随后的取消与关闭收敛，`acp.session_lost` 不产生。hub 重启后 `sessions`、`turn_registry` 与待决策表为空，客户端不恢复旧 `session_id`，跨重启的任务恢复不在本模块 P0 内。
+
+P0 跨模块依赖：`process_manager.channel`（调度器取到 `AgentChannel` 后转交）、`task_ledger.append_progress`（经注入的 `progress_sink`）、`task_ledger.append_message`（经注入的 `inbox_sink`，忙时写 lead 收件箱）、`scheduler.on_round_finished`、`scheduler.on_permission_timeout`、`scheduler.track_question`、`audit_log.emit`。`mcp_tool_surface` 的 `ask.pending` / `ask.answer` 是反向调用本模块的 `pending` / `resolve`，不计入本模块的出向依赖；`on_update` / `on_permission` 由装配层注册，其实现负责唤醒 `task.progress` 与看板，客户端不 import 工具面。
+
+P0 为 P1 预留的边界：`CapabilityProfile` 的 `load_session` / `resume_session` / `image_input` / `mcp_http` / `mcp_sse` 字段与 `degraded` 元组已在 4.5、5.3 定义，P0 照常填真实值并记日志，只是不启用使用分支；`SessionState.DEAD`（4.3）与审计 kind `acp.session_lost`（10）已登记，P1 的断连收敛直接填充，不改状态机与审计枚举；`AgentChannel.generation` / `SessionRecord.generation` 已是缓存失效键（5.2），P1 的重建复用同一代际判定，不改建会话接口的签名；lead 通知的去重键 `(task_id, kind, sha256(summary))`（5.9、8.8）保持不变，P1 的跨重启持久化只换存储介质。
+
+### 1.2 P1 部分：非核心功能
+
+| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
+| --- | --- | --- |
+| `session/load` / `session/resume` 会话恢复 | 5.2、5.3、13.2 | 可选能力：P0 一律不调，重建用「新会话 + 任务摘要上下文」；`CapabilityProfile.load_session` / `resume_session` 字段已在 4.5 保留，P0 恒按不支持处理并记日志。 |
+| 图片输入（`promptCapabilities.image`） | 5.3 | 可选能力：P0 的 prompt 只发文本，图片类内容明确拒绝、不静默丢；`image_input` 字段已在 4.5 保留，P0 恒 `False`。 |
+| MCP HTTP / SSE 传输 | 5.3、13.2 | 可选部署形态：P0 只注入一条 stdio `mcpServers`；配置要求 HTTP 而对端不支持时按 5.3 返回 `unavailable`，本模块 P0 不实现 HTTP / SSE 客户端，`mcp_http` / `mcp_sse` 仅用于能力判定。 |
+| 异常断连的即时收敛：会话置 `DEAD`、失败挂起项、在飞轮次 `error`、清待决策、`acp.session_lost` 审计 | 9.3、5.2、10 | 容灾：P0 只保证正常关闭与 hub 退出时的回收；进程异常退出时 P0 的 reader 只记日志并退出循环，不失败挂起项、不回调，靠 `session_open_timeout_s` 与调度器轮次超时、随后的取消与关闭收敛，`acp.session_lost` 不产生。P1 才在 EOF 时立即把会话判死并触发出站轮次回调。 |
+| 重启对齐：hub 重启后 `sessions` / `turn_registry` / 待决策为空、不跨重启复用 `session_id`、按新代际重新握手 | 5.2、5.8 | 容灾：P0 只覆盖单次 hub 生命周期；跨重启的会话恢复本模块永不实现，任务恢复由调度器 P1 的启动重建承担，ACP 侧 P0 不依赖它，重启后以新代际重新握手。 |
+| 跨进程 / 跨重启的通知去重持久化 | 5.9、13.1 | 恢复增强：P0 只保证进程内 24 小时去重（`notice_dedup` 表）；重启后去重表清空、同一条通知可能再投递一次，P1 才考虑持久化，键 `(task_id, kind, sha256(summary))` 不变。 |
+
 ## 2. 依赖与调用方向
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |

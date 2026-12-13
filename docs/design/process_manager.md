@@ -41,6 +41,51 @@
 3. **密钥不出现在 argv、日志、审计、`ProcessInfo.command` 与 pid 文件里**；argv 只能来自模板配置，凭据一律走环境变量。
 4. **一次退出只处理一次**：同一个 pid 的退出通知幂等，重复到达不重复重启、不重复写审计。
 
+### 1.1 P0 部分：核心闭环
+
+分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+
+| 能力 / 机制 | 对应章节或接口 | P0 说明 |
+| --- | --- | --- |
+| 启动装载与模板索引 | 5.9 启动步骤 1–2、4、4.6 | 读配置、校验模板名唯一与必填字段、建立 `state/run/agents` 与 `state/logs` 后进入运行期；P0 跳过步骤 3 的 pid 扫描，孤儿清理见 1.2。 |
+| 模板展开与凭据 | 5.4、4.3、4.6 | 按 `AgentTemplate` 展开 argv、workdir 与只含所需键的环境；`${VAR}` 只从宿主环境取值，缺键即 `invalid_argument`；凭据只存在于内存，不落记录、日志、审计与 pid 文件。 |
+| `spawn` 拉起、占位与登记 | 7.1、8.1、9.1 | 锁内先占位防并发 `fork`，以独立进程组拉起，`registry.register` 成功后返回 `ProcessInfo(ready)`；任何失败都回滚进程组、管道与占位记录。 |
+| `stop` 停止与回收 | 7.2、8.2 | 置 `stop_requested` 后对进程组发 `SIGTERM`，超过 `stop_grace_s` 升级 `SIGKILL`，同步等到回收与两次退出上报；重复 `stop` 共享同一次终止过程。 |
+| `status` 单条快照 | 7.3、8.3 | 只读 `records` 返回不可变 `ProcessInfo`，不存在返回 `None`；看板与 CLI 用它读 pid、启动时间、退出码与重启次数。 |
+| `on_exit` 退出收尾 | 7.4、8.4、9.2 | 唯一退出写入口；归一化退出码并置 `exited` / `failed`，按 `cleanup → mark_offline → release_agent` 收尾，每代只处理一次；P0 的重启判定恒为「不重启」。 |
+| `channel` 通道暴露 | 7.5、4.7 | 只读返回当前代 `AgentChannel`（原始二进制 stdin/stdout、generation、workdir、started_at）；未 `ready` 或不存在返回 `None`，句柄仍归本模块。 |
+| `list_status` 全量快照 | 7.6 | 一次返回全部 `ProcessInfo`，按 `agent_id` 升序；与 `status` 共用 `state_lock`，供看板避免逐条查询。 |
+| 进程内记录与生命周期 | 5.1 | 一张 `records` 字典、模板索引与每存活进程一个 stderr 日志；`exited` / `failed` 记录保留到 hub 退出供看板查看；不使用数据库，新 hub 进程的 `records` 为空。 |
+| 进程组与信号 | 5.5、5.9、4.1 | `start_new_session=True` 使 `pgid = pid`；停止与关闭一律对进程组 `killpg`，子进程拉起的孙进程随组回收，不用 shell、不按名字杀。 |
+| stdio 装配与 stderr 日志 | 5.5、4.4、4.7 | stdin/stdout 保持原始二进制管道并只经 `channel` 交给 ACP；stderr 由监督线程逐字节写入 `state/logs/<agent_id>.log`（目录 `0700`、文件 `0600`），不并进 stdout、不继承 hub 的 stderr。 |
+| 登记与离线 | 2、5.3、6.2 | 拉起成功后 `registry.register`，退出或停止后 `registry.mark_offline`；两次调用经事件循环网关，失败只记日志、不改变已落定的进程状态。 |
+| 退出释放与正常关闭回收 | 5.3、5.9、6.1 | 退出顺序固定为 `cleanup → mark_offline → release_agent`；`shutdown_all` 对全部存活组先 `SIGTERM` 后 `SIGKILL`，关闭期间不重启、不上报离线、不调 `release_agent`。 |
+| 状态机、占位与幂等 | 5.3、6.2 | 所有记录变更在 `state_lock` 内完成；`exit_reported` 保证一次退出只处理一次；停止期间同名 `spawn` 返回 `conflict`。 |
+| `spawn` 失败回滚（`abandoned`） | 8.1、5.3 | 登记失败或拉起后遇到 `stop_requested` / `shutting_down` 时标 `abandoned`，杀组、`cleanup`、删占位；回滚退出不写审计、不上报、不重启。 |
+| 容量与入参上限 | 5.6、5.8 | `max_processes` 满员返回 `unavailable`，command/args/env_keys/workdir/reason 体积超限返回 `invalid_argument`；这两类判定是 P0 `spawn` 的既有契约（top_design 6.6），随 P0 实现。 |
+| 退出码归一化与时间戳 | 5.7 | 信号终止取 `128 + N`，`ProcessInfo.exit_code` 只放归一化值；时间统一 ISO 8601 UTC 毫秒，`updated_at` 单调不减。 |
+| 成功变更审计 | 10、5.8 | 成功 `spawn` / 退出 / `stop` 写 `proc.spawn` / `proc.exit` / `proc.stop`，只记 `env_keys` 键名、打码命令与归一化结果；失败由调用方按自己的层写。 |
+| 错误映射 | 5.8 | 只用 `invalid_argument`、`not_found`、`conflict`、`unavailable`、`internal`；`stop` 等待超时映射成 `unavailable`，不发明新码。 |
+| 线程与网关纪律 | 6.2 | `records` 读写全在 `state_lock`；注册表与调度器调用经 `call_soon_threadsafe` 排回事件循环；锁内不做 `Popen` / `killpg` / 等待 / 写盘。 |
+
+只实现 P0 时本模块的形态：P0 可用模板展开与凭据注入、`spawn`、`stop`、`status`、`list_status`、`channel`、独立进程组与 stdio 装配、stderr 写入当前代日志、`register` / `mark_offline`、成功变更的 `proc.*` 审计与 `shutdown_all` 正常关闭回收，看板经 `status` / `list_status` 读进程表。P0 下异常退出不自动重启：`on_exit` 把记录置 `failed`，`cleanup` 后依次 `mark_offline`、`scheduler.release_agent`，任务由调度器按账本判失败、回队列或改派，不写 pid 文件、不做启动孤儿清理，启动前由运维确保没有上一代残留进程组。P0 的 stderr 只保证写当前代 `<agent_id>.log` 且不混入 stdout，不做按大小轮转、`.1` / `.2` 保留与按代平移，磁盘占用由运维或外部日志收集约束。P0 保留 `max_processes` 与入参体积校验；pid 文件、日志轮转、重启次数与重启登记重试等配额和保留策略只在 P1 生效。
+
+P0 跨模块依赖：`registry.register`、`registry.mark_offline`、`scheduler.release_agent`、`audit_log.emit`（前三个经事件循环网关；`release_agent` 失败只记日志，不阻塞回收）。P0 也依赖调度器以 `spawn` / `stop` / `channel` 的调用方身份驱动本模块，但这是入站调用，不列为出站依赖。
+
+P0 为 P1 预留的边界：`ProcessRecord` 保留 `generation`、`restarts`、`abandoned`、`shutting_down`、`exit_event`，`ManagerConfig` 保留 `max_restarts`、`restart_backoff_s`、`register_retry_max` / `register_retry_s`、`stderr_log_max_bytes` / `stderr_log_keep`，P0 取默认值但不触发；`start_generation`、`open_stdio`、`cleanup` 保留 pid 文件与日志轮转的挂点（`state/run/agents`、`stderr_path`），P0 只让删除分支空转、不写不转；`schedule_restart`、`proc.restart` 事件名、`proc.stop.source = orphan_sweep` 与 `PidStamp` 的 `boot_id` / `argv_hash` 字段在文档与类型里保留，P0 不产生也不消费，P1 填充时不改第 7 节签名与 `ProcessInfo` 字段。
+
+### 1.2 P1 部分：非核心功能
+
+| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
+| --- | --- | --- |
+| 异常退出自动重启与退避 | 5.3、5.9、9.2、4.1、13.1 | 自动重启只在异常恢复时用，只对非主动 `stop`、非关闭、非回滚的退出按 1/2/4 秒退避重启，`max_restarts` 默认 3；P0 不自动重启，`on_exit` 把记录置 `failed` 后经 `release_agent` 交调度器判失败、回队列或改派，P0 只保证进程退出被如实上报，P1 才保证异常退出后的进程级自愈。 |
+| 重启后的登记重试与 `proc.restart` 审计 | 4.1、8.4 第 34–38 步、10 | 只在重启路径用：`register_retry_max` / `register_retry_s` 处理重启撞上旧占用的情况，成功后写 `proc.restart`；P0 没有重启路径，这两个配置与事件名只预留不触发，登记只发生一次。 |
+| 重启不恢复会话与任务 | 5.3、13.1 | 只在重启路径用：重启只换进程与 `generation`，旧 `SessionId` 作废、任务命运由调度器决定；P0 不重启，不存在「换代后重建会话」的路径。 |
+| pid 文件与 `PidStamp` | 5.2、4.5、5.7、8.1 第 20–23 步 | 只在崩溃兜底时用：原子写 `state/run/agents/<agent_id>.pid`（boot_id、pid、pgid、启动时间、argv 摘要）供下次启动校验；P0 不写 pid 文件，`cleanup` 的删除分支为空操作，`spawn` 也没有「pid 文件写失败回滚」的 `unavailable` 分支。 |
+| 启动孤儿清理与 pid 五重校验 | 5.9 启动步骤 3、9.3、4.5、10 | 只在崩溃恢复与运维时用：启动时扫 pid 文件，boot_id、pid、pgid、启动时间、argv 摘要全匹配才 `killpg`，并写 `proc.stop(source = orphan_sweep)`；P0 不扫 `state/run/agents`、不杀残留进程组，启动前由运维确保没有上一代进程，P0 只保证正常关闭时同步回收，P1 才保证崩溃后的孤儿清理兜底。 |
+| stderr 日志按大小轮转与按代保留 | 5.2、5.5 日志轮转、4.1、5.6、13.2 | 只在日志运维时用：按 `stderr_log_max_bytes`（默认 10 MiB）轮转、保留 `stderr_log_keep`（默认 2）份，每次 `spawn` / 重启把旧日志平移为 `.1` / `.2`；P0 只保证当前代 stderr 写入 `<agent_id>.log` 且不混入 stdout，不做阈值轮转与旧代保留，P0 只保证当前代现场可读，P1 才保证历史现场与磁盘上限。 |
+| 资源配额与保留上限 | 4.1、5.6 | 只在运维或重启路径用：`max_restarts`、`register_retry_max`、`stderr_log_max_bytes` / `stderr_log_keep`、pid 文件 4 KiB 这些配额与 P1 机制绑定；P0 只保留 `max_processes` 与入参体积校验（见 1.1），pid、日志、重启相关上限不生效。 |
+
 ## 2. 依赖与调用方向
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |

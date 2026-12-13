@@ -23,6 +23,55 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 - **不投递 lead 通知**：终态结果与待决策到 lead 的推送/收件箱由 ACP 客户端负责；工具面只提供 `task.wait` 的等待与未读计数，并暴露 `wake_task` 给调度器唤醒等待者；
 - **不做业务重试**：失败原样返回错误码，由调用方决定重试或改派。
 
+### 1.1 P0 部分：核心闭环
+
+分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+
+| 能力 / 机制 | 对应章节或接口 | P0 说明 |
+| --- | --- | --- |
+| stdio 传输与 `bind_context(conn)` 身份绑定 | 2、6.2、7.1 | 每个 Agent 子进程一条 stdio 连接，身份在建会话时绑定，不从请求参数取；hub 不监听端口。 |
+| `initialize` / `tools/list` / `tools/call` / `notifications/cancelled` 四个协议方法 | 6.1 | `tools/list` 按角色过滤并写审计；`cancelled` 按 `poll_id` 或 `task_id` 结束长轮询。 |
+| 公共流水线：权限 → 去重 → 校验 → 分派 → 未读 → 审计 | 2、9 | 每次调用固定走完七步，失败与越权也要 `inject_unread` 与 `emit_audit`。 |
+| 身份来源与权限矩阵（`ToolContext`，lead / worker 两角色） | 5.1、7.1、7.2 | 十五个工具的调用方由矩阵定；越权一律 `denied`，审计记 `result=denied` 与目标工具名。 |
+| 幂等去重（`IdempotencyKey`，24 小时 TTL） | 2、5.5 | 六个写工具按 `(actor, tool, client_request_id)` 短路返回首次结果；读工具不入表。 |
+| 未读计数 `unread_peer` / `unread_event`（`ToolResultEnvelope`） | 5.3、10 | 每个返回都读收件箱索引与事件游标补齐计数，只搬计数不搬消息体。 |
+| 长轮询挂起表与 `poll_cancel`（并发上限 2） | 5.4、6.1、6.2、10 | `peer.inbox` 与 `event.inbox` 走 `poll_register`，由 `cancelled` 或 `deadline` 结束；超限返回 `unavailable`。 |
+| `on_event(event)` 线程安全唤醒 | 3.12、10 | 事件入口落库后调它，按 `PendingPoll.filter` 匹配 `kind=event`；非事件循环线程先 `call_soon_threadsafe`。 |
+| `wake_task(task_id, view)` 回调 | 3.15、10 | 调度器在终态迁移后唤醒 `task.wait` 等待项；它是进程内回调，不是 MCP 工具。 |
+| 参数校验与错误分层 | 6.3、9 | 结构不合法走 JSON-RPC 错，语义不成立走业务错；`timeout` 只用于长轮询到点。 |
+| `tools/call` 与 `tools/list` 审计（`layer=mcp`） | 11 | 每次调用恰好一条；脱敏与哈希由审计层做，工具面只交原始参数。 |
+| `agent.list` | 8.1、3.1 | lead 与 worker 都可调；读注册表 `page` 取在册 Agent 与可拉起模板。 |
+| `task.assign` | 8.2、3.2 | 仅 lead；账本 `create_task` 建任务后交调度器 `submit`，派发在返回后异步继续。 |
+| `task.status` | 8.3、3.3 | lead 与 worker 可调，worker 只能查自己的；账本 `task` 加 `events` 组装 `TaskView`。 |
+| `task.list` | 8.4、3.4 | 仅 lead；账本 `page` 取任务清单，过滤器原样下传。 |
+| `task.complete` | 8.5、3.5 | 仅 worker；账本 `attach_result` 置 `done` 后调调度器 `release_agent` 释放占用。 |
+| `task.cancel` | 8.6、3.6 | 仅 lead；只调调度器 `cancel`，状态迁移、轮次中断与占用释放都在调度器内。 |
+| `peer.send` | 8.7、3.7 | lead 与 worker 都可调；查注册表 `get` 与账本 `task`，可投递时 `append_message`；`undeliverable` 是业务结果。 |
+| `peer.inbox` | 8.8、3.8 | 仅 worker；账本 `inbox`，无消息且 `timeout_s > 0` 时登记挂起。 |
+| `peer.reply` | 8.9、3.9 | 仅 worker；账本 `reply` 写回复并唤醒原发送方的挂起项，只回 `Ack`。 |
+| `ask.pending` | 8.10、3.10 | 仅 lead；读 ACP 客户端 `pending`，只读不删问题。 |
+| `ask.answer` | 8.11、3.11 | 仅 lead；把四项业务参数原样交给 ACP 客户端 `resolve`。 |
+| `event.inbox` | 8.12、3.12 | lead 与 worker 都可调；账本 `event_page` 按过滤条件决定是否推进全局游标，长轮询由 `on_event` 唤醒。 |
+| `event.list` | 8.13、3.13 | lead 与 worker 都可调；账本 `event_page(consume=false)` 补历史，不推进游标。 |
+| `task.progress` | 8.14、3.14 | 仅 lead；账本 `progress` 取增量进度行，只读、不改状态。 |
+| `task.wait` | 8.15、5.6、3.15 | 仅 lead；独立等待表，由 `wake_task` 或 `deadline` 唤醒，到点返回快照并置 `timed_out`。 |
+
+只实现 P0 时本模块的形态：传输层只有 stdio，每个 Agent 子进程一条连接，hub 全流程不监听端口；配置里出现 HTTP 传输段时在装配阶段拒绝启动并给出明确错误，不让它静默生效。十五个工具、权限矩阵、幂等去重、未读计数、长轮询、`on_event` / `wake_task` 全部可用，Agent 的身份、取消与唤醒都在同一条连接上完成，不存在令牌映射、多连接计数与跨连接取消。P0 只保证 stdio 单连接下的长轮询与取消语义，P1 才保证 HTTP 多连接下的身份映射、并发计数与取消定位。hub 重启时挂起表与等待表清空，P0 不做跨重启恢复，调用方重连重发（10、8.15）。
+
+P0 跨模块依赖：`registry.page`、`registry.get`、`task_ledger.create_task`、`task_ledger.page`、`task_ledger.task`、`task_ledger.events`、`task_ledger.result`、`task_ledger.attach_result`、`task_ledger.progress`、`task_ledger.inbox`、`task_ledger.append_message`、`task_ledger.reply`、`task_ledger.event_page`、`task_ledger.unread`、`scheduler.submit`、`scheduler.cancel`、`scheduler.release_agent`、`acp_client.pending`、`acp_client.resolve`、`audit_log.emit`。另有两条入向回调由装配层接线，不计入本模块的对外依赖：`scheduler → mcp_tool_surface.wake_task`、`event_entry → mcp_tool_surface.on_event`。
+
+P0 为 P1 预留的边界：身份与传输统一收在 `bind_context(conn)`（2、7.1）一处，P1 的 HTTP 传输只要给出同样带 `agent_id` / `role` / `session_id` 的连接对象，15 个处理器与 `ToolContext`（5.1）不改。`notifications/cancelled`（6.1）的参数已同时接受 `poll_id` 与 `task_id`，P1 的连接级取消沿用同一协议。`unavailable`（6.3、8.15）与 `denied`（7.2）错误码已存在，P1 的并发超限与令牌无效直接复用，不新增错误码。`PendingPoll`（5.4）只按 `agent_id` 归属，P0 不加连接字段；P1 若要把计数细化到连接，在传输层按连接记录、工具面仍以 `agent_id` 聚合，挂起表结构不动。
+
+### 1.2 P1 部分：非核心功能
+
+| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
+| --- | --- | --- |
+| Streamable HTTP 传输本身（监听 `127.0.0.1`、MCP 会话建立） | 6.2 | 正常闭环全走 stdio，hub 设计上不监听端口；P0 只有 stdio，HTTP 配置被拒绝启动，P1 才起监听并承载 `tools/*`。 |
+| HTTP 令牌到已注册 Agent 的身份映射 | 6.2、7.1 | P0 的身份只来自建会话时对 stdio 连接的绑定，请求头不参与；P1 才从请求头取令牌映射到已注册 Agent，映射失败的处理在 P1 再定（P0 没有这条路径）。 |
+| 同一 Agent 多条连接与连接级离线判定 | 6.2、7.1 | P0 一个 Agent 一条 stdio 连接，断开即离线；P1 才允许多条 HTTP 连接，单条断开不置离线，离线仍由进程管理的 `mark_offline` 判定。 |
+| 跨连接的长轮询并发计数与取消定位 | 6.1、6.2、10 | P0 的上限 2 按 Agent 计，取消通知与挂起项在同一条连接上；P1 多连接时才把计数与取消定位细化到连接，P0 的单连接形态不需要这层映射。 |
+| HTTP 部署形态与配置（监听地址、端口、启动开关） | 6.2 | P0 不监听端口，没有地址、端口与开关可配；P1 才随装配层增加 HTTP 开关、绑定地址与端口，并据此规划部署。 |
+
 ## 2. 设计结构
 
 数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十五个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
