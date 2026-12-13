@@ -31,6 +31,50 @@
 
 关于「只存现在是什么状态」：账本确实保留 `task_events`、`progress_events`、`peer_messages` 与 `external_events` 这些追加行，但它们是**推进当前状态、投递与游标续取所必需的最小数据**，不是审计。账本不做哈希链、不保证不可删改、也不承担完整留痕；完整发生过什么由审计日志负责。保留期清理也只动这些旁路行，不动 `tasks` / `task_events` / `task_results`。
 
+### 1.1 P0 部分：核心闭环
+
+分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+
+| 能力 / 机制 | 对应章节或接口 | P0 说明 |
+| --- | --- | --- |
+| `create_task`：建任务入队 | 7.1、8.1 | 校验 `TaskSpec` 的配额、时间与 `refs` 后写 `tasks` 与首条 `task_events(NULL → queued)`，`state = queued`、`assignee = NULL`、`attempts = 0`；`deadline` 不晚于创建时间返回 `invalid_argument`；不幂等，重复调用会建出两个任务，去重归 MCP 工具面。 |
+| `transition`：状态迁移 | 7.2、8.2、5.7 | 只按 5.7 迁移表校验 `current → to`，不推断业务、不调调度器与 ACP：终态无出边（C1），`running` / `blocked` 的占用由 `ux_tasks_active_assignee` 兜住（C2），进入 `running` 时 `attempts` 加一，`to = done` 一律拒绝；`queued → queued` 只记派发失败原因，不改状态与 `attempts`。 |
+| `attach_result` / `result`：结果落库与读取 | 7.3、7.17、8.3、8.13 | 结果行、`tasks.state = done` 与 `task_events(running → done)` 在同一写事务里写；`meta.actor` 必须等于当前 `assignee`，同一结果哈希重复交结果走幂等返回、不同哈希返回 `conflict`；`result` 只开读事务，不写审计、不改状态、不读事件与进度，不存在或未交结果都返回 `None`。 |
+| `task` / `events` / `page`：任务查询 | 7.4、7.5、7.6、4.6、8.4、8.5 | 只读快照；`events` 每批最多 200 条、按 `seq` 升序，任务不存在返回空元组；`page` 按 `updated_at DESC, task_id DESC` 排序并返回不透明 `next_cursor`，`worker` 过滤对排队任务再匹配 `tasks.worker`，翻页不是快照。 |
+| 进度：`append_progress` / `flush_progress` / `progress` | 7.7、7.8、4.8、4.9、8.6 | 有界缓冲（1000 条或 200 ms）承接 `session/update`，`Ack` 只表示已受理；`flush_progress` 在写事务里批量取号并一次提交，缓冲满时同步刷写形成背压；`progress` 在同一读事务里取增量与 `task_state`，`next_seq` 取本批最大 `seq` 与 `since_seq` 的较大者，空批不前进。 |
+| 同侪消息：`append_message` / `inbox` / `reply` | 7.9、7.10、7.11、4.4、8.7–8.9 | 消息入箱取号并返回 `Seq`，供 MCP 工具面唤醒等待者；`inbox` 取未读与写 `read_at` 同事务，`remaining` 按同一过滤条件算；`reply` 写回复行并回填原消息的 `replied_at` / `reply_seq` / `reply_hash`；`message_id` 与 `(message_id, body)` 按键幂等；终态任务只放行 `hub → lead` 的 `inform` 系统通知。 |
+| 外部事件：`append_event` / `event_page` | 7.12、7.13、8.10、8.11 | 按规范 JSON 算 `payload_hash`，超 16 KiB 只留哈希、原文由事件入口另存；`event_id = evt-{seq}`；`occurred_at` 与 `received_at` 都原样落库；只有不带 `types` / `task_id` / `source` 的 `event.inbox` 推进 `agent_event_cursors`，带过滤查询只按 `since_seq` 返回。 |
+| `unread`：未读计数 | 7.14、4.5、8.12 | 一个读事务里算 `recipient` 的未读行数与全局事件游标之后的条数，没有游标视为 0；只读计数、不搬消息体，由 MCP 工具面在每次返回前填 `unread_peer` / `unread_event`。 |
+| 序号：`next_seq` 与 `seq_counter` | 5.4、5.2 | 所有追加行只在写事务内取号，计数器随事务提交或回滚，回滚不消耗、提交后不复用、清理也不回收；调用方不得自带序号，空批与游标规则保证不漏行。 |
+| 表与索引 | 5.2、5.3 | P0 建齐 8 张表与 P0 查询用到的 10 条索引：`ux_tasks_active_assignee` 守 C2，`ix_tasks_*` 服务分页与未完成过滤，`ix_task_events_task_seq`、`ix_peer_recipient_unread`、`ix_peer_task_seq`、`ix_external_task_seq`、`ix_external_type_seq`、`ix_progress_task_seq` 服务游标与未读读取。 |
+| 事务与锁 | 5.1、5.4、4.2、4.3 | 单写连接由进程内互斥锁串行，一次写接口一个 `BEGIN IMMEDIATE` 事务，失败整体 `ROLLBACK`；只读连接池最多 `read_pool_size` 条，读不阻塞写；WAL + `synchronous=FULL` + `foreign_keys=ON`，`busy_timeout` 到点返回 `unavailable`，写事务里不等待外部事件。 |
+| 时间、序列化、配额与 limit 夹取 | 5.5 | 时间只收 ISO 8601 UTC 毫秒；JSON 用键排序、无多余空格、`ensure_ascii=False` 的规范形式，哈希基于同一形式；配额按 UTF-8 字节在写入前校验，超限返回 `invalid_argument` 不静默截断；`page` / `progress` / `inbox` / `event_page` 的 `limit` 夹到 1..200，`events` 单次最多 200 条。 |
+| 错误映射 | 5.6 | 只用 `invalid_argument` / `not_found` / `conflict` / `denied` / `unavailable` / `internal`，账本没有 `timeout`；`unavailable` 覆盖拿不到写锁、IO 失败、库损坏与 `user_version` 不认。 |
+| 身份与数据约束 | 6 | `attach_result` 的 actor 必须等于 `assignee`，`inbox` 的 `recipient` 与 `reply` 的回复者按 6 校验；不认证、不授权、不监听端口；状态目录 `0700`、库文件 `0600`，值全部参数绑定，日志只记号与行数、不含正文。 |
+| 打开、关闭与库校验 | 5.1、9.2 | 打开时建目录与文件、跑 `quick_check`、读 `user_version`、建表与索引；只接受当前版本，版本不认或库损坏都返回 `unavailable` 拒绝启动，不自动删库重建；关闭前先 `flush_progress()` 再关连接。 |
+| 崩溃恢复与状态权威 | 5.4、5.7、13.1 | 崩溃后由 SQLite 按 WAL 自动回滚未提交事务，打开时不改业务状态、不自动修复；任务状态以库为准、不在内存缓存；P0 不删 `tasks` / `task_events` / `task_results`，与 13.1 的保留策略一致。 |
+| 写流程与游标规则 | 9.1、9.4 | 写接口统一走「校验 → `BEGIN IMMEDIATE` → 校验行与状态 → 取号 → 写表 → `COMMIT`」；游标取本批最大 `seq`、空批不前进；`inbox` 与不带过滤的 `event.inbox` 是 at-most-once，带过滤查询不写游标、可重复读。 |
+| 审计 | 10、8.1–8.3 | 只在 `COMMIT` 成功后投递 `ledger.create` / `ledger.transition` / `ledger.complete` 三类 `layer = hub` 记录；入队即返回，失败不回滚业务、不重试；读接口不写审计，失败也不写。 |
+| 看板旁路读 | 2、5.1 | 看板用 `mode=ro` 只读连接直接读 `tasks` / `task_results` / `task_events` / `progress_events`，不经过账本接口、不参与事务；schema 变更时看板导出要同步改，这是 P0 保留的已知耦合。 |
+
+只实现 P0 时本模块的形态：建任务、状态迁移、交结果与读结果、进度、同侪消息、外部事件、未读与查询全部可用，调度器、MCP 工具面、ACP 客户端、事件入口与看板都能按第 2 节的调用方向工作。不提供 `unfinished`、`maintain`、备份恢复与 schema 迁移：打开只接受当前 `user_version` 的库，不做保留期清理，进度、已读消息与外部事件只增不减。重启后旧任务行原样保留，调度器不重建、不 reconcile，`running` / `blocked` 行上的 `assignee` 仍被 C2 占用，同名 Agent 不再可派，需要 lead 调 `task.cancel`（P0 工具）或运维显式 `transition` 收敛后才能复用。库损坏时只返回 `unavailable`，P0 内没有备份可恢复；关闭前只保证 `flush_progress()` 把已受理的进度落盘，进程崩溃仍会丢最后一批。看板仍可直接只读库，但库结构变化时要同步改看板导出，这是 P0 保留的已知耦合。
+
+P0 跨模块依赖：`audit_log.emit(AuditRecord)`——任务状态迁移提交后单向投递，入队即返回、失败不回滚业务（见 10）。除此之外只有状态目录与 SQLite 文件的文件系统依赖，不是模块接口；账本不 import `acp`、`mcp_server`、注册表或调度器（见 2）。其余交互都是别的部件调到账本：调度器、MCP 工具面、ACP 客户端、事件入口与 CLI 的调用方向见 2，账本不反向调用它们。
+
+P0 为 P1 预留的边界：`unfinished()` 的只读签名与「不自动改状态」语义已定，P1 的调度器 reconcile 直接接；`maintain` 的签名、`MaintenanceReport`（见 4.7）与 `LedgerConfig` 的三个保留 / 校验字段（见 4.1）已定义，P1 填实现即可、不改调用方；`user_version` 与打开流程里的「按需迁移」槽位（见 5.1、5.9）已占位，P1 只在版本低于当前时填迁移函数；`state/backup/` 路径、`VACUUM INTO` 约定（见 5.8）与 `flush_progress()` 的公共入口已存在，P1 的备份与迁移前刷写直接复用；错误码 `unavailable` 已覆盖「库损坏 / 版本不认」，P1 不新增码。
+
+### 1.2 P1 部分：非核心功能
+
+| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
+| --- | --- | --- |
+| `unfinished`：重启时列出未完成任务 | 7.15、9.2、2 | 只在调度器重启时用，正常闭环不经过；P0 不提供，重启后旧任务行原样保留、调度器不 reconcile。降级：`running` / `blocked` 行上的占用继续按 C2 生效，同名 Agent 不可再派，只能由 lead 调 `task.cancel` 或运维显式 `transition` 释放；P0 只保证新任务能正常跑完，P1 才保证重启后把残留任务重派、置 `failed` 或置 `cancelled`。 |
+| `maintain`：保留期清理与库检查 | 7.16、9.3、4.1、4.7、13.1 | 只在运维时用，正常闭环不调用；P0 不清理，`progress_events`、已读 `peer_messages`、`external_events` 只增不减，容量靠监控；`progress_retention_days`、`retention_days`、`full_check_on_open` 与 `MaintenanceReport` 在 P0 只占位不生效。`tasks` / `task_events` / `task_results` 本来就不删（见 13.1），P0 与 P1 一致；CLI 的维护入口随之延后，P0 的 CLI 只能查询。 |
+| 保留期专用索引 | 5.3 | `ix_peer_read_at`、`ix_external_occurred`、`ix_progress_at` 只服务清理的删除条件与扫描，P0 的查询用不到；P0 先不建，P1 落地清理时按 5.1 的建索引步骤用 `CREATE INDEX IF NOT EXISTS` 补上，是加法变更，不改 `user_version`。 |
+| 备份 | 5.8、13.1 | 日常运维动作，不在账本接口内；P0 不提供备份入口与目录，库损坏只能停服人工处理。P1 才保证「先 `flush_progress()`、再 `VACUUM INTO`、对备份跑 `quick_check`、最后 `rename`」以及每天一次、保留 30 天的节奏。 |
+| 恢复 | 5.8、12.2、13.1 | 只在库损坏或迁移失败时用；P0 没有备份可恢复，`unavailable` 之后只能人工换库。P1 才保证停 hub、清 `-wal` / `-shm`、替换 `hub.db` 后由 `quick_check` 与 `user_version` 把关；`rebuild_from_audit` 已移除（见 12.2、13.1），P0 与 P1 都不做审计重放。 |
+| schema 迁移 | 5.9、5.1、5.6 | 只在升级时用；P0 只认 `user_version = 1`，低于或高于当前都返回 `unavailable` 拒绝启动，不跑迁移，打开流程里的「按需迁移」分支留空。P1 才保证迁移前 `VACUUM INTO` 备份、每个迁移一个事务、失败 `ROLLBACK` 并拒绝启动、不提供降级。 |
+| 全量完整性校验与 WAL 检查点 | 4.1、9.3 | 只在排障与运维时用；P0 打开时只跑 `quick_check`（它是启动路径的一部分，仍归 P0），不跑 `integrity_check`，也不主动 `wal_checkpoint(TRUNCATE)`，WAL 靠 SQLite 自动检查点。P1 才提供 `full_check_on_open` 与 `maintain` 的 `full_check` 选项，并在清理后做截断式检查点。 |
+
 ## 2. 依赖与调用方向
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |

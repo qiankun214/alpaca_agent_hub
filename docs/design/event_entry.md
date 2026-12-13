@@ -29,9 +29,52 @@
 - **不解释载荷业务语义**：`payload` 对入口是不透明 JSON 对象；它不知道 CI 的 `status` 字段是什么意思，也不做字段映射。
 - **不裁决权限**：来源白名单只回答「这个来源配置允许吗」，不回答「这个 Agent 能不能看」；后者在 MCP 工具面。
 - **不持久化去重表、定时器与文件监视状态**：三者都在内存，hub 重启即空；去重窗口内重投可能多出一行，文件监视重启后以首次签名为基线、不补发历史变化。
-- **不清理账本与归档**：账本的保留期由 `maintain` 负责；超限载荷归档目录的清理目前没有归属（见 13.2）。
+- **不清理账本与归档（P0）**：账本的保留期由 `maintain` 负责；P0 的归档目录只写不删，P1 由本模块的维护任务按容量/时间清理（见 13.1）。
 
 本模块守住的硬约束：**事件必须先由账本提交成功，才允许调用 `wake`；唤醒失败不回滚、不重投、不把已提交的事件改成失败。** 入口是事件的搬运工，不是第二个事件存储。
+
+### 1.1 P0 部分：核心闭环
+
+分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+
+| 能力 / 机制 | 对应章节或接口 | P0 说明 |
+| --- | --- | --- |
+| Unix socket 接入：`socket_server` 建 socket 文件与限并发、`handle_conn` 一连接一帧、`parse_frame` 做帧大小与 JSON 结构校验 | 7.1 | 外部系统与 CLI 的唯一投递通道；绑 `state/run/events.sock`（目录 `0700`、文件 `0600`），只接受与 hub 同 uid 的连接，不监听 TCP 端口。 |
+| 命令行入口 `cli_event`：参数解析、标准输入本地校验、socket 路径发现与退出码 0/2/3/4/5/6 | 7.2 | 运维脚本与外部系统的最小投递面；本地错误在连 hub 前就退出 2，hub 拒绝映射为 4，不可达为 3。 |
+| 校验 `validate_raw`：来源白名单、`EventType`、`task_id` 存在性、`occurred_at`、配额 | 5.5、5.6 | P0 在 socket 与 CLI 两条路径上全部执行；拒绝只返回 5.6 已定义的错误码，不发明新码。 |
+| 归一化 `normalize`：规范 JSON、`payload_hash`、`occurred_at` / `received_at` | 4.11、5.5 | `received_at` 只取一次，`occurred_at` 缺省等于它；两者都交给账本原样落库，入口不改写。 |
+| 超限载荷归档 `archive_oversize`：规范 JSON 超过 16 KiB 时写 `state/events/oversize/<sha256>.json`，账本只留 `payload_hash` 与 `payload = None` | 5.5、9.1 | P0 必须实现写盘与同 hash 复用，否则 socket/CLI 的大载荷路径无法落库；归档失败按 `unavailable` 拒绝，且发生在写账本之前。 |
+| 去重 `dedup_lookup` / `dedup_remember`：键 `(source, type, task_id, payload_hash)`，TTL 300 秒、容量 1024 | 5.3 | 只对 socket 与 CLI 的外部重投生效；命中返回首次 `ExternalEvent`，不写账本、不唤醒、不写审计。 |
+| `submit` 与有界队列 `event_queue`：容量 256、单消费者 `ingest`、外部来源 `put_nowait` 满即回 `unavailable` | 5.4、8.1 | 保证落库顺序等于入队顺序；账本慢时队列变满是有意设计，入口不绕开账本写临时存储。 |
+| 账本落库：调 `append_event` 写 `external_events`，`seq` 与 `event_id = evt-{seq}` 由账本分配 | 5.2、8.1 | 事件必须先提交成功才允许唤醒；入口不自行编号、不建自己的事件表。 |
+| 唤醒 `wake`：落库后同步调装配层注入的 `on_event`，失败只记日志与审计 `wake_result` | 7.5 | 唤醒是通知不是消费；失败不回滚、不重投，订阅方按 `since_seq` 补取。 |
+| 审计 `event.ingest` / `event.rejected`：成功一条覆盖接收、归一化、落库、唤醒四段；拒绝一条带 `args.stage` | 10 | 看板与审计按用户口径整体属 P0；去重命中不写审计，只记应用日志。 |
+| 事件状态机与硬约束：`received → validated → deduped / normalized → persisted → woken / wake_failed`，失败进 `rejected` | 5.8 | 先提交后唤醒、入口不产生 `seq` / `event_id`、`received_at` 只写一次等约束在 P0 全部成立。 |
+| 启动装配与关闭 `bootstrap` / `close`：校验配置、注入 wake 回调、起 `ingest` 工作线程、最后绑 socket；关闭停 accept、排空队列不超过 `shutdown_drain_s`、未处理请求回 `unavailable` | 5.7、9.2、6.2 | 启动失败按相反顺序回滚，不静默降级；正常关闭删除 socket 文件，不留半条已入队请求。P0 只起 `ingest`，两个触发线程留给 P1。 |
+| 身份与权限：只接受同 uid 连接、`meta.actor` 与 `trace_id` 由入口生成、不向 Agent 暴露 `event.ingest` 工具 | 6.1 | `source` 不可信，白名单只代表配置接受；真正的身份边界是 socket 的 uid 与文件权限。 |
+| 承载上限：帧 64 KiB、载荷 16 KiB、来源 64 B、并发连接 8、队列 256、去重 1024 | 5.5 | P0 按 5.5 的表逐项执行，超限行为（拒绝、归档、淘汰）不因 P1 缺失而改变；定时器与监视的条目上限、`interval_s` / `debounce_ms` 校验一并留给 P1。 |
+| 错误映射与回执：四个来源共用的错误码集合；socket 一行 JSON 回执、CLI 退出码 | 5.6 | `conflict` 在入口没有触发点，`wake` 没有错误通道；回执只表示已落库，不表示订阅方已消费。 |
+| 重启语义：已落库事件不丢、订阅方按 `since_seq` 补取；未入队请求与去重窗口随进程消失 | 5.1、5.7 | P0 明确不做队列重放；这是可接受的降级，不依赖任何 P1 能力。 |
+
+只实现 P0 时本模块仍是一个完整可用的外部事件入口：socket 与 CLI 两条投递路径、校验、归一化（含超过 16 KiB 的归档写盘）、去重、账本落库、`wake` 与审计都在，配置 `[events].enabled = true` 且 `timers = ()`、`watches = ()` 时可正常启动，`enabled = false` 时只不建 socket、不启线程而事件读取仍走账本，`event.inbox` 的长轮询由 MCP 侧按 `on_event` 唤醒，账本与看板读取不受影响。定时器与文件监视两个来源不存在，`[events].timers` / `watches` 非空时按 5.7「要么完整可用、要么不启动」直接拒绝启动，不静默忽略，也不降级成别的来源。崩溃残留的 socket 文件不会自动清理，需要人工删除；正常关闭仍会 `unlink`，第二个 hub 仍会因 `bind` 失败而拒绝启动。去重表与队列都在内存，重启后为空；已落库事件不丢，订阅方按 `since_seq` 补取。备份、恢复、schema 迁移、账本保留期清理与超限归档清理都不在本模块的 P0：备份恢复与迁移归任务账本（账本的 5.8 / 5.9），保留期清理由 `task_ledger.maintain` 负责；归档清理是 P1 的本模块维护任务，P0 只写不删。
+
+P0 跨模块依赖：`task_ledger.task`（`task_id` 非空时查任务存在性，见 5.2）、`task_ledger.append_event`（落库并分配 `seq` / `event_id`）、`mcp_tool_surface.on_event`（经装配层 `set_wake_callback` 注入为 `wake` 回调）、`audit_log.emit`（`event.ingest` / `event.rejected`）。不依赖注册表、调度器、ACP 与看板；`domain` / `errors` 只取类型与错误码，不算接口。
+
+P0 为 P1 预留的边界：`IngestRequest.transport` 的 `timer` / `fs` 取值、`EventConfig.timers` / `watches` / `watch_poll_s` 字段与 `TimerSpec` / `TimerState` / `WatchSpec` / `WatchState` 类型都已在第 4 节定义，P0 只是不装载非空值、不启动两个触发线程。`submit` 已按来源分两条背压路径（5.4），P0 只实现外部 `put_nowait` 分支，内部 `put(timeout=1s)` 循环由 P1 填，签名不变。`bootstrap` / `close` 的线程清单（5.7、9.2）按「触发线程可为零」设计，P1 只增加 `timer_loop` / `watch_loop` 的启停，不改队列、账本与 `wake` 接口。socket 残留探测挂在 `bind` 之前（5.7），P1 在此处插入 `stat` 与 200 ms `connect` 判断，不改 `bind` 之后的启动顺序。错误码集合（5.6）与审计的 `transport` / `direction = internal` 字段（10）已含 P1 需要的取值，P1 不新增错误码。
+
+### 1.2 P1 部分：非核心功能
+
+| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
+| --- | --- | --- |
+| 定时器来源：`timer_loop` / `timer_heap`、`TimerSpec` / `TimerState`，固定频率、`missed` 合并、启动不补发、`interval_s` 1..86400、最多 32 个 | 7.3、4.6、4.7、8.3 | 只在需要周期性触发时才用到，外部系统可用 cron 或 webhook 经 socket/CLI 投递同一事件；P0 下 `[events].timers` 必须为空元组，非空按 5.7 拒绝启动，`timer_loop` 与堆都不存在。 |
+| 文件监视来源：`watch_loop` / `watch_state`、`WatchSpec` / `WatchState`，1 秒轮询、`debounce_ms` 去抖、大于 1 MiB 不读内容、首轮只建基线 | 7.4、4.8、4.9、8.4 | 只在需要把本机文件变化变成事件时用到，P0 可由脚本用 CLI 投递；P0 下 `[events].watches` 必须为空，非空拒绝启动，不启线程、不留监视状态。 |
+| 内部来源的阻塞背压：`put(timeout=1s)` 循环直到入队或关闭 | 5.4、8.3、8.4 | P0 只有外部来源，统一 `put_nowait` 加满即回 `unavailable`；没有「丢了补不回来」的内部触发，就不需要阻塞分支。 |
+| 崩溃残留 socket 的探测与自动清理：`bind` 前 `stat` 加 200 ms `connect` 区分活 socket 与崩溃残留 | 5.7、9.2 | P0 只保证正常关闭 `unlink` 与 `bind` 失败拒绝启动（单实例安全边界仍成立），崩溃残留需人工删除；「下次启动自动清理」是 P1 的承诺。 |
+| 超限载荷归档目录的清理 | 5.5、5.2、13.1 | P1 由本模块的维护任务按 `[events].archive_retention_days` 与容量双阈值清理；P0 的归档只增不减，需人工清理，但落库与订阅方按 `payload_hash` 取回原文的能力不受影响。 |
+| 去重表跨重启持久化 | 5.3、13.2 | 13.2 未决；P0 用内存表，重启窗口内重投会多出一行，订阅方需容忍内容重复；P1 才考虑账本唯一键方案。 |
+| 配置热重载（`timers` / `watches` / `sources`） | 2、5.1、13.2 | 13.2 未决且当前倾向不做；P0 启动读一次、运行期只读，改监视项或来源白名单要重启 hub。 |
+| 多实例发现、批量帧与唤醒公平性 | 5.8、13.2 | 均为 13.2 未决；P0 用 `--socket` 手工指定实例、一连接一帧、挂起项先到先得，不影响 socket/CLI 投递与 `wake` 的正确性。 |
+| 保留期清理、备份恢复与 schema 迁移（归属任务账本） | 5.2 | 事件入口只追加 `external_events`，这些能力由 `task_ledger.maintain` 与账本的 5.8 / 5.9 负责，在账本文档里归 P1；本模块不提供实现，也不引入独立的备份或迁移路径。 |
 
 ## 2. 依赖与调用方向
 
@@ -1159,7 +1202,8 @@ flowchart TD
 - **只开 Unix socket，不开 TCP（2026-12-13）**：路径默认 `state/run/events.sock`，文件 `0600`、目录 `0700`，只接受与 hub 同 uid 的连接；一连接一帧，单行上限 64 KiB。理由：符合「零端口」与「只在本机投递」的边界，文件权限加 `SO_PEERCRED` 足够挡住其它用户；代价是不能跨机器投递，跨机器场景由调用方先落到本机再用 CLI/socket。
 - **CLI 用 socket 发现 hub，不读 pid 文件（2026-12-13）**：路径优先级 `--socket` > `ALPACA_AGENT_HUB_EVENT_SOCKET` > 配置 > 默认；连接 1 秒、总等待 `--timeout`（默认 5 秒）；退出码 0/2/3/4/5/6 分别对应成功、本地参数错、hub 不可达、hub 拒绝、超时、内部错。理由：能连上就是活着，pid 文件会留下陈旧值；代价是每次投递多一次 `connect`，但这是本机调用，成本可忽略。
 - **来源白名单由配置定义（2026-12-13）**：默认 `gitea` / `ci` / `timer` / `fs` / `cli` / `external`；不在名单返回 `denied`，空名单表示全部拒绝。理由：入口不是认证系统，但需要一条「只接受配置过的来源」的最低防线；代价是新增来源要改配置并重启。
-- **载荷超 16 KiB 只留 hash 并落盘（2026-12-13）**：先写 `state/events/oversize/<sha256>.json`，再以 `payload = None` 落库；归档内容寻址、同 hash 复用，写失败按 `unavailable` 拒绝。理由：top_design 9 要求留档但不能把大载荷塞进账本行；内容寻址让订阅方按 `payload_hash` 就能找回原文。代价是归档目录需要额外清理策略（见 13.2）。
+- **载荷超 16 KiB 只留 hash 并落盘（2026-12-13）**：先写 `state/events/oversize/<sha256>.json`，再以 `payload = None` 落库；归档内容寻址、同 hash 复用，写失败按 `unavailable` 拒绝。理由：top_design 9 要求留档但不能把大载荷塞进账本行；内容寻址让订阅方按 `payload_hash` 就能找回原文。代价是归档目录需要额外清理策略。
+- **归档清理归本模块的 P1 维护任务（2026-12-13）**：P0 只写不删；P1 增加 `cleanup_archive`，按 `[events].archive_retention_days`（默认 30 天）与目录容量双阈值删除最旧的归档文件，先删文件、再确认账本里对应的 `payload_hash` 已过期或已不可达，避免订阅方按 hash 找不到原文。理由：归档与 `external_events` 的生命周期不同步，交给账本 `maintain` 会让两个模块互相依赖；放在事件入口内，写与删由同一个配置控制。代价是 P1 之前容量靠运维。
 - **`ExternalEvent` 增加 `received_at`（2026-12-13）**：入口收到时间与源头 `occurred_at` 分开，二者都落库；`occurred_at` 缺省等于 `received_at`。理由：补发/延迟投递需要区分「什么时候发生」与「什么时候收到」；代价是账本要加一列、`append_event` 加一个参数（见 12.4）。
 - **`task_id` 非空就必须存在（2026-12-13）**：入口先查账本，不存在返回 `not_found`，不静默清空。理由：账本外键与 `event.inbox(task_id=...)` 的语义都要求任务存在；静默改字段会让订阅方按任务过滤时对不上。代价是「任务还没建就来的事件」会被拒，调用方应把这类事件当全局事件投（`task_id` 留空）。
 - **去重用内存表，不用 `since_seq`（2026-12-13）**：键为 `(source, type, task_id, payload_hash)`，TTL 300 秒、容量 1024，只对外部推送生效。理由：`since_seq` 只能让订阅方少读，不能阻止账本多出一行；去重必须在落库前做。代价是重启后窗口丢失，重投会多一行；订阅方需要容忍内容重复（见 13.2）。
@@ -1176,7 +1220,6 @@ flowchart TD
 ### 13.2 仍未决
 
 - **去重表是否落库**：当前内存 + 300 秒，重启丢窗口，重投会多一行。选项是给账本加 `(source, type, task_id, payload_hash)` 的短时唯一键，代价是每次投递多一次读、且要处理过期清理。当前倾向上卷前先用内存，真实出现「重启后重复事件造成误判」再升级。
-- **归档目录的清理**：`state/events/oversize/` 目前只增不减。选项是入口启动时按 30 天清理、交给账本 `maintain`、或单独 CLI；当前倾向跟随账本 `external_events` 的保留期，但两者生命周期不同步，需要先定「归档文件是否可以比事件先删」。
 - **文件监视失败的那次变化**：`last_emitted` 在提交前更新，`submit` 失败或账本拒绝时这次变化可能永久丢失。选项是失败时回滚 `last_emitted` 让下次重发，代价是可能重复发；当前倾向保持「至少不重复」，把文件监视定位为提示而非权威。
 - **配置热重载**：定时器、监视项、来源白名单目前都要重启。选项是监听配置文件/加管理命令；当前倾向不做，避免运行中换来源造成审计口径漂移。
 - **多实例与自定义 socket**：同一状态目录只允许一个 hub；不同状态目录可以各跑一个，但 CLI 默认只找当前配置的那个。是否需要显式的实例名/注册表来发现多个 hub？当前倾向用 `--socket` 手工指定，不做自动发现。

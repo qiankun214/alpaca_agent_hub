@@ -16,7 +16,7 @@
 - **模板新建**：输入 lead 点名的 `TemplateName` 与 `TaskSpec`，输出新 worker 的一次完整派发。它用 `asyncio.to_thread` 调进程管理 `spawn`（同步阻塞到 `Popen` 与 `register` 都完成、返回 `ProcessInfo(state=ready)`），再取 `channel`、建会话、占用、派发；没有「等注册」轮询。失败时停掉半成品进程，不留下无人认领的 worker。
 - **轮次收尾**：输入 ACP 客户端回调的 `RoundOutcome`，输出「继续等结果」「催办」「判失败并释放」三种动作之一。任务是否完成只以 `task.complete` 为准，轮次结束本身不改变任务状态。
 - **权限超时交接**：输入 ACP 客户端回调的 `QuestionId`，输出「任务置 `blocked`、占用保留、经 ACP 投递 `awaiting_decision`」；它不裁决权限，只承担超时后的任务侧收尾。
-- **终态通知**：输入进入终态的任务号，最终得到一次 `LeadDelivery`。`done` 时用账本 `result` 读结果组 `LeadNotice(task_done)`，`failed` / `cancelled` 同理带原因；统一调 ACP 客户端 `notify_lead`，由它决定推送还是收件箱。通知发完后调 MCP 工具面 `wake_task`，让 `task.wait` 的等待者醒。
+- **终态通知**：输入进入终态的任务号，最终得到一次 `LeadDelivery`。`done` 时用账本 `result` 读结果组 `LeadNotice(task_done)`，`failed` / `cancelled` 同理带原因；统一调 ACP 客户端 `notify_lead`——P0 由 ACP 写 lead 收件箱，P1 托管 lead 且会话空闲时才推送。通知发完后调 MCP 工具面 `wake_task`，让 `task.wait` 的等待者醒。
 - **撤回**：输入 `TaskId` 与 `reason`，输出 `Ack`。它按任务当前状态分别处理队列项、轮次、占用与定时器，任务置 `cancelled` 后不再参与调度。
 - **释放**：输入 `AgentId`，输出一次幂等的占用释放与任务处置。它同时是进程管理 `on_exit` 的接收端和 `task.complete` 之后的释放入口；按账本状态决定「只释放」「判失败」「回队列」还是「取消」。
 - **计时**：输入截止时间、轮次开始时间、宽限期与重试退避，输出一次到点动作。截止时间、轮次超时、宽限、`blocked` 存活期、派发退避共用一套定时器。
@@ -34,6 +34,48 @@
 - **不写业务审计正文**：只在成功改变调度状态后投递一条 `layer = sched` 的摘要，失败由调用方按自己的层记录；任务目标、验收标准、prompt 正文不进调度审计。
 
 硬约束：**调度器只做调度决策，不重判账本状态机；任何一次占用都必须有配对的释放，任何一次 `running` 都必须至少有一个能把它带出 `running` 的定时器或回调。**
+
+### 1.1 P0 部分：核心闭环
+
+分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+
+| 能力 / 机制 | 对应章节或接口 | P0 说明 |
+| --- | --- | --- |
+| `submit` 接单入队 | 7.1、8.1 | lead 经 `task.assign` 建任务后的唯一入队入口：校验 `state = queued`、`deadline`、`worker`、队列容量与 brief 长度，写 `QueueEntry`、arm `DEADLINE`、排一次不等待结果的 `dispatch`；按 `task_id` 幂等。没有它，账本里的 `queued` 任务永远进不了调度索引。 |
+| `dispatch`：在册目标与模板新建两条派发路径 | 7.2、8.2、8.3、9.1 | 在册目标四项校验后按 `occupy → channel → ensure_session → prompt → transition(running)` 下发（8.2）；模板目标先 `page(AgentQuery(template = name))` 复用同模板空闲实例，无空闲才 `spawn（阻塞到 ready 且已 register）→ channel → ensure_session → occupy → prompt`（8.3）。同一接口两条路径都要实现：它是「lead 派活 → worker 执行」的唯一通道，去掉即闭环断点；`max_spawn_per_template = 1` 串行 spawn、实例数受全局进程上限约束（4.4、5.5），多实例复用是 P0 的派发形态而非增强项。它同时是 7.2 备注里的修复入口（队列丢失、重启后手工重试）。 |
+| `on_round_finished` | 7.3、8.4、9.2 | 轮次结束的收尾判定：`end_turn` 保持 `running` 并 arm `ROUND_GRACE`；`cancelled`、限额、`error` 判 `failed` 并通知；按 `round_id` 幂等，迟到回调丢弃。没有它，进入 `running` 的任务只能等超时。 |
+| `track_question` 与问题镜像 | 7.7、4.8、5.2 | `question_id → QuestionWatch` 的进程内镜像，是 `on_permission_timeout` 反查任务号的唯一来源，属 7.4 的前置，不能拆到 P1。 |
+| `on_permission_timeout` | 7.4、8.5 | 权限超时把任务置 `blocked`、保留占用、投递 `awaiting_decision`、arm `BLOCKED_TTL`；缺它则权限超时后任务卡在 `running`，与 5.3「不允许卡在 `running`」直接冲突。 |
+| `cancel` | 7.5、8.6 | lead 撤回的唯一入口；按 `queued`、`running`、`blocked` 分别清队列项、轮次、问题镜像、占用与全部定时器。 |
+| `release_agent`：`task.complete` 之后的释放与进程退出 `on_exit` | 7.6、8.7、9.2 | `done` 分支先 `result` 读结果、组 `LeadNotice(task_done)` 投递，再 `wake_task`，最后 `release` 并清定时器（8.7）；没有它 `task.wait` 永不返回、worker 无法复用，闭环断在最后一步。进程退出时按账本状态判 `running → failed`、`blocked → queued`（未过截止且 `attempts < max_attempts`）或 `blocked → cancelled`，`blocked → queued` 是 5.3 `BLOCKED` 相位的唯一出口。两种场景共用一个幂等入口，所以整条分支都属 P0。 |
+| 队列 `queue_index`、在飞表与轮次观察 | 5.2、4.5、4.6、4.7 | 桶内按 `(deadline, task_id)` 排序的 `claim`、`put`、`remove`；`inflight_table` 防同一任务重复派发，`agent_reserve` 防同一 worker 并发，`round_watch` 承载超时、宽限与去重。 |
+| 调度相位与硬约束 | 5.3 | `QUEUED → ADMITTED → OCCUPIED / SESSION_READY → PROMPTED → RUNNING → AWAITING_RESULT / BLOCKED` 的相位表；「`occupy` 成功后的失败必 `release`」「一 worker 一任务」「不卡在 `running`」都在这一节，补偿定位依赖它。 |
+| 定时器与到期路由 | 4.9、5.2、9.2 | 单线程 + 堆 + 代次的 `timer_service`、按 kind 路由的 `on_timer`、统一到期出口 `expire_task`；`DEADLINE`、`ROUND_TIMEOUT`、`ROUND_GRACE`、`BLOCKED_TTL` 四类到期动作全部生效。`DISPATCH_BACKOFF` 作为队列唤醒机制归 P0（7.6 释放后 arm 0 秒），作为失败退避策略归 1.2。 |
+| 派发失败补偿 `compensate_dispatch` | 9.1、4.11 | P0 保留「按 `DispatchRecord.phase` 决定回滚深度、不留半占用、任务回 `queued`、不可重试时通知」；只回滚与回队，不做自动退避重排（归 1.2）。 |
+| 终态通知与唤醒 | 4.10、8.5、8.7 | `LeadNotice` 四种 kind 与 `state`、`summary`、`reason`、`refs` 口径；固定「先迁移 → 再提交投递 → 再 `wake_task` → 最后释放」；只有 `done`、`failed`、`cancelled` 迁移后唤醒，`blocked` 不唤醒（13.1）。 |
+| 配额、边界与错误映射 | 5.5、5.6 | `queue_capacity`、`max_inflight_dispatch`、`max_question_watches`、`brief_max_b`、`notice_body_max_b`、`cause_max_b`、`max_attempts` 及其超限行为；错误码只取 top_design 8 的七种，`dispatch` 三种 status 与错误码的关系在 5.6。`max_dispatch_tries` 与退避时长归 1.2。 |
+| 时间与标识口径 | 5.4、4.12 | 截止时间用墙钟、定时器用单调时钟；排序键 `(deadline, task_id)`；`round_id`、`TimerToken`、`message_id` 只在进程内有效，跨重启靠 `question_id`、`round_id` 与账本状态判断。恢复顺序与重试计数归 1.2。 |
+| 调用方、线程纪律与锁顺序 | 6.1、6.2 | 调度只有一个事件循环线程、定时器线程只报到期、回调同步短处理、跨线程先 `call_soon_threadsafe`、`sched_lock` 与 `timer_service.cv` 是唯一允许的嵌套顺序；违反即与账本、注册表的线程约束冲突。 |
+| 调度审计 | 10 | `layer = sched` 的九种 kind（`reconcile` 独有的 `sched.fail`、`sched.requeue`、`sched.cancel` 记录除外）、成功才写、一条动作一条、不含正文；审计按统一口径整体属 P0。 |
+| 内存形态、启动与关闭 | 5.1、5.7 | 队列、在飞、轮次、问题镜像、定时器全在内存，不落盘、不写文件；启动建空表并起定时器线程，关闭停表、等在飞最多 `shutdown_drain_s`、按 9.1 回滚在飞派发、不主动改 `running` 与 `blocked`。P0 启动不调 `reconcile`，见 1.2。 |
+
+只实现 P0 时本模块的形态：入队 → 派发（在册与模板新建）→ 轮次收尾与权限超时交接 → 终态通知与唤醒 → 释放这条闭环完整，四类定时器到期动作、5.3 的相位与硬约束、10 的调度审计都不变。队列只有 `submit` 与 7.2 的显式 `dispatch` 两个创建来源：启动时不调 `reconcile`、不读 `task_ledger.unfinished()`，内存表全空。重启后账本里未完成的任务保持原状——`queued` 没有队列项、`running` 与 `blocked` 无人收尾——由 lead 或运维用 7.2 显式 `dispatch` 补建条目重派、用 7.5 `cancel` 撤回，hub 不自动收敛。派发失败一律回滚到 `queued` 并（不可重试时）通知，不 arm 退避、不做自动重排，`max_dispatch_tries` 与 `dispatch_exhausted` 不会出现。其余配额（`queue_capacity`、`max_inflight_dispatch`、`max_attempts`、`max_question_watches`）不变，`blocked → queued` 仍由 7.6 的进程退出分支驱动。
+
+P0 跨模块依赖：`task_ledger.task/events/transition/result`、`registry.get/page/occupy/release`、`acp_client.ensure_session/prompt/cancel/close/notify_lead`、`process_manager.spawn/stop/channel`、`mcp_tool_surface.wake_task`、`audit_log.emit`。其中 `acp_client.close` 只出现在 8.3 第 26 步的模板占用失败回滚，`registry.page` 只用于同模板空闲实例复用（7.2、8.3），两者都是 P0 路径必需。`task_ledger.unfinished` 不在 P0 依赖内，它只被 `reconcile` 调用（见 1.2）；调度器也不调 `task_ledger.create_task` 与 `attach_result`，任务由 MCP 工具面建、结果由 worker 交（见 1「不负责」）。
+
+P0 为 P1 预留的边界：`QueueEntry` 的 `dispatch_tries`、`next_attempt_at`、`last_error`（4.5）在 P0 就填好，P0 只把 `next_attempt_at` 用于 7.6 的 0 秒唤醒，P1 用它做退避最早再试时间。`TimerKind.DISPATCH_BACKOFF`（4.9）在 P0 只用「0 秒唤醒」这一种用法，P1 用同一 kind 装指数退避，枚举不增项。`SchedulerConfig` 的 `max_dispatch_tries`、`backoff_base_s`、`backoff_max_s`（4.4）在 P0 读出但不生效，P1 直接接管，配置键不变。`DispatchFailure.retryable`（4.11）在 P0 只决定「失败后是否通知」，P1 用它决定「是否重排」，字段不增不改。`DispatchOutcome.reason`（4.2）的取值集合不变，P0 会出现 `busy`、`offline`、`not_registered`、`capability`、`inflight`、`terminal`，`backoff` 留给 P1。`task_ledger.unfinished()`（2、5.7、9.3）与 `reconcile(tuple[Task, ...])`（3 函数清单）的签名在 P0 就定好，P1 接上时不改账本接口。10 的 `sched.fail`、`sched.requeue`、`sched.cancel` 三种 kind 与 `cause = hub_restarted` 口径保留给恢复动作。5.7 的启动顺序在 P0 简化为「建空表即开放 `submit` 与 `dispatch`」，P1 只在这条序列里插入 `reconcile` 一步，装配层调用不变。
+
+### 1.2 P1 部分：非核心功能
+
+| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
+| --- | --- | --- |
+| `reconcile`：启动重建与 `unfinished()` 恢复 | 9.3、5.7、5.1、5.4 | 只在进程重启后跑一次，正常一次运行用不到；P0 下启动只建空表并直接开放 `submit` 与 `dispatch`，账本里 `queued` 虽仍是 `queued` 但没有队列项，`running` 与 `blocked` 也没有人收尾，全部由 lead 经 7.2 显式 `dispatch` 或 7.5 `cancel` 人工收敛。 |
+| 重启后的重试计数与队列账本一致性修复 | 5.4、5.2、13.1 | `dispatch_tries` 与 `next_attempt_at` 不持久化、重启归零，以及「账本 `queued` 无条目」的一致性修复都只在 `reconcile` 里做；P0 让不一致继续存在，只保证 `dispatch` 的 `claim` 落空时按 8.2 第 3 步从账本补建条目再派发。 |
+| 派发失败的自动重试与指数退避 | 9.1、5.5、4.4、13.1 | `DISPATCH_BACKOFF` 指数退避（`backoff_base_s` 到 `backoff_max_s`）、`dispatch_tries` 计数、到 `max_dispatch_tries` 判 `failed(dispatch_exhausted)`；P0 只保证失败后不留半占用、任务回 `queued` 一次，不自动重排——按 9.1 口径可重试失败不通知 lead，所以在 P0 下这类任务要等 lead 重新 `task.assign` 或运维显式 `dispatch`。 |
+| 重试耗尽的通知分支 | 5.5、4.10 | `dispatch_exhausted` 的 `notify_lead(task_failed)` 与 `wake_task`；P0 没有自动重试，就没有「重试耗尽」这条终态路径，也不会产生这条通知。 |
+| `blocked` 任务的重启重排 | 5.7、9.3、4.5 | 恢复时把 `blocked` 按截止与 `attempts` 重新入队依赖 `unfinished()` 与 `resume_from_blocked` 标记；P0 下 `blocked` 只能由 7.4 的 `BLOCKED_TTL` 到期转 `cancelled`，或由 lead 7.5 撤回，不存在「重启后自动回队」。P0 只保证进程退出当场的那一次 `blocked → queued`（7.6），P1 才保证跨重启的重新入队。 |
+| 关闭后重启的自动收尾 | 5.7 关闭、9.3 | 5.7 的关闭刻意不主动把 `running` 改成 `failed`、不把 `blocked` 改成 `queued`，把收尾留给下一次启动的 `reconcile`；P0 下这些任务重启后保持原状，需人工处置。P0 只保证「退出得快且不写多余状态」，P1 才保证重启后自动对齐账本。 |
+| 恢复动作的审计与 `cause = hub_restarted` | 10、9.3 | `reconcile` 写的 `sched.fail`、`sched.requeue`、`sched.cancel`（`cause = hub_restarted`）只在恢复时出现；P0 不产生这类记录，人工处置留下的记录走 7.5 与 7.6 的正常 kind。 |
 
 ## 2. 依赖与调用方向
 
@@ -285,7 +327,7 @@ flowchart TB
 | `release_agent` | 按账本状态释放占用或改判任务 | `AgentId`、`RequestMeta` | 无 |
 | `on_timer` | 按 `TimerKind` 路由到期动作，校验代次 | `TimerEntry` | 无 |
 | `expire_task` | 截止时间到期的统一出口 | `TaskId` | 状态迁移 |
-| `notify_lead` | 组装 `LeadNotice` 并调 ACP 客户端投递 | `TaskId`、`LeadNotice.kind`、`state`、`summary`、`reason`、`refs`、`RequestMeta` | `LeadDelivery` |
+| `notify_lead` | 组装 `LeadNotice` 并调 ACP 客户端投递（P0 收件箱，P1 才推送） | `TaskId`、`LeadNotice.kind`、`state`、`summary`、`reason`、`refs`、`RequestMeta` | `LeadDelivery` |
 | `wake_task` | 终态迁移后唤醒 `task.wait` 等待者 | `TaskId`、`TaskView` | 无（工具面内部回调） |
 | `reconcile` | 启动时按账本未完成任务重建内存 | `tuple[Task, ...]` | 重建结果 |
 | `queue_index` | 按 lead 点名目标分桶的队列 | `QueueEntry` | 队首 / 移除结果 |
@@ -614,7 +656,7 @@ flowchart TB
 
 1. 装配层先打开账本与注册表，注册表为空、模板目录已装载；
 2. 调度器读配置，建空表，启动 `timer_service` 线程；
-3. 调 `ledger.unfinished()`，得到 `queued` / `running` / `blocked` 三类任务；
+3. 调 `task_ledger.unfinished()`，得到 `queued` / `running` / `blocked` 三类任务；
 4. 对每个任务按 9.3 处理，全部处理完才允许新的 `submit` / `dispatch`。
 
 **重启恢复**：

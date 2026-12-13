@@ -30,6 +30,46 @@
 
 本组件守住的硬约束：**一条记录只要被 `emit` 接收（拿到 `seq` 并进入队列），就必须在 `fsync` 成功或进入兜底文件之后才算完成；任何情况下都不丢弃、不静默降级、不改写已落盘的行。**
 
+### 1.1 P0 部分：核心闭环
+
+分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+
+| 能力 / 机制 | 对应章节或接口 | P0 说明 |
+| --- | --- | --- |
+| `emit` 接收、校验、脱敏、取号并入队 | 7.1、4.2、5.7、8.1、9.1 | 生产者在成功改变状态后投递；返回 `None` 只代表入队，落盘保证看 `flush`；`validate_record` / `redact` / `shrink_args` / `next_seq` 都在这条路径上；`seq` / `prev_hash` / `hash` / `args_hash` 由审计覆盖，重复投递不去重。 |
+| `flush` 屏障落盘 | 7.2、4.6、8.2、9.5 | 测试断言、关闭流程与备份脚本拷走状态目录前调用；`Ack(ok)` 表示屏障之前的行已 `fsync` 到主卷，或已进兜底并 `fsync`；超时返回 `unavailable` 且 `details.reason = flush_timeout`，记录仍在队列或兜底里，不丢。 |
+| `last_hash` 链尾读取 | 7.3、4.5、8.3、8.4、8.6 | 写线程给每批首行接链、测试断言链是否前进；返回逻辑链尾（可能已在兜底里），不能用它判断最后一行是否落盘；空目录返回 `GENESIS`。 |
+| `write_batch` 批量规范化、接链、追加与 `fsync` | 7.4、4.3、4.4、5.3、8.4、9.2 | 一批一次 `fsync`；失败先 `ftruncate` 回 `committed_offset` 重试一次，仍失败整批进兜底；同一批不跨卷、不拆行；`drain_loop` 是唯一调用方。 |
+| `replay_spool` 兜底补写 | 7.5、4.11、5.9、8.6 | 降级期间新记录继续进兜底，写线程周期性补写，启动时 `open_state` 先补写 `spool/` 再服务；补写成功才删兜底文件，首行链头对不上则停止并报 `unavailable`。P0 的补写覆盖 `spool/`；`spill_path` 的导入属 P1（见 1.2）。 |
+| `query` 只读检索 | 7.6、4.7、4.8、5.1、8.5 | `alpaca_agent_hub audit` 按 `ts` / `task_id` / `layer` / `actor` / `kind` 过滤，经 `scan_volumes` 排卷、`format_output` 输出 `text` / `jsonl`；损坏行计 `bad_lines` 且退出码 1；只读、不拿写锁、不判链、不读 `tombstone`。 |
+| 哈希链与规范化序列化 | 5.3、5.4、5.10、8.4、13.1 | 键排序、无空白、UTF-8；`hash = sha256(prev_hash + 换行 + canonical(body))`；卷首接上卷末哈希、首卷用 `GENESIS`；链在单条写线程内按批推进，`ts` 不参与排序、顺序由 `seq` 决定。 |
+| 脱敏与单行 8 KiB 预算 | 5.3、5.7、8.1 | 字段级与文本正则脱敏、键名保留；默认 `payload = "hash"`，正文只留哈希与长度；`args` 超限由 `shrink_args` 收缩、不拒绝整条记录，只有不可收缩字段超配额才 `invalid_argument`。 |
+| 背压：有界队列 8192，满则阻塞 | 4.1、4.5、5.5、9.1、13.1 | `emit` 不超时、不丢弃；`backpressure_since` 与阻塞生产者数由 `publish_status` 写进 `status.json`；关闭时被唤醒并抛 `unavailable`，不会把记录塞进已关闭的队列。 |
+| 按日卷 | 5.2、5.6、8.4 | 卷名 `audit-YYYYMMDD.jsonl`，日期取 UTC；跨日后的下一批换当日卷、卷首接上卷末哈希。P0 只保证一天一卷，不做 64 MiB 提前轮转，也不会出现同日 `-NN` 续卷（见 1.2）。 |
+| `status.json` 运行状态发布 | 4.12、8.4、8.6、9.2、6.1 | 先写 `status.json.tmp` 再 `rename`；看板只读它取 `mode`、`backpressure`、`queue_depth`、`spool_files`、`last_durable_seq` 等，P0 保证背压与降级对看板可见。 |
+| 写盘失败兜底与「不丢事件」 | 1、5.8、8.6、9.2、13.1 | 主卷失败先截断重试，再整批进 `spool/` 并 `fsync`；兜底非空时新记录只进兜底，避免补写插到已写行前面；每个兜底文件都按整行校验，末尾半行丢弃，文件本身不自动删。 |
+| 兜底也不可写时的 stderr 溢写 | 4.1、4.5、9.2 | 主卷与 `spool/` 都失败时逐行写带 `AUDIT-SPILL ` 前缀的 stderr、`spilled_lines` 递增并置 `status = fatal`，不假装已落盘；`spill_path` 的导入属 P1（见 1.2）。 |
+| 启动尾部检查与 `seq` 恢复 | 5.4、5.5、5.9、9.3、13.1 | 只查末卷尾部 64 KiB：半行 `ftruncate` 到最后一个完整行，完整但哈希或 `seq` 不连续则拒绝启动；`tombstones.jsonl` 不存在按空处理（P0 不产生它），存在则按 5.9 校验；`last_seq` 取主卷末行、兜底最大号与 `tombstone.last_seq` 的最大值 +1，已进主卷或兜底的号不回收。 |
+| 关闭顺序 | 5.9、9.5 | 置 `closing` 拒绝新 `emit`、投 `close` 屏障、最后一批落盘或整批进兜底、尝试一次补写、发布最终 `status.json`、释放 `writer.lock` 并 `join` 写线程；超时不再等待，由下次启动的尾部检查接住。 |
+| 单写者与权限边界 | 5.1、5.2、6.1、6.2 | 目录 `0700`、文件 `0600`、`writer.lock` 排他锁，第二个 hub 返回 `conflict`；不开放 MCP 或 HTTP 读取入口，Agent 拿不到审计内容；CLI 只读、不拿写锁。 |
+| 记录契约与错误映射 | 5.8、10、12.1 | 字段沿用 `AuditRecord` 不增删；成功才写、失败由调用方自己记；正文默认不进审计，路径、命令与 `diff` 摘要保留；错误码只取 `invalid_argument` / `not_found` / `conflict` / `unavailable` / `denied` / `internal`。 |
+
+只实现 P0 时本模块的形态：审计是「运行期与重启后都能继续接链的只追加日志」——六个接口齐备，按 UTC 日分卷，主卷失败进 `spool/` 并在进程内与启动时补写，兜底也失败时写 `AUDIT-SPILL` 到 stderr 并置 `fatal`，背压与降级经 `status.json` 对看板可见，命令行可用 `alpaca_agent_hub audit` 检索。不存在 `audit verify`、按大小轮转、保留期清理与 `tombstone`、`payload = "full"`、`spill_path` 导入；目录只增不减，容量由运维人工控制；单卷不再保证 64 MiB 上限，同一天只有 `audit-YYYYMMDD.jsonl` 一卷。链完整性仍由写入时接链与启动尾部检查守住，但 P0 不提供定位删改断点的工具。
+
+P0 跨模块依赖：审计不反向调用任何业务模块；业务部件对审计是单向投递（成功改变状态后调 `emit`）。P0 只依赖 `domain.AuditRecord` / `domain.Ack` / `domain.ErrorEnvelope` / `domain.Sha256` 等纯数据类型，以及 `observability.get_logger("audit")`；持久化只依赖状态目录文件系统，异常以 `AuditError`（`HubError` 子类，承载 `ErrorEnvelope`）抛出，沿用 5.8 的错误码体系。`dashboard_export` 读 `status.json`、CLI（`main`）调 `query` 都是消费方向，不是审计的依赖；`flush` 由关闭流程与测试调用，同样是被调方向。
+
+P0 为 P1 预留的边界：4.1 的 `volume_max_bytes` / `retention_days` / `payload` / `spill_path`、4.9 的 `Tombstone`、4.10 的 `VerifyReport`、4.12 的 `retention_days`、5.2 的 `audit-YYYYMMDD-NN.jsonl` 文件名、5.6 的 `rotate_if_needed` 按大小分支与 `cleanup_expired`、`replay_spool` 的 `spill_path` 参数、`verify` 与 CLI 退出码 0 / 1 / 2 都已定义，P1 只补实现，不改接口签名、文件格式与错误码集合；P0 对 `payload = "full"` 与非空 `spill_path` 在启动校验时返回 `invalid_argument`，用的仍是第 8 节既有错误码。
+
+### 1.2 P1 部分：非核心功能
+
+| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
+| --- | --- | --- |
+| `verify` 完整性校验（`gaps` / `breaks` / `noncanonical` / `missing` / `tail_open`） | 7.7、4.7、4.10、5.4、8.7、9.3 | 只在怀疑删改、排查断链或审计交接时由运维显式调用，正常闭环不触发。P0 降级：不提供 `alpaca_agent_hub audit verify`；启动只做末卷尾部检查，发现链不连续就拒绝启动并交人工处理，不保证能定位断点与缺口。注意 5.4 与 9.3 的拒绝提示已按 P0 改为「用备份恢复或找维护者」，P1 补上 `verify` 后再提供断点定位。 |
+| 按大小提前轮转与同日 `-NN` 续卷 | 5.2、5.6、8.4（步骤 13–18）、4.1 的 `volume_max_bytes`、`rotate_if_needed` 的按大小分支 | 只用于控制单卷体积，正常闭环不依赖。P0 降级：`rotate_if_needed` 只保留按日换卷分支，不检查 64 MiB，同一天只有 `audit-YYYYMMDD.jsonl` 一卷；`volume_max_bytes` 配置项保留但不生效。P0 只保证按日卷，P1 才保证单卷不超过 64 MiB。 |
+| 保留期清理与 `tombstone` | 5.6、9.4、4.9、5.2 的 `tombstones.jsonl`、`cleanup_expired` | 只在长期运行、磁盘容量管理与审计交接时需要。P0 降级：不调用 `cleanup_expired`、不产生 `tombstone`、不删除任何卷，目录只增不减；`status.json.retention_days` 只回显配置值。P0 只保证目录内容完整，P1 才保证按 `retention_days` 自动收敛；P0 期间容量由运维人工归档或扩盘。 |
+| `payload = "full"` 全文模式 | 4.1 的 `payload`、5.7、10、13.2 | 只在需要看正文排障时由人改配置并重启，默认的哈希模式已能定位调用。P0 降级：启动校验只接受 `payload = "hash"`，配成 `"full"` 报 `invalid_argument`；正文四类键的哈希处理分支保留，P1 只填全文实现。按任务临时开全文的机制本就未决（13.2），不在 P0 也不在 P1 的已定契约内。 |
+| `spill_path` 跨重启导入与补写 | 4.1 的 `spill_path`、5.9 步骤 6、`replay_spool` 的 `spill_path` 参数、9.2 末段、4.5 的 `spilled_lines`、13.2 | 只在主卷与 `spool/` 都写不进（磁盘满、只读挂载）的最后一道兜底之后才有意义，且依赖运维先重定向 stderr。P0 降级：仍逐行写 `AUDIT-SPILL` 到 stderr 并置 `fatal`（行不静默消失），但不扫描、不导入 `spill_path`，这些行停在运维重定向的文件里、不回到链上；P0 启动校验对非空 `spill_path` 报 `invalid_argument`。P0 只保证「行在进程外有人看得见」，P1 才保证「下次启动把它们接回主卷」。 |
+
 ## 2. 依赖与调用方向
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |
@@ -468,7 +508,7 @@ flowchart TB
 启动时的尾部检查（只查末卷，见 5.9）：
 
 - 末行没有换行或 JSON 不完整 → 视为崩溃时的半行，`ftruncate` 到最后一个完整行末，记应用日志；
-- 末行完整但 `hash` 对不上、或 `seq` 不是前一行 + 1 → **不是半行**，拒绝继续追加并拒绝启动，提示先跑 `audit verify`。理由：这更像删改或错写，静默截断会销毁证据。
+- 末行完整但 `hash` 对不上、或 `seq` 不是前一行 + 1 → **不是半行**，拒绝继续追加并拒绝启动，提示用备份恢复或找维护者（P1 才提供 `audit verify`）。理由：这更像删改或错写，静默截断会销毁证据。
 
 ### 5.5 `seq` 分配与缺口
 
@@ -571,7 +611,7 @@ flowchart TB
 
 - 队列里的记录丢失（从未承诺完成）；兜底文件里的记录保留，启动时优先补写；
 - `seq` 从末行（含兜底）恢复后继续，不回收已进主卷或兜底的号；兜底文件也按整行校验：末尾半行丢弃，文件内 `seq` 不连续或首行 `prev_hash` 对不上时保留文件并报 `unavailable`，不自动删；
-- 不做全量 `verify`（大目录会很慢）；只查末卷尾部。要全量校验由运维显式跑 `audit verify`。
+- 不做全量 `verify`（大目录会很慢）；只查末卷尾部。全量校验由 P1 的 `audit verify` 提供。
 
 **关闭顺序**：
 
@@ -1179,7 +1219,7 @@ flowchart TD
     G -- 否 --> H["找最新卷，读尾部 64 KiB"]
     H --> I{"末行完整且 hash/seq 连续？"}
     I -- 半行或截断 --> J["ftruncate 到最后完整行并 fsync"]
-    I -- 完整且不连续 --> K["拒绝启动：先跑 audit verify"]
+    I -- 完整且不连续 --> K["拒绝启动：备份恢复或找维护者"]
     I -- 完整且连续 --> L["恢复 chain_tail、last_seq"]
     J --> L
     L --> M{"兜底或 spill 文件非空？"}
@@ -1368,7 +1408,7 @@ flowchart TD
 - **审计自身不写审计（2026-12-13）**：启动、轮转、清理、补写、查询、校验、关闭都只写应用日志与 `status.json`，不调用 `emit`。必须 `flush` 的时点：测试断言前、hub 关闭流程、备份脚本拷走 `state/audit/` 前；轮转与清理在写线程内天然串行，不需要额外 `flush`。理由：避免递归与链污染；这三个时点是「外部要读一个确定已落盘的目录」的仅有场景。
 - **`AuditStatus.last_ok_at`（2026-12-13）**：`status.json` 新增 `last_ok_at`；`mode = ok` 时等于本次 `generated_at`，`degraded` / `fatal` 时为 `null`。看板直接读它，不再由消费方用 `generated_at` 推断。理由：把「最近一次正常」作为发布状态的一部分，消费方不必自己保留历史；代价是降级期间该字段为 `null`，看板只能知道「当前不正常、上次正常时间未知」，算不出已降级时长；需要时长时看应用日志或看板的失败窗口。
 - **与账本/看板的边界（2026-12-13）**：账本记「现在是什么状态」，审计记「发生过什么」；账本在 `COMMIT` 之后投递摘要，不等待审计落盘；审计不读账本、不查任务是否存在；看板只读 `status.json` 与卷尾部若干行，不读 `spool/`、`tombstones.jsonl`，也不重建链。理由：两边职责单一，审计故障不影响业务判定，看板的读路径保持廉价。
-- **启动尾部处理（2026-12-13）**：末行没有换行或 JSON 不完整视为崩溃半行，`ftruncate` 后继续；末行完整但哈希或 `seq` 不连续则拒绝启动并提示先 `audit verify`。理由：半行是预期故障，截断安全；完整行对不上更像删改，静默截断会销毁证据。
+- **启动尾部处理（2026-12-13）**：末行没有换行或 JSON 不完整视为崩溃半行，`ftruncate` 后继续；末行完整但哈希或 `seq` 不连续则拒绝启动并提示用备份恢复或找维护者（P1 才提供 `audit verify`）。理由：半行是预期故障，截断安全；完整行对不上更像删改，静默截断会销毁证据。
 - **`tombstone` 的位置（2026-12-13）**：放在独立的 `tombstones.jsonl`，不是 `AuditRecord`，不参与链，自带自哈希；`verify` 单独校验并把它当作「已删除卷的链头凭证」。理由：审计不写自己，保留动作不能变成审计事件；独立文件也让删除凭证的体量与卷分开。
 - **单写者（2026-12-13）**：状态目录用 `writer.lock` 的 `flock` 排他锁，第二个 hub 启动返回 `conflict`；CLI 只读不拿锁。理由：两个写者会交叉追加、把链写坏；代价是同一目录不能热备双写，需要时用不同目录。
 

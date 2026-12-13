@@ -23,14 +23,63 @@ MCP 工具面（下称「工具面」）是 Agent 访问 hub 的唯一入口，�
 - **不投递 lead 通知**：终态结果与待决策到 lead 的推送/收件箱由 ACP 客户端负责；工具面只提供 `task.wait` 的等待与未读计数，并暴露 `wake_task` 给调度器唤醒等待者；
 - **不做业务重试**：失败原样返回错误码，由调用方决定重试或改派。
 
+### 1.1 P0 部分：核心闭环
+
+分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+
+| 能力 / 机制 | 对应章节或接口 | P0 说明 |
+| --- | --- | --- |
+| stdio 传输（`mcp --stdio` shim + 本机 Unix socket）与 `bind_context(conn)` 身份绑定 | 2、6.2、7.1 | 每个 Agent 进程一条连接：进程启动 `alpaca_agent_hub mcp --stdio`，shim 连本机 Unix socket 并先发 `hub/hello` 绑定 `agent_id` / `role`，不从请求参数取；hub 不开 TCP 端口。 |
+| `initialize` / `tools/list` / `tools/call` / `notifications/cancelled` 四个协议方法 | 6.1 | `tools/list` 按角色过滤并写审计；`cancelled` 按 `poll_id` 或 `task_id` 结束长轮询。 |
+| 公共流水线：权限 → 去重 → 校验 → 分派 → 未读 → 审计 | 2、9 | 每次调用固定走完七步，失败与越权也要 `inject_unread` 与 `emit_audit`。 |
+| 身份来源与权限矩阵（`ToolContext`，lead / worker 两角色） | 5.1、7.1、7.2 | 十五个工具的调用方由矩阵定；越权一律 `denied`，审计记 `result=denied` 与目标工具名。 |
+| 幂等去重（`IdempotencyKey`，24 小时 TTL） | 2、5.5 | 六个写工具按 `(actor, tool, client_request_id)` 短路返回首次结果；读工具不入表。 |
+| 未读计数 `unread_peer` / `unread_event`（`ToolResultEnvelope`） | 5.3、10 | 每个返回都读收件箱索引与事件游标补齐计数，只搬计数不搬消息体。 |
+| 长轮询挂起表与 `poll_cancel`（并发上限 2） | 5.4、6.1、6.2、10 | `peer.inbox` 与 `event.inbox` 走 `poll_register`，由 `cancelled` 或 `deadline` 结束；超限返回 `unavailable`。 |
+| `on_event(event)` 线程安全唤醒 | 3.12、10 | 事件入口落库后调它，按 `PendingPoll.filter` 匹配 `kind=event`；非事件循环线程先 `call_soon_threadsafe`。 |
+| `wake_task(task_id, view)` 回调 | 3.15、10 | 调度器在终态迁移后唤醒 `task.wait` 等待项；它是进程内回调，不是 MCP 工具。 |
+| 参数校验与错误分层 | 6.3、9 | 结构不合法走 JSON-RPC 错，语义不成立走业务错；`timeout` 只用于长轮询到点。 |
+| `tools/call` 与 `tools/list` 审计（`layer=mcp`） | 11 | 每次调用恰好一条；脱敏与哈希由审计层做，工具面只交原始参数。 |
+| `agent.list` | 8.1、3.1 | lead 与 worker 都可调；读注册表 `page` 取在册 Agent 与可拉起模板。 |
+| `task.assign` | 8.2、3.2 | 仅 lead；账本 `create_task` 建任务后交调度器 `submit`，派发在返回后异步继续。 |
+| `task.status` | 8.3、3.3 | lead 与 worker 可调，worker 只能查自己的；账本 `task` 加 `events` 组装 `TaskView`。 |
+| `task.list` | 8.4、3.4 | 仅 lead；账本 `page` 取任务清单，过滤器原样下传。 |
+| `task.complete` | 8.5、3.5 | 仅 worker；账本 `attach_result` 置 `done` 后调调度器 `release_agent` 释放占用。 |
+| `task.cancel` | 8.6、3.6 | 仅 lead；只调调度器 `cancel`，状态迁移、轮次中断与占用释放都在调度器内。 |
+| `peer.send` | 8.7、3.7 | lead 与 worker 都可调；查注册表 `get` 与账本 `task`，可投递时 `append_message`；`undeliverable` 是业务结果。 |
+| `peer.inbox` | 8.8、3.8 | 仅 worker；账本 `inbox`，无消息且 `timeout_s > 0` 时登记挂起。 |
+| `peer.reply` | 8.9、3.9 | 仅 worker；账本 `reply` 写回复并唤醒原发送方的挂起项，只回 `Ack`。 |
+| `ask.pending` | 8.10、3.10 | 仅 lead；读 ACP 客户端 `pending`，只读不删问题。 |
+| `ask.answer` | 8.11、3.11 | 仅 lead；把四项业务参数原样交给 ACP 客户端 `resolve`。 |
+| `event.inbox` | 8.12、3.12 | lead 与 worker 都可调；账本 `event_page` 按过滤条件决定是否推进全局游标，长轮询由 `on_event` 唤醒。 |
+| `event.list` | 8.13、3.13 | lead 与 worker 都可调；账本 `event_page(consume=false)` 补历史，不推进游标。 |
+| `task.progress` | 8.14、3.14 | 仅 lead；账本 `progress` 取增量进度行，只读、不改状态。 |
+| `task.wait` | 8.15、5.6、3.15 | 仅 lead；独立等待表，由 `wake_task` 或 `deadline` 唤醒，到点返回快照并置 `timed_out`。 |
+
+只实现 P0 时本模块的形态：传输层只有 stdio——Agent 进程启动 `alpaca_agent_hub mcp --stdio`，shim 经本机 Unix socket（默认 `state/run/mcp.sock`，目录 0700、socket 0600）连到 hub，再在 stdin/stdout 与 socket 之间逐行转发 MCP JSON-RPC，hub 全流程不开 TCP 端口；配置里出现 HTTP 传输段时在装配阶段拒绝启动并给出明确错误，不让它静默生效。十五个工具、权限矩阵、幂等去重、未读计数、长轮询、`on_event` / `wake_task` 全部可用；身份由 shim 连上时那条 `hub/hello` 绑定，取消与唤醒都在同一条连接上完成，不存在令牌映射、多连接计数与跨连接取消。P0 只保证 stdio 单连接下的长轮询与取消语义，P1 才保证 HTTP 多连接下的身份映射、并发计数与取消定位。hub 重启时挂起表与等待表清空，P0 不做跨重启恢复，调用方重连重发（10、8.15）。
+
+P0 跨模块依赖：`registry.page`、`registry.get`、`task_ledger.create_task`、`task_ledger.page`、`task_ledger.task`、`task_ledger.events`、`task_ledger.result`、`task_ledger.attach_result`、`task_ledger.progress`、`task_ledger.inbox`、`task_ledger.append_message`、`task_ledger.reply`、`task_ledger.event_page`、`task_ledger.unread`、`scheduler.submit`、`scheduler.cancel`、`scheduler.release_agent`、`acp_client.pending`、`acp_client.resolve`、`audit_log.emit`。另有两条入向回调由装配层接线，不计入本模块的对外依赖：`scheduler → mcp_tool_surface.wake_task`、`event_entry → mcp_tool_surface.on_event`。传输也不在本模块的调用依赖里：stdin/stdout 转发的 stdio shim、Unix socket 与 `hub/hello` 校验由装配层提供（`assembly.McpSocketServer.handle_hello` / `bind_connection`），工具面只经 `bind_context(conn)` 拿到已绑定的连接。
+
+P0 为 P1 预留的边界：身份与传输统一收在 `bind_context(conn)`（2、7.1）一处，P1 的 HTTP 传输只要给出同样带 `agent_id` / `role` 的连接对象（`session_id` 可空），15 个处理器与 `ToolContext`（5.1）不改。`notifications/cancelled`（6.1）的参数已同时接受 `poll_id` 与 `task_id`，P1 的连接级取消沿用同一协议。`unavailable`（6.3、8.15）与 `denied`（7.2）错误码已存在，P1 的并发超限与令牌无效直接复用，不新增错误码。`PendingPoll`（5.4）只按 `agent_id` 归属，P0 不加连接字段；P1 若要把计数细化到连接，在传输层按连接记录、工具面仍以 `agent_id` 聚合，挂起表结构不动。
+
+### 1.2 P1 部分：非核心功能
+
+| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
+| --- | --- | --- |
+| Streamable HTTP 传输本身（监听 `127.0.0.1`、MCP 会话建立） | 6.2 | 正常闭环全走 `mcp --stdio` shim，hub 设计上不开 TCP 端口；P0 只有 stdio，HTTP 配置被拒绝启动，P1 才起监听并承载 `tools/*`。 |
+| HTTP 令牌到已注册 Agent 的身份映射 | 6.2、7.1 | P0 的身份只来自 stdio shim 的 `hub/hello` 对连接的绑定，请求头不参与；P1 才从请求头取令牌映射到已注册 Agent，映射失败的处理在 P1 再定（P0 没有这条路径）。 |
+| 同一 Agent 多条连接与连接级离线判定 | 6.2、7.1 | P0 一个 Agent 一条 stdio 连接（shim 不自动重连），断开即离线；P1 才允许多条 HTTP 连接，单条断开不置离线，离线仍由进程管理的 `mark_offline` 判定。 |
+| 跨连接的长轮询并发计数与取消定位 | 6.1、6.2、10 | P0 的上限 2 按 Agent 计，取消通知与挂起项在同一条连接上；P1 多连接时才把计数与取消定位细化到连接，P0 的单连接形态不需要这层映射。 |
+| HTTP 部署形态与配置（监听地址、端口、启动开关） | 6.2 | P0 不开 TCP 端口，没有地址、端口与开关可配；P1 才随装配层增加 HTTP 开关、绑定地址与端口，并据此规划部署。 |
+
 ## 2. 设计结构
 
-数据从 MCP 连接进来：Agent（lead 或 worker）经 stdio 或本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十五个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
+数据从 MCP 连接进来：Agent（lead 或 worker）经 `mcp --stdio` shim（本机 Unix socket）或 P1 的本机 HTTP 发来 `tools/*` 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向流动，只画一次。分区按 MCP 接口划分——每个接口一个执行区（协议方法一个区，十五个工具各一个区）；**公共流水线与持久化资源不分区**，它们被所有接口共用，画在区外。
 
 ```mermaid
 flowchart TB
     AGENT["Agent（lead / worker）<br/>发起调用并接收响应"]
-    TRANS["MCP 传输层<br/>stdio / HTTP 127.0.0.1"]
+    TRANS["MCP 传输层<br/>stdio shim + Unix socket / HTTP（P1）"]
 
     subgraph PROTO["协议方法区：initialize / tools/list / tools/call / cancelled"]
         RECV["receive_call(conn)<br/>收包与解析"]
@@ -279,8 +328,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(AgentPage, unread_peer, unread_event)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `agent.list` 请求与原始参数（`AgentQuery`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `agent.list` 请求与原始参数（`AgentQuery`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `AgentQuery`。
@@ -341,8 +390,8 @@ sequenceDiagram
     A->>W: session/prompt(brief) → 流式 session/update
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.assign` 请求与原始参数（`TaskSpec`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `task.assign` 请求与原始参数（`TaskSpec`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskSpec`。
@@ -394,8 +443,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskView)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.status` 请求与原始参数（`TaskId`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `task.status` 请求与原始参数（`TaskId`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskId`。
@@ -433,8 +482,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskListPage)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.list` 请求与原始参数（`TaskFilter`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `task.list` 请求与原始参数（`TaskFilter`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskFilter`。
@@ -477,8 +526,8 @@ sequenceDiagram
     Note over S,K: 调度器的 release_agent 在 done 分支读 result、经 ACP notify_lead 投递 task_done，并调 wake_task 唤醒 task.wait 等待者；本图不展开
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.complete` 请求与原始参数（`TaskResult`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `task.complete` 请求与原始参数（`TaskResult`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskResult`。
@@ -527,8 +576,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.cancel` 请求与原始参数（`TaskId` 与 `reason`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `task.cancel` 请求与原始参数（`TaskId` 与 `reason`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskId` 与 `reason`。
@@ -583,8 +632,8 @@ sequenceDiagram
     Note over T: queued 保留给「离线暂存」，本期不产生
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `peer.send` 请求与原始参数（`PeerMessage`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `peer.send` 请求与原始参数（`PeerMessage`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `PeerMessage`；`kind` 只接受 `inform` / `request`，回复一律走 `peer.reply`。
@@ -635,8 +684,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(InboxPage)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `peer.inbox` 请求与原始参数（`InboxQuery`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `peer.inbox` 请求与原始参数（`InboxQuery`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `InboxQuery`。
@@ -678,8 +727,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `peer.reply` 请求与原始参数（`MessageId` 与正文）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `peer.reply` 请求与原始参数（`MessageId` 与正文）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `MessageId` 与正文。
@@ -717,8 +766,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(PendingPage)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `ask.pending` 请求与原始参数（可选 `TaskId`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `ask.pending` 请求与原始参数（可选 `TaskId`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的可选 `TaskId`。
@@ -756,8 +805,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(Ack)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `ask.answer` 请求与原始参数（`DecisionAnswer`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `ask.answer` 请求与原始参数（`DecisionAnswer`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `DecisionAnswer`。
@@ -809,8 +858,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(EventPage)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `event.inbox` 请求与原始参数（`EventQuery`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `event.inbox` 请求与原始参数（`EventQuery`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `EventQuery`（`types`、`task_id`、`source`、`since_seq`、`timeout_s`）。
@@ -855,8 +904,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(EventPage)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `event.list` 请求与原始参数（`EventQuery`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `event.list` 请求与原始参数（`EventQuery`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `EventQuery`（`types`、`task_id`、`source`、`since_seq`、`limit`）。
@@ -894,8 +943,8 @@ sequenceDiagram
     P-->>C: ToolResultEnvelope(TaskProgressPage)
 ```
 
-1. MCP 传输层把已建立的 stdio 连接 `conn`（建会话时绑定 `agent_id`、`role`、`session_id`）连同 `task.progress` 请求与原始参数（`TaskId` 与 `since_seq`）交给 `receive_call`。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
+1. MCP 传输层把已建立的 stdio 连接 `conn`（由 shim 的 `hub/hello` 绑定 `agent_id` 与 `role`；`session_id` 可空，P0 为 `None`）连同 `task.progress` 请求与原始参数（`TaskId` 与 `since_seq`）交给 `receive_call`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`；输入 `conn`，输出 `ToolContext`。
 3. `check_role(ctx, tool)`：输入 `ToolContext.role` 与工具名，查权限矩阵，输出「放行」；不匹配时返回 `denied`（错误分支见第 9 节）。
 4. `dedup_lookup(ctx, tool)`：输入 `actor` + `tool` + `client_request_id`，查 24 小时去重表，输出「未命中」；命中则短路返回首次结果。
 5. `validate_args(tool, raw)`：输入工具名与原始 JSON，按该工具的参数表校验类型、长度、边界并补默认值，输出规范化后的 `TaskId` 与 `since_seq`。
@@ -957,7 +1006,7 @@ sequenceDiagram
 ```
 
 1. lead 在同一个 turn 内把 `task_id`、`timeout_s`（默认 30，允许 1..60）与请求交给 `receive_call`；这是本工具唯一的入口。
-2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role`、`session_id` 与请求头里的 `trace_id`，组装成 `ToolContext`。
+2. `receive_call` 调 `bind_context(conn)`：从 `conn` 读出绑定的 `agent_id`、`role` 与可空的 `session_id`，以及请求头里的 `trace_id`，组装成 `ToolContext`。
 3. `check_role(ctx, tool)`：查权限矩阵，只有 lead 可调；worker 调用返回 `denied`（见 7.2）；通过时输出「放行」。
 4. `dedup_lookup(ctx, tool)`：`task.wait` 是只读工具，不在去重表里短路；输出「未命中」。
 5. `validate_args(tool, raw)`：校验 `task_id` 为正整数、`timeout_s` 为整数并夹到 1..60，输出规范化后的 `TaskId` 与 `timeout_s`。
@@ -1029,9 +1078,9 @@ sequenceDiagram
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `agent_id` | `AgentId` | 由 MCP 连接绑定的调用者，建会话时写入 | 无 |
-| `role` | `AgentRole` | `lead` 或 `worker`，决定可用工具集 | 无 |
-| `session_id` | `SessionId` | 当前 ACP 会话，审计与排障用 | 无 |
+| `agent_id` | `AgentId` | 由 MCP 连接绑定的调用者，`hub/hello` 时写入 | 无 |
+| `role` | `AgentRole` | `lead` 或 `worker`，`hub/hello` 时绑定，决定可用工具集 | 无 |
+| `session_id` | `SessionId \| None` | 当前 ACP 会话号；shim 在 `session/new` 之前就连上，P0 拿不到，置 `None` | `None` |
 | `trace_id` | `TraceId` | 本次调用的追踪号，缺省时由工具面生成 | `None` |
 | `client_request_id` | `str \| None` | 调用方给的幂等键 | `None` |
 | `received_at` | `Timestamp` | 收到请求的时间，用于耗时统计 | 无 |
@@ -1107,9 +1156,12 @@ sequenceDiagram
 
 ### 6.2 传输
 
-- 默认 stdio：每个 Agent 子进程一条连接，身份在建会话时绑定，连接断开即视为 Agent 离线。
-- 可选 Streamable HTTP：只绑 `127.0.0.1`，令牌从请求头取，映射到已注册的 Agent。
-- 同一 Agent 允许多条连接，但长轮询并发上限 2；超出返回 `unavailable` 并提示先取消旧请求。`task.wait` 与它们分开计数：同一任务同时只允许一个等待项，第二个 `task.wait` 返回 `conflict`（lead 在同一 turn 里等一次就够）。
+- **P0 唯一的传输是 stdio shim**：hub 在 `state/run/mcp.sock` 监听 Unix stream socket（目录 0700、socket 0600），不开 TCP 端口；Agent 进程启动 `alpaca_agent_hub mcp --stdio`，shim 连上 socket 后先发一条 JSON-RPC `hub/hello`（参数 `{agent_id, role, client?}`），之后在 stdin/stdout 与 socket 之间逐行转发 MCP JSON-RPC。
+- **hello 校验**：`role = "lead"` 时 `agent_id` 必须等于配置里唯一的 lead 且该模板 `spawn = false`，只允许一条 lead 连接，不查注册表；`role = "worker"` 时 `agent_id` 必须在注册表里且 role 为 worker、模板 `spawn = true`，同一 Agent 只允许一条连接。worker 的 shim 可能在 `register` 之前连上，hub 返回可重试的 `unavailable`（`retry_after_ms = 50`，最多 2 秒），shim 重试；其余失败为 `denied`（身份/角色/重复连接）与 `protocol`（hello 结构或版本不对）。
+- **信任边界**：本机同 uid + socket 文件 0600，P0 不引入令牌。
+- **连接断开即视为 Agent 离线**；P0 一个 Agent 一条连接，shim 不自动重连（P1），hub 重启后 worker 的工具调用会失败。
+- **P1 的可选 Streamable HTTP**：只绑 `127.0.0.1`，令牌从请求头取，映射到已注册的 Agent；同一 Agent 允许多条连接，长轮询并发上限 2，超出返回 `unavailable` 并提示先取消旧请求。
+- `task.wait` 与长轮询分开计数：同一任务同时只允许一个等待项，第二个 `task.wait` 返回 `conflict`（lead 在同一 turn 里等一次就够）。
 
 ### 6.3 错误分层
 
@@ -1125,9 +1177,10 @@ sequenceDiagram
 
 ### 7.1 身份来源
 
-- 连接建立时由传输层绑定 `agent_id` 与 `role`，写入 `ToolContext`。
-- 请求参数里出现的 `actor`、`agent_id` 字段一律忽略并记审计（可能是伪造尝试）。
-- `trace_id` 可由调用方提供，缺省由工具面生成；写审计时两者都用同一个值。
+- 连接建立时由 stdio shim 的 `hub/hello` 绑定 `agent_id` 与 `role`，写入 `ToolContext`；`session_id` 在 `session/new` 之前拿不到，P0 置 `None`。
+- `role = "lead"` 的 hello 必须匹配配置里唯一的 lead（`agent_id` 等于配置名、`spawn = false`），只允许一条 lead 连接，不查注册表；`role = "worker"` 必须在册且 role 为 worker、模板 `spawn = true`，同一 Agent 只允许一条连接。worker 的 shim 在 `register` 之前连上时，hub 返回可重试的 `unavailable`（`retry_after_ms = 50`，最多 2 秒），shim 重试；失败为 `denied` / `unavailable` / `protocol`。
+- 请求参数里出现的 `actor`、`agent_id`、`role` 字段一律忽略并记审计（可能是伪造尝试）。
+- `trace_id` 可由调用方提供，缺省由工具面生成；写审计时两者都用同一个值。审计用 `agent_id` + `trace_id` 串联一次调用，不依赖 `session_id`。
 
 ### 7.2 权限矩阵
 
@@ -1453,6 +1506,7 @@ flowchart TD
 - **哈希口径统一在审计侧**：工具面只交原始参数，脱敏、收缩与 `sha256` 都由审计层按同一顺序做；生产者自算哈希会与审计口径分叉。
 - **`tools/list` 也留痕**：按 `ToolContext.role` 过滤后写一条 `layer = mcp`、`kind = tools/list`；只记角色、工具数与耗时，不记工具清单正文。
 - **`task.wait` 只写一条**：它只读账本与等待表，不改账本、不写业务状态；到点用 `result=timeout` 表示，不额外写一条审计。
+- **`session_id` 可空、不参与定位**：P0 的 `ToolContext.session_id` 恒为 `None`，审计记录不写它、也不靠它关联；一次调用用 `actor`（`agent_id`）+ `trace_id` 串起来，与调度器、账本的记录对齐。P1 的 HTTP 连接若补上会话号，只作为附加字段，不改变审计主键。
 - 审计写失败不阻塞调用，但会把看板标红并落 stderr 兜底文件（与 top design 的审计约束一致）。
 
 ## 12. 测试要点

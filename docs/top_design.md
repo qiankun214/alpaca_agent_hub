@@ -198,13 +198,18 @@ Agent 忙闲。
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `name` | `TemplateName` | 模板名，lead 点名时用 | 无 |
+| `role` | `str` | `lead` / `worker`；全配置恰好一个 lead | `"worker"` |
+| `spawn` | `bool` | hub 是否拉起该模板；P0 的 lead 必须为 `false`，worker 必须为 `true` | `true` |
 | `adapter` | `str` | 适配器：`claude` / `codex` / `dsh` / `gemini` | 无 |
-| `command` | `str` | 启动命令 | 无 |
+| `command` | `str` | 启动命令；`spawn = true` 时必填 | 无 |
 | `args` | `tuple[str, ...]` | 命令参数 | `()` |
 | `workdir` | `str` | 工作目录；缺省为 hub 工作目录 `.` | `"."` |
 | `env_keys` | `tuple[str, ...]` | 需要注入的环境变量键名，只存键不存值 | `()` |
+| `capabilities` | `tuple[Capability, ...]` | 能力标签；拉起后写进 `AgentDescriptor.capabilities` | `()` |
 
 模板是预设，不是实例：一个模板可拉起多个实例，实例 `agent_id` 由进程管理分配，格式为 `template.name#n`（`#1`、`#2`…，跳过仍存活的实例）；模板名不得包含 `#`，避免与实例名冲突；同一模板的实例共享 `command` / `args` / `env` / `workdir`，由调度器派给空闲实例，全局进程数受 `max_processes` 限制。
+
+P0 的 lead 是外部 Agent：配置里恰好一个 `role = "lead"` 且 `spawn = false`，hub 不拉起它、不为它建 ACP 会话，也不把它登记进注册表；它通过 `alpaca_agent_hub mcp --stdio` 桥连到 hub（见 6.10）。`spawn = false` 的模板只声明身份、能力与角色，不进入 `agent.list` 的 `templates` 列表，不能被 `task.assign` 当成 worker。worker 必须 `spawn = true`；P1 才支持 `spawn = true` 的 lead（hub 托管 lead）与配套用户入口。
 
 ### 5.5 AgentDescriptor
 
@@ -214,6 +219,7 @@ Agent 忙闲。
 | --- | --- | --- | --- |
 | `agent_id` | `AgentId` | 在册名 | 无 |
 | `template` | `TemplateName` | 由哪个模板拉起 | 无 |
+| `role` | `str` | `worker`；P0 只有 worker 进注册表，lead 外部接入不登记 | `"worker"` |
 | `capabilities` | `tuple[Capability, ...]` | 能力标签，lead 选人与调度校验用 | `()` |
 | `state` | `AgentState` | 忙闲状态 | `AgentState.IDLE` |
 | `current_task` | `TaskId \| None` | 当前持有的任务号 | `None` |
@@ -762,7 +768,7 @@ def on_permission(session: SessionId, ask: PermissionAsk) -> PermissionDecision 
 def on_round_finished(task_id: TaskId, outcome: RoundOutcome) -> None
 ```
 
-`ProgressDraft` 见 5.38，`PromptTicket` 见 5.37，`AgentChannel` 见 5.39；`SessionHandle = {session_id, agent_id, capabilities}`。`on_permission` 返回 `None` 表示已登记、等 `resolve`；`notify_lead` 按 C7 推送与收件箱二选一；`close` 只回收会话，不杀进程。
+`ProgressDraft` 见 5.38，`PromptTicket` 见 5.37，`AgentChannel` 见 5.39；`SessionHandle = {session_id, agent_id, capabilities}`。`on_permission` 返回 `None` 表示已登记、等 `resolve`；`notify_lead` 按 C7 二选一——P0 的 lead 是外部 Agent、hub 没有 lead 会话，只走收件箱；P1 的 hub 托管 lead 才有推送。`close` 只回收会话，不杀进程。
 
 ### 6.6 进程管理
 
@@ -776,7 +782,7 @@ channel(agent_id: AgentId) -> AgentChannel | None
 on_exit(agent_id: AgentId, exit_code: int) -> None
 ```
 
-`spawn` 同步阻塞到登记完成并返回 `ProcessInfo(state=ready)`；`agent_id` 为空时由进程管理分配实例名（`template.name#1`、`#2`…），显式传入时必须未被存活实例占用；实例总数受全局 `max_processes` 限制，满员返回 `unavailable`；`list_status` 一次返回全部进程快照，供看板避免逐个调用；`channel` 只读，返回原始 stdio 通道，不存在或未就绪时为 `None`。
+`spawn` 同步阻塞到登记完成并返回 `ProcessInfo(state=ready)`；只接受 `role = "worker"` 且 `spawn = true` 的模板，lead 模板（`role = "lead"` / `spawn = false`）一律拒绝，由外部接入；`agent_id` 为空时由进程管理分配实例名（`template.name#1`、`#2`…），显式传入时必须未被存活实例占用；实例总数受全局 `max_processes` 限制，满员返回 `unavailable`；`list_status` 一次返回全部进程快照，供看板避免逐个调用；`channel` 只读，返回原始 stdio 通道，不存在或未就绪时为 `None`。
 
 ### 6.7 事件入口
 
@@ -806,47 +812,55 @@ close() -> None                             # 内部：关闭调度线程
 
 ### 6.10 装配与 CLI
 
-装配层是进程内组合层，不是独立运行部件：读 `configs/agents.toml`、构造九个部件、注册回调与网关、按顺序启停，并提供命令行入口。它不持有业务状态，不做任务判定。
+装配层是进程内组合层，不是独立运行部件：读 `configs/agents.toml`、构造九个部件、注册回调与网关、按顺序启停，并提供命令行入口与 MCP 传输桥。它不持有业务状态，不做任务判定。完整设计见 [design/assembly.md](design/assembly.md)。
 
 ```python
-build(config_path: str) -> Hub                  # 读配置、构造并接线，不启动
+build(config_path: str) -> Hub                  # 读配置、校验、构造并接线，不启动
 async start(hub: Hub) -> None                   # 启动顺序见下
 async stop(hub: Hub) -> None                    # 反向停
 def main(argv: list[str]) -> int                # run / mcp --stdio / event / audit / dashboard
 ```
 
-启动顺序：审计 → 账本 → 注册表 → 进程管理 → ACP → 调度器 → MCP → 事件入口 → 看板；关闭反向。装配层负责把 MCP 的 `wake_task`/`on_event`、进程管理的 `on_exit`、ACP 的 `on_round_finished`/`on_permission_timeout`/`track_question`、看板的 `mark_dirty` 接上，并把事件入口的线程回调经 `call_soon_threadsafe` 排回事件循环。ACP 的 `AgentChannel` 由调度器从进程管理 `channel(agent_id)` 取到后传入 `ensure_session`，装配层不再单独注入 channel provider。
+配置：`[hub]` 有 `state_dir`、`transport`（P0 只允许 `stdio`，`http` 是 P1）、`mcp_socket`、`event_socket`，以及仅 P1 使用的 `mcp_port` / `token_env`；`[agents.<name>]` 映射成 `AgentTemplate`，含 `role` / `spawn` / `capabilities` / `adapter` / `command` / `args` / `env_keys` / `workdir`。启动前校验：恰好一个 `role = "lead"` 且 P0 为 `spawn = false`；worker 必须 `spawn = true`；`capabilities` 每模板至多 16 个；`spawn = true` 时 `command` 必填。校验失败直接报错退出，不带半套配置启动。装配层给注册表传**完整**模板目录（含 `spawn = false` 的 lead，供 `register` 明确拒绝），给进程管理只传 `spawn = true` 的模板（管理只负责拉起 worker）。
+
+MCP 传输：hub 在 `state/run/mcp.sock` 监听本机 Unix stream socket（目录 0700、socket 0600），**不开 TCP 端口**。worker 与外部 lead 都通过 `alpaca_agent_hub mcp --stdio` 桥接入：shim 连 socket，先发 `hub/hello`（`agent_id` + `role`），再由 hub 的 MCP 传输层绑定身份并转发 JSON-RPC。worker 的 shim 由 ACP `session/new` 的 `mcpServers` 拉起，env 带 socket 路径、实例名与 `role = "worker"`；外部 lead 在自己的 MCP 配置里用同一个 shim，env 指向同一 socket、`agent_id` 为配置 lead 名、`role = "lead"`。身份校验：lead 必须匹配配置且只允许一条连接；worker 必须在册且 role 为 worker；同 uid + socket 0600 是 P0 的信任边界，P1 的 HTTP 才用令牌。
+
+lead 接入：P0 的 lead 是外部 Agent，hub 不 spawn、不建 lead 会话、不登记它；`notify_lead` 只写账本收件箱，lead 靠每次工具返回的 `unread`、`task.wait` 或 `task.progress` 取结果。P1 才支持 `spawn = true` 的 hub 托管 lead、用户入口与 ACP 推送。
+
+启动顺序：审计 → 账本 → 注册表 → 进程管理 → ACP → 调度器 → MCP（含 Unix socket）→ 事件入口 → 看板；关闭反向，先停监听、再停调度与进程、最后 `flush` 审计与关闭看板。装配层负责把 MCP 的 `wake_task`/`on_event`、进程管理的 `on_exit`、ACP 的 `on_round_finished`/`on_permission_timeout`/`track_question`、看板的 `mark_dirty` 接上，并把事件入口与 MCP 传输层的线程回调经 `call_soon_threadsafe` 排回事件循环。ACP 的 `AgentChannel` 由调度器从进程管理 `channel(agent_id)` 取到后传入 `ensure_session`，装配层不再单独注入 channel provider。
+
+CLI：`run` 启动前台 hub；`mcp --stdio` 是上述 shim；`event`、`audit`、`dashboard` 分别是事件投递、审计查询、看板导出/读视图。退出码：0 成功、2 本地参数/配置错、3 hub 不可达、4 hub 拒绝、5 超时、6 内部错。`audit verify` 与 `dashboard --desktop` 是 P1，P0 不注册或明确报未实现。
 
 ## 7. 接口总表
 
 | 从 | 到 | 通道 | 接口（请求 → 响应） | 同步性 |
 | --- | --- | --- | --- | --- |
-| lead | MCP 工具面 | MCP `tools/call` | `agent.list` / `task.assign` / `ask.answer` | 同步 |
-| worker | MCP 工具面 | MCP `tools/call` | `task.complete`、`peer.*`、`event.inbox` | 同步（长轮询） |
-| lead | MCP 工具面 | MCP `tools/call` | `task.progress`（看执行进度） | 同步 |
-| lead | MCP 工具面 | MCP `tools/call` | `task.wait`（同一 turn 内等任务到终态） | 同步（长轮询，≤ 60 s） |
-| MCP 工具面 | 注册表 | 函数调用 | `page` / `get` / `occupy` / `release` | 同步 |
-| MCP 工具面 | 任务账本 | 函数调用 | `create_task` / `page` / `task` / `events` / `result` / `append_message` / `event_page` | 同步 |
-| MCP 工具面 | 任务调度器 | 函数调用 | `submit` / `cancel` | 异步 |
+| lead | MCP 工具面 | `mcp --stdio` shim → Unix socket | `agent.list` / `task.assign` / `task.status` / `task.list` / `task.progress` / `task.wait` / `task.cancel` / `peer.send` / `ask.pending` / `ask.answer` / `event.inbox` / `event.list` | 同步（长轮询） |
+| worker | MCP 工具面 | `mcp --stdio` shim → Unix socket | `agent.list` / `task.status` / `task.complete` / `peer.send` / `peer.inbox` / `peer.reply` / `event.inbox` / `event.list` | 同步（长轮询） |
+| lead / worker | MCP 传输层 | stdio shim → Unix socket | `hub/hello`（`agent_id` + `role`）→ 绑定身份，随后 `initialize` / `tools/*` | 同步 |
+| MCP 工具面 | 注册表 | 函数调用 | `page` / `get` | 同步 |
+| MCP 工具面 | 任务账本 | 函数调用 | `create_task` / `page` / `task` / `events` / `result` / `attach_result` / `progress` / `inbox` / `append_message` / `reply` / `event_page` / `unread` | 同步 |
+| MCP 工具面 | 任务调度器 | 函数调用 | `submit` / `cancel` / `release_agent` | 异步 / 通知 |
 | MCP 工具面 | ACP 客户端 | 函数调用 | `pending` / `resolve` | 同步 / 异步 |
-| 任务调度器 | 注册表 | 函数调用 | `get` / `occupy` / `release` | 同步 |
-| 任务调度器 | 任务账本 | 函数调用 | `task` / `events` / `transition` / `result` / `unfinished` | 同步 |
-| 任务调度器 | ACP 客户端 | 函数调用 | `ensure_session` / `prompt` / `cancel` / `notify_lead` | 异步（开轮次即返回） |
+| 任务调度器 | 注册表 | 函数调用 | `get` / `page` / `occupy` / `release` | 同步 |
+| 任务调度器 | 任务账本 | 函数调用 | `task` / `events` / `transition` / `result`（`unfinished` 仅 P1 恢复用） | 同步 |
+| 任务调度器 | ACP 客户端 | 函数调用 | `ensure_session` / `prompt` / `cancel` / `close` / `notify_lead` | 异步（开轮次即返回） |
 | 任务调度器 | 进程管理 | 函数调用 | `spawn`（经 `asyncio.to_thread`）/ `stop` / `channel` | spawn 阻塞到 ready；stop 同步回收 |
 | 任务调度器 | MCP 工具面 | 回调 | `wake_task(task_id, TaskView)` | 通知 |
 | ACP 客户端 | worker | ACP `session/prompt` | `prompt(text)` → `PromptTicket`，结果走 `on_round_finished` | 轮次级异步 |
-| ACP 客户端 | lead | ACP `session/prompt` | `notify_lead` 推送：同一会话开新 turn | 提交即返回 |
-| ACP 客户端 | 任务账本 | 函数调用 | `append_progress` / `append_message`（忙或无会话时写 lead 收件箱） | 同步 |
+| ACP 客户端 | lead | 任务账本 `append_message` | `notify_lead` P0 只写收件箱；P1 托管 lead 才走 ACP `session/prompt` 推送 | 同步 / 提交即返回 |
+| ACP 客户端 | 任务账本 | 函数调用 | `append_progress` / `append_message` | 同步 |
 | worker | ACP 客户端 | ACP 通知与请求 | `session/update`、`request_permission`、elicitation | 流式 |
 | ACP 客户端 | 任务调度器 | 回调 | `on_round_finished` / `on_permission_timeout` / `track_question` | 通知 |
 | 进程管理 | 注册表 | 函数调用 | `register` / `mark_offline`（经事件循环网关） | 同步 |
 | 进程管理 | 任务调度器 | 回调 | `release_agent(agent_id, meta?)`（经事件循环网关） | 通知 |
 | 外部系统 | 事件入口 | Unix socket / CLI | `ingest(RawEvent, meta)` → `ExternalEvent` | 同步回执 |
-| 事件入口 | 任务账本 | 函数调用 | `append_event(..., received_at, meta)` | 同步 |
+| 事件入口 | 任务账本 | 函数调用 | `append_event(..., received_at, meta)`；`task` 查任务存在性 | 同步 |
 | 事件入口 | MCP 工具面 | 回调 | `on_event(event)`（线程安全入口） | 通知 |
 | 看板导出 | 注册表 / 进程管理 / 任务账本 / 审计 | 函数调用 / 只读文件 | `page` / `list_status` / 只读连接 / `status.json` | 同步 |
-| CLI | 审计 / 看板导出 | 进程内调用 | `query` / `verify` / `export` / `schedule` | 同步 |
-| CLI | 事件入口 | Unix socket | `ingest(RawEvent, meta)` → `ExternalEvent` | 同步回执 |
+| CLI | 审计 / 看板导出 / 事件入口 | 进程内调用 / Unix socket | `query`（`verify` 为 P1）/ `export` / `schedule` / `ingest` | 同步 |
+| CLI / 运维 | 任务账本 | 函数调用 | `maintain`（P1） | 同步 |
+| 装配层 | 全部部件 | 进程内调用 | `build` / `start` / `stop`；注册回调与网关 | 启动/关闭 |
 | 所有部件 | 审计日志 | 函数调用 | `emit(AuditRecord)` | 入队即返回 |
 
 ## 8. 错误码语义
@@ -881,8 +895,9 @@ def main(argv: list[str]) -> int                # run / mcp --stdio / event / au
 | `TaskFilter.limit` | 1..200 | 夹到边界 |
 | `dashboard.schedule.interval_s` | 1..60 | `invalid_argument` |
 | `EventQuery.source` | 128 B | `invalid_argument` |
+| `AgentTemplate.capabilities` | 16 个标签、每个 32 B | 启动时报错，不进入运行期 |
 
-`RawEvent.payload` 超过 16 KiB 时，事件入口把原文写到 `state/events/oversize/<sha256>.json`，账本只留 `payload_hash`；清理责任归事件入口的维护任务。
+`RawEvent.payload` 超过 16 KiB 时，事件入口把原文写到 `state/events/oversize/<sha256>.json`，账本只留 `payload_hash`；清理责任归事件入口的 P1 维护任务（P0 只写不删）。
 
 ## 10. 用接口重画的流程图
 
@@ -1044,7 +1059,7 @@ sequenceDiagram
 
 ## 12. 留给 low design 的问题
 
-各部件细化文档已全部落在 `docs/design/` 下：[mcp_tool_surface.md](design/mcp_tool_surface.md)、[scheduler.md](design/scheduler.md)、[registry.md](design/registry.md)、[acp_client.md](design/acp_client.md)、[process_manager.md](design/process_manager.md)、[task_ledger.md](design/task_ledger.md)、[event_entry.md](design/event_entry.md)、[audit_log.md](design/audit_log.md)、[dashboard_export.md](design/dashboard_export.md)；装配与 CLI 的接线契约见 6.10，单独组件设计按需再拆。
+各部件细化文档已全部落在 `docs/design/` 下：[mcp_tool_surface.md](design/mcp_tool_surface.md)、[scheduler.md](design/scheduler.md)、[registry.md](design/registry.md)、[acp_client.md](design/acp_client.md)、[process_manager.md](design/process_manager.md)、[task_ledger.md](design/task_ledger.md)、[event_entry.md](design/event_entry.md)、[audit_log.md](design/audit_log.md)、[dashboard_export.md](design/dashboard_export.md)、[assembly.md](design/assembly.md)。
 
 仍未决、留给 low design 或后续迭代：
 
@@ -1052,5 +1067,8 @@ sequenceDiagram
 - ACP v2 的异步 `prompt` 取结果方式与超时归属；当前先锁 v1 + 回调。
 - elicitation 的线缆字段名与 `requestedSchema` 形状随 ACP SDK 版本不同，实现时按 SDK 核对。
 - `session/load` / `session/resume` 只在能力声明支持时使用，默认新建会话。
-- MCP 工具面启用 Streamable HTTP 后的 `mcpServers` 写法、令牌注入与能力降级。
-- 装配层按 6.10 映射现有配置：`AgentSpec.env` 的键名即 `env_keys`，`workdir` 缺省 `.`，`[process]` 段缺失时用默认值；不要求扩配置字段。
+- MCP 工具面启用 Streamable HTTP 后的 `mcpServers` 写法、令牌注入与能力降级（P1）。
+- MCP stdio shim 的背压、断线重连与多连接上限：P0 一条连接、不自动重连，P1 再补。
+- 外部 lead 的身份只靠本机同 uid + socket 文件 0600；P1 的 HTTP 才引入令牌。
+- hub 托管 lead（`spawn = true`）时的用户入口（ACP Agent 或 CLI 聊天循环）与 ACP 推送：P1。
+- 装配层按 6.10 与 [design/assembly.md](design/assembly.md) 映射现有配置：`AgentSpec.env` 的键名即 `env_keys`，`workdir` 缺省 `.`，`[process]` 段缺失时用默认值；新增 `role` / `spawn` / `capabilities` 三个字段。
