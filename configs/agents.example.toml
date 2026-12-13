@@ -2,29 +2,43 @@
 # 这里只描述"怎么启动"，不放密钥——密钥走 .env 里的环境变量。
 
 [hub]
-host = "127.0.0.1"
-# MCP 只在用 Streamable HTTP 传输时监听端口；纯 stdio 时该端口不会被占用
+state_dir = "state"
+# MCP 默认走 stdio shim + 本机 Unix socket，不占 TCP 端口
+transport = "stdio"
+mcp_socket = "state/run/mcp.sock"
+event_socket = "state/run/events.sock"
+# 仅 P1 的 Streamable HTTP 使用；P0 不监听
 mcp_port = 7341
-# 校验 MCP 请求的令牌所在环境变量名
 token_env = "AGENT_HUB_TOKEN"
 
 # 主 Agent：接用户任务、拆解、派给 worker。必须恰好一个 role = "lead"。
+# P0 的 lead 是外部 Agent：hub 不拉起它，spawn 必须为 false；
+# 用户在编辑器/DSH 的 MCP 配置里用 `alpaca_agent_hub mcp --stdio` 连 hub。
 [agents.main]
+role = "lead"
+spawn = false
 adapter = "dsh"
+capabilities = ["planning", "review"]
+# P0 不 spawn lead；command/args/env 保留给 P1 的 hub 托管模式，P0 不读取
 command = "npx"
 args = ["-y", "@deepseek-ai/dsh-acp"]
-role = "lead"
 env = { DSH_ACP_LOG_LEVEL = "info" }
 
 # worker：各自独立进程、独立凭据，接到的任务以 MCP 工具结果回报。
 [agents.claude-worker]
+role = "worker"
+spawn = true
 adapter = "claude"
+capabilities = ["code", "tests"]
 command = "npx"
 args = ["-y", "@agentclientprotocol/claude-agent-acp"]
 env = { ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY}" }
 
 [agents.codex-worker]
+role = "worker"
+spawn = true
 adapter = "codex"
+capabilities = ["code", "review"]
 command = "npx"
 args = ["-y", "@agentclientprotocol/codex-acp"]
 env = { OPENAI_API_KEY = "${OPENAI_API_KEY}" }

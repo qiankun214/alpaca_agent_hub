@@ -9,7 +9,7 @@
 | --- | --- | --- |
 | lead | 唯一面向用户的 Agent | 理解需求、拆解、派发、验收、汇总，是唯一出口 |
 | worker | 被 hub 拉起的执行 Agent | 一个会话一次只跑一个任务，不并发；也是 MCP 客户端 |
-| hub | 中枢进程 | 同时是 ACP 客户端、MCP 服务器、状态持有者；按 lead 的点名下发，不替 lead 选人 |
+| hub | 中枢进程 | 同时是 ACP 客户端（对 worker）、MCP 服务器（对 lead 与 worker）、状态持有者；按 lead 的点名下发，不替 lead 选人 |
 
 hub 只做三件事：**派活**（把 lead 点名的任务校验后交给指定 worker）、**记账**（任务状态机、消息与审计）、**中转**（进程管理、事件归一、worker 之间的消息转发）。它不替 Agent 思考，也不替用户拍板——派给谁由 lead 决定。
 
@@ -89,7 +89,7 @@ flowchart LR
 - **MCP 工具面**：根据 Agent 的工具调用校验身份与参数，翻译成入队、查询（成员问注册表、任务问账本）、收件箱读写、交结果，以及同一 turn 内等待结果（`task.wait` 长轮询），输出任务快照或投递回执。
 - **任务调度器**：根据 lead 在 `task.assign` 里点名的 worker 与注册表的占用状态，校验「在册、空闲、能力覆盖、一个 worker 一个任务」并下发派活指令，超时 `cancel` 后回报 lead；目标不可用就退回队列并按退避重试，重试耗尽或不可重试才说明原因，不自行换人。任务进入终态后，它读结果并经 ACP 客户端把终态通知投回 lead，再唤醒 `task.wait` 的等待者。
 - **注册表**：根据进程管理报来的启停与调度器写回的占用，维护每个 Agent 的身份、能力与忙闲，输出供 lead 选人的快照（附可拉起的模板）。
-- **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，并负责把结果与待决策投给 lead：lead 会话空闲时同一会话开新 turn 推送，忙或没有会话时落 lead 收件箱。
+- **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，并负责把结果与待决策投给 lead：P0 的 lead 是外部 Agent、hub 没有它的会话，统一写账本收件箱；P1 由 hub 托管 lead 且存在会话时才走 ACP 推送。
 - **进程管理**：根据配置里的 Agent 定义与 lead 指定的模板维护实例池（复用空闲实例或拉起新实例）并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
 - **任务账本**：根据调度器写入的任务、消息与事件变更落 SQLite，输出重启后供调度器恢复的历史。它只存「现在是什么状态」，发生过什么由审计日志承担。
 - **审计日志**：根据协议层、工具面、调度、进程管理与事件入口的每一次信息传递，按序追加 JSON Lines 并算哈希链，负责脱敏、按日轮转与保留期清理，输出可离线检索的事件流。它不参与业务判定，只记不改。
@@ -99,7 +99,7 @@ flowchart LR
 
 一个框只做一件事，所以不是一句话能说清的都被拆开了：hub 里的 MCP 工具面、调度器、注册表、ACP 客户端、进程管理、任务账本各占一个框，而不是笼统画一个「hub」。
 
-装配与 CLI 不属于运行部件：`build` / `start` / `stop` / `main` 的接线契约、配置映射与线程网关见 [top_design.md](top_design.md) 6.10，不单列组件框。
+装配与 CLI 不属于运行部件：`build` / `start` / `stop` / `main` 的接线契约、配置映射、MCP stdio 桥与线程网关见 [top_design.md](top_design.md) 6.10 与 [design/assembly.md](design/assembly.md)，不单列组件框。
 
 ## 一次派活：谁在哪一步做什么
 
@@ -174,12 +174,14 @@ sequenceDiagram
     L-->>U: 验收与汇总答复
 ```
 
+P0 的 lead 是外部 Agent、hub 没有它的会话，图中 `alt lead 会话空闲` 的推送分支不执行，一律走 `else` 落收件箱；P1 由 hub 托管 lead 时才启用推送分支。`wake_task` 与释放占用不受影响。
+
 四点说明：
 
 - **选人归 lead**：候选比较、任务与人的匹配、拆分粒度都在 lead 的推理里完成；hub 只维护可被查询的事实（谁在、谁忙、会什么），并守住「一个 worker 一个任务」这条硬约束。这样同一条任务每次派给谁可以被复盘（lead 的决策在对话里），hub 侧也不需要模型。
 - **复用与新建**：lead 点名在册 worker 就直接 `session/prompt`；点名模板时，调度器先找该模板的空闲实例，找到就复用，没有才走「进程管理拉起 → initialize → session/new」的完整握手。每个实例的 `agent_id` 形如 `模板名#n`，模板名本身不是实例名；同一模板可以有多个实例；实例都忙且全局进程数未满时再拉起，全局满时任务留在队列，等实例释放再派；实例总数受全局进程上限约束。新建贵在握手与冷启动，所以 lead 在 `agent.list` 里能直接看到谁空闲。
 - **注册与占用分工**：进程管理只负责把进程拉起来、向注册表登记在线与能力，占用由调度器写；两者都完成，这个 worker 才进入可派活状态。
-- **结果怎么回 lead**：`task.complete` 落账后由调度器读结果、经 ACP 客户端投递；lead 会话空闲就同一会话开新 turn 推送，忙或没有会话就落收件箱，同一条通知只走一条路。lead 也可以不等推送，在同一个 turn 里用 `task.wait` 长轮询等任务到终态（最多 60 秒），到点返回当前快照。
+- **结果怎么回 lead**：`task.complete` 落账后由调度器读结果、经 ACP 客户端投递；P0 的 lead 是外部 Agent，通知统一写账本收件箱，lead 下次调工具时随 `unread` 取到；lead 也可以不等通知，在同一个 turn 里用 `task.wait` 长轮询等任务到终态（最多 60 秒），或事后用 `task.progress` 拉进度。P1 若由 hub 托管 lead，才启用 ACP 推送并按忙闲二选一。
 
 各部件在这一单里的动作：
 
@@ -191,7 +193,7 @@ sequenceDiagram
 | 任务调度器 | 取队列、校验 lead 点名的 worker、下发、超时 `cancel` 并回报；终态后读结果、`notify_lead` 投递、`wake_task` 唤醒等待者 | 派活与启停指令、`LeadNotice` |
 | 注册表 | 回答能力与忙闲，登记与释放占用 | 候选快照、占用状态 |
 | 进程管理 | lead 点名模板时复用空闲实例或启动子进程、登记在线、交回连接 | stdio 连接 |
-| ACP 客户端 | 新 worker 走 initialize 与 session/new，之后发 prompt、收 update；按忙闲把结果与待决策推给 lead 或落收件箱 | 轮次、进度事件、`LeadDelivery` |
+| ACP 客户端 | 新 worker 走 initialize 与 session/new，之后发 prompt、收 update；P0 把结果与待决策写 lead 收件箱，P1 托管 lead 时才按忙闲推送 | 轮次、进度事件、`LeadDelivery` |
 | 任务账本 | 落任务、结果与事件，供重启恢复 | 可重放的历史 |
 | worker | 执行任务、报进度、交结果 | `task.complete` |
 
@@ -360,8 +362,8 @@ timeout_s = 180                                        # 从升级起算，含 l
 
 规则：
 
-- **用户只和 lead 对话**，worker 永远不直接触达用户。lead 空闲时 hub 用 ACP 推送待决策，lead 忙着就进收件箱，等它下次调工具时顺带取。
-- **结果与待决策走同一条投递通道**：任务终态与待决策都由 ACP 客户端投给 lead——空闲时同一会话开新 turn 推送，忙或没有会话时落收件箱；同一条通知只走一条路，推送与收件箱互斥，不双发。lead 也可以不靠推送，用 `task.wait` 在同一个 turn 内长轮询等终态；`task.wait` 是拉取，不占投递通道。
+- **用户只和 lead 对话**，worker 永远不直接触达用户。P0 的 lead 外部、没有 ACP 会话，待决策与结果都写 lead 收件箱，lead 下次调工具时顺带取；P1 托管 lead 且会话空闲时才 ACP 推送。
+- **结果与待决策走同一条投递通道**：任务终态与待决策都由 ACP 客户端投给 lead——P0 一律写收件箱；P1 托管 lead 且会话空闲时同一会话开新 turn 推送。同一条通知只走一条路，推送与收件箱互斥，不双发。lead 也可以不靠推送，用 `task.wait` 在同一个 turn 内长轮询等终态；`task.wait` 是拉取，不占投递通道。
 - **lead 判断要留痕**：自治决策必须在 `ask.answer` 里带一句理由，审计记 `decision_source = lead`，事后能逐条回看。lead 拿不准时一律转用户，不允许「猜一个放行」。
 - **只传结构化摘要**：worker 的自由文本不进用户视野，lead 必须重述成「工具、命令、路径、为什么」；防止 worker 借提示注入让用户替它执行操作。
 - **超时按拒绝**：从升级起算，默认 180 秒无人应答就拒绝并 `session/cancel`，任务置 `blocked` 而不是 `failed`，因为缺的是人的决定，不是执行失败；lead 补完信息可以让它重新排队。
@@ -467,10 +469,19 @@ timeout_s = 180                                        # 从升级起算，含 l
 
 约束：
 
-- **零端口**：hub 与看板都不 socket 监听，SSH 会话里也能看；这同时把「忘记关端口」这类风险消掉了。
+- **不开 TCP 端口**：hub 与看板都不监听 TCP，SSH 会话里也能看；本机的 Unix 域套接字（MCP 桥、事件入口）是文件，不占端口号，权限 0600。
 - **原子写**：先写临时文件再 `rename`，读者不会读到半截 JSON；导出间隔默认 2 秒，状态变更时立即再写一次。
 - **默认不落仓库**：状态目录默认在工作目录下的 `state/dashboard/`，已被 `.gitignore` 忽略，目录 `0700`、文件 `0600`；里面含命令行与工作目录，不入库。
 - **只读**：看板不发指令；暂停、重派、重启这类写操作推迟到读视图稳定之后。浏览器页与桌面窗口是只读消费方，其内部布局与控件不在组件设计范围，按看板导出的文件契约实现。
+
+## lead 接入与 MCP 传输
+
+P0 的 lead 是 hub 之外的 Agent：用户在自己的编辑器或 DSH 里运行它，它通过 hub 的命令行桥接入，不由 hub 拉起，也没有 ACP 会话。hub 的 MCP 工具面在本机 Unix 域套接字 `state/run/mcp.sock` 上监听（目录 0700、socket 0600），不开 TCP 端口；`alpaca_agent_hub mcp --stdio` 把 stdin/stdout 上的 MCP JSON-RPC 逐行转给这个 socket。
+
+- **worker**：hub 拉起 worker 后，ACP 的 `session/new` 用 `mcpServers` 拉起同一个 shim，env 带 socket 路径、实例名与 `role = "worker"`；shim 先发 `hub/hello`，hub 在注册表里核对实例名与角色。
+- **lead**：用户的 MCP 配置同样指向 `alpaca_agent_hub mcp --stdio`，env 的 `agent_id` 是配置里唯一的 lead 名、`role` 是 `lead`；hub 按配置校验，不接受未配置的 lead。lead 不进注册表，也不出现在 `agent.list` 的候选里。
+- **身份边界**：本机同 uid + socket 文件 0600 是 P0 的信任边界，请求参数里的 `agent_id` / `role` 一律忽略；P1 的 Streamable HTTP 才用令牌。
+- **结果投递**：P0 没有 lead 会话，`notify_lead` 只写账本收件箱；lead 靠每次工具返回的 `unread`、`task.wait` 或 `task.progress` 取结果。P1 若由 hub 托管 lead（`spawn = true` 且新增用户入口），才启用 ACP 推送。
 
 ## MCP 工具面
 
@@ -511,7 +522,7 @@ timeout_s = 180                                        # 从升级起算，含 l
 | `ask.pending` | lead | `task_id`（可选） | 待决策清单：类型（权限 / elicitation）、任务号、工具、命令、路径、选项、剩余秒数 |
 | `ask.answer` | lead | `question_id`、`decision`（`allow_once` / `reject` / `allow_always`）、`text` | 回填给 worker 的 ACP 应答；`text` 在 elicitation 时是答案、在 lead 自治时是一句理由；`allow_always` 只进本会话白名单；重复回答幂等 |
 
-工具面默认 stdio；启用 HTTP 传输时只绑 `127.0.0.1`。所有工具返回都带 `unread_peer` / `unread_event` 两个未读计数；任务类工具再带任务快照，worker 不需要额外查询接口。
+工具面默认 stdio：每个 Agent 的 `alpaca_agent_hub mcp --stdio` shim 连本机 Unix socket `state/run/mcp.sock`；显式启用 HTTP 是 P1，只绑 `127.0.0.1`。所有工具返回都带 `unread_peer` / `unread_event` 两个未读计数；任务类工具再带任务快照，worker 不需要额外查询接口。
 
 ## ACP 调用面
 
@@ -527,7 +538,7 @@ timeout_s = 180                                        # 从升级起算，含 l
 | hub 接收 | `elicitation` | Agent 向客户端要信息（askuser），同样升级给 lead，答案回填 |
 | 可选 | `session/load`、`session/resume` | 仅当握手声明支持时使用，否则退化为「新轮次 + 任务摘要上下文」 |
 
-注意 `session/new` 这一行：每个 Agent（lead 与所有 worker）都通过 `mcpServers` 挂到 hub 的 MCP 工具面，所以「谁都能调工具、谁都能被 @ 到」在协议层是同一件事——挂载点只有一个。
+注意 `session/new` 这一行：每个由 hub 拉起的 Agent（worker；P1 的托管 lead）都通过 `mcpServers` 挂到同一个 stdio shim，再由 shim 连 hub 的 MCP 工具面；外部 lead 用自己的 MCP 配置挂同一个 shim。挂载点只有一个，身份由 `hub/hello` 的 `agent_id` + `role` 决定。
 
 ## 状态、持久化与失败模式
 

@@ -51,18 +51,21 @@ alpaca_agent_hub 是一个多 Agent 编排中枢：它把若干个异构编码 A
 
 | 方向 | 协议 | 用到的原语 | 为什么是它 |
 | --- | --- | --- | --- |
-| hub → Agent（派活、打断、收进度） | ACP | `initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/update` 通知、`session/request_permission`、elicitation | ACP 就是为「客户端指挥 Agent」设计的，有会话、有轮次、有流式事件、有取消与权限协商。 |
+| hub → worker（派活、打断、收进度） | ACP | `initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/update` 通知、`session/request_permission`、elicitation | ACP 就是为「客户端指挥 Agent」设计的，有会话、有轮次、有流式事件、有取消与权限协商。 |
 | Agent → hub（接任务、交结果、收发消息、订阅事件） | MCP | `tools/call` 与 `tools/list` | Agent 侧唯一稳定的「主动动作」是调工具。MCP 已经是所有主流 Agent 的标配，接一次全线可用。 |
 
-两者不可互换：ACP 没有「Agent 主动给客户端发自由消息」的原语；MCP 没有「派活给另一个 Agent」的原语。hub 的位置是：对 Agent 是 MCP 服务器，对 Agent 进程是 ACP 客户端。
+两者不可互换：ACP 没有「Agent 主动给客户端发自由消息」的原语；MCP 没有「派活给另一个 Agent」的原语。hub 的位置是：对 Agent 是 MCP 服务器，对 worker 进程是 ACP 客户端；P0 的 lead 是外部 MCP 客户端，hub 不为它建 ACP 会话。
 
 ## 进程与端口
 
-- 每个 Agent 是 hub 拉起的一个子进程，默认 stdio 传输：一行一条 JSON，hub 写它的标准输入、读它的标准输出。**这种情况下不需要任何端口。**
-- MCP 服务默认 stdio，每个 Agent 子进程各连一份；显式启用 Streamable HTTP 时只绑 `127.0.0.1`（默认 `127.0.0.1:7341`），并且仍然不对外。
-- 结论：**纯 stdio 部署没有端口；只有显式配置 HTTP 传输或让远程 Agent 接入时才需要端口。**
+- 每个 worker 是 hub 拉起的一个子进程，默认 stdio 传输：一行一条 JSON，hub 写它的标准输入、读它的标准输出。**这种情况下不需要任何 TCP 端口。**
+- P0 的 lead 不是 hub 拉起的：用户在自己的编辑器/DSH 里运行它，它通过 `alpaca_agent_hub mcp --stdio` 桥接入 hub 的 MCP 工具面，也没有 ACP 会话。
+- MCP 服务默认 stdio：hub 在本机 Unix 域套接字 `state/run/mcp.sock` 上监听（目录 0700、socket 0600），每个 worker 由 `alpaca_agent_hub mcp --stdio` 桥接入，不是 TCP。
+- 外部 lead 也用同一个 shim：用户在自己的编辑器/DSH 的 MCP 配置里指向 `alpaca_agent_hub mcp --stdio`，env 给出 socket 路径、lead 名与 `role = "lead"`；hub 不拉起 lead。
+- 显式启用 Streamable HTTP 时只绑 `127.0.0.1`（默认 `127.0.0.1:7341`），并且仍然不对外；配置项 `[hub].transport = "http"`，这是 P1；P0 只接受 `"stdio"`。
+- 结论：**纯 stdio 部署没有 TCP 端口；只有显式配置 HTTP 传输或让远程 Agent 接入时才需要端口。**
 
-端口相关的约定：
+端口相关的约定（只适用于 P1 的 Streamable HTTP；P0 的 Unix socket 靠同 uid + 文件 0600，不用令牌）：
 
 - 只绑 `127.0.0.1`，不绑 `0.0.0.0`。
 - 请求必须带令牌，令牌从环境变量读取（配置项 `token_env`），不落配置文件。
@@ -87,7 +90,7 @@ hub 有三条不同的投递通道，互不混用：
 
 | 通道 | 谁收 | 怎么走 | 是否打断轮次 |
 | --- | --- | --- | --- |
-| lead 结果与待决策 | lead | ACP 客户端 `notify_lead`：lead 空闲时同一会话开新 turn 推送；忙或无会话时落 lead 收件箱；同一条通知只走一条路，24 小时去重 | 空闲时开新 turn，忙碌时不打断 |
+| lead 结果与待决策 | lead | ACP 客户端 `notify_lead`：P0 的 lead 是外部 Agent、hub 没有它的会话，统一写 lead 收件箱，lead 随下次工具返回的 `unread` 取；P1 由 hub 托管 lead 时才在空闲时开新 turn 推送。同一条通知只走一条路，24 小时去重 | P0 不打断；P1 推送时开新 turn |
 | worker 同侪消息 | worker | `peer.send` 落收件箱；worker 下次调任意工具时随返回带未读，或 `peer.inbox` 长轮询取；目标离线/终态回 `undeliverable` | 不打断；消息只进收件箱 |
 | 外部事件 | lead / worker | `event.inbox` 长轮询；事件入口落账本后 `on_event` 唤醒匹配的挂起项；`event.list` 按游标补取 | 不打断；worker 自己发起长轮询 |
 
@@ -130,8 +133,9 @@ queued → running → blocked → queued
 ## 权限与安全
 
 - **默认拒绝**：`session/request_permission` 未配置的一律拒绝；放行规则是「工具名 + 路径前缀」白名单。
+- **身份来自连接**：MCP 的 `agent_id` 与 `role` 由 stdio shim 的 `hub/hello` 绑定，请求参数里的身份字段一律忽略；lead 必须匹配配置里唯一的 lead，worker 必须在注册表里。P0 的信任边界是本机同 uid + socket 文件 0600，P1 的 HTTP 才用令牌。
 - **四档处理**：规则放行、硬性拒绝、lead 自治、用户拍板；配置项 `[permissions] escalation` 与 `lead_autonomy` 决定档位。硬性危险清单写死在 `acp/permissions.py`，配置只能加严。
-- **通知轮次**：lead 收到结果/待决策通知时开的轮次没有 `task_id`，不能用 `lead_autonomy`；改用 `notice_autonomy`（默认只开 `read_paths`）判档，其余直接拒绝。
+- **通知轮次（P1）**：只有 hub 托管 lead、存在 lead 会话时才会有通知轮次；该轮没有 `task_id`，不能用 `lead_autonomy`，改用 `notice_autonomy`（默认只开 `read_paths`）判档，其余直接拒绝。P0 的 lead 是外部 Agent，不产生通知轮次。
 - **升级给人**：判不了的请求先给 lead；lead 能判就 `ask.answer` 并带一句理由，判不了转用户。超时（默认 180 秒，从升级起算）按拒绝处理，任务置 `blocked`。
 - **决策留痕**：每次权限决定记 `decision_source`（规则 / lead / 用户 / 超时）。
 - **worker 不直接问用户**：elicitation 与权限同通道；worker 自由文本不原样呈现给用户。
@@ -165,10 +169,10 @@ queued → running → blocked → queued
 
 ## 里程碑
 
-- **P0 单工人闭环**：配置加载、拉起一个 worker、建会话、派活、收流式文本、结束回收。验收：命令行能派一个只读任务并打印完整回复。
-- **P1 多工人与任务台账**：任务表、六态状态机、调度器、结果汇总与失败重试。验收：一个任务派给指定 worker，结果能回到 lead。
-- **P2 同侪与事件**：`peer.*` 点对点消息、收件箱未读、外部事件入口与 `event.*` 长轮询；看板读视图。验收：两个 worker 就一个任务互相问一句，外部 CI 事件能唤醒订阅方。
-- **P3 安全与可观测**：权限四档、审计哈希链、HTTP 传输与令牌校验、看板审计健康。验收：越权调用被拒绝并留痕，审计可校验。
+本轮实现按 P0/P1 两级推进，分级明细见 [design/p0_p1.md](design/p0_p1.md)。
+
+- **P0 可运行闭环**：配置与装配、外部 lead 接入（MCP stdio 桥）、单/多 worker、任务台账与六态状态机、调度器、权限四档、同侪消息、外部事件的 socket/CLI 入口、看板读视图、审计写入与命令行查询。验收：lead 派一个任务，worker 交结果，lead 在收件箱或 `task.wait` 拿到；看板可见，审计可查；全程不开 TCP 端口。
+- **P1 容灾与运维**：进程异常重启与孤儿清理、调度器重启重建（`unfinished`/`reconcile`）、账本备份/恢复/schema 迁移/保留清理、审计完整性校验/轮转/保留、MCP HTTP 传输、桌面窗口、事件定时器与文件监视、ACP 会话恢复、模板热重载、hub 托管 lead 与用户入口/ACP 推送、MCP shim 断线重连。
 
 ## 失败模式与对策
 
@@ -187,7 +191,7 @@ queued → running → blocked → queued
 ## 代码结构与依赖方向
 
 ```
-cli / __main__
+cli / __main__ / assembly（组合根、配置、MCP stdio 桥）
    ↓
 mcp_server（MCP 工具）   acp（ACP 客户端）   gui（看板导出）
    ↓                        ↓                  ↓
@@ -196,7 +200,7 @@ hub（注册表 / 调度 / 账本 / 事件入口 / 存储）
 domain（纯数据） + errors
 ```
 
-规则：依赖只能向下；`domain` 不 import 任何项目内模块，`hub` 不 import `acp`、`mcp_server` 与 `gui`。细节见文末工程约定。
+规则：依赖只能向下；`domain` 不 import 任何项目内模块，`hub` 不 import `acp`、`mcp_server` 与 `gui`；`assembly` 是组合根，允许 import 全部实现并把回调接起来。细节见文末工程约定。
 
 ## 开放问题
 
@@ -240,7 +244,8 @@ domain（纯数据） + errors
 - `domain.py` 不 import 项目内任何其它模块，也不 import 第三方库，是所有层都能安全引用的底座。
 - `hub/` 只依赖 `domain` 与 `errors`，**不得** import `acp` 或 `mcp_server`，否则形成环。
 - `acp/` 与 `mcp_server/` 可以依赖 `hub`，但不能互相 import。
-- `cli.py` 只做参数解析与装配，业务逻辑放在包里，方便测试时不启进程。
+- `assembly.py` 是组合根，允许 import `acp`、`mcp_server`、`gui` 与 `hub` 的实现，负责构造、接线与 MCP stdio 桥；`hub/` 仍然不得反向 import 它。
+- `cli.py` 只做参数解析，把子命令交给 `assembly.main`；业务逻辑放在包里，方便测试时不启进程。
 
 两个命名上的坑：
 

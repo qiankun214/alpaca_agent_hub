@@ -16,7 +16,7 @@
 - **模板新建**：输入 lead 点名的 `TemplateName` 与 `TaskSpec`，输出新 worker 的一次完整派发。它用 `asyncio.to_thread` 调进程管理 `spawn`（同步阻塞到 `Popen` 与 `register` 都完成、返回 `ProcessInfo(state=ready)`），再取 `channel`、建会话、占用、派发；没有「等注册」轮询。失败时停掉半成品进程，不留下无人认领的 worker。
 - **轮次收尾**：输入 ACP 客户端回调的 `RoundOutcome`，输出「继续等结果」「催办」「判失败并释放」三种动作之一。任务是否完成只以 `task.complete` 为准，轮次结束本身不改变任务状态。
 - **权限超时交接**：输入 ACP 客户端回调的 `QuestionId`，输出「任务置 `blocked`、占用保留、经 ACP 投递 `awaiting_decision`」；它不裁决权限，只承担超时后的任务侧收尾。
-- **终态通知**：输入进入终态的任务号，最终得到一次 `LeadDelivery`。`done` 时用账本 `result` 读结果组 `LeadNotice(task_done)`，`failed` / `cancelled` 同理带原因；统一调 ACP 客户端 `notify_lead`，由它决定推送还是收件箱。通知发完后调 MCP 工具面 `wake_task`，让 `task.wait` 的等待者醒。
+- **终态通知**：输入进入终态的任务号，最终得到一次 `LeadDelivery`。`done` 时用账本 `result` 读结果组 `LeadNotice(task_done)`，`failed` / `cancelled` 同理带原因；统一调 ACP 客户端 `notify_lead`——P0 由 ACP 写 lead 收件箱，P1 托管 lead 且会话空闲时才推送。通知发完后调 MCP 工具面 `wake_task`，让 `task.wait` 的等待者醒。
 - **撤回**：输入 `TaskId` 与 `reason`，输出 `Ack`。它按任务当前状态分别处理队列项、轮次、占用与定时器，任务置 `cancelled` 后不再参与调度。
 - **释放**：输入 `AgentId`，输出一次幂等的占用释放与任务处置。它同时是进程管理 `on_exit` 的接收端和 `task.complete` 之后的释放入口；按账本状态决定「只释放」「判失败」「回队列」还是「取消」。
 - **计时**：输入截止时间、轮次开始时间、宽限期与重试退避，输出一次到点动作。截止时间、轮次超时、宽限、`blocked` 存活期、派发退避共用一套定时器。
@@ -327,7 +327,7 @@ flowchart TB
 | `release_agent` | 按账本状态释放占用或改判任务 | `AgentId`、`RequestMeta` | 无 |
 | `on_timer` | 按 `TimerKind` 路由到期动作，校验代次 | `TimerEntry` | 无 |
 | `expire_task` | 截止时间到期的统一出口 | `TaskId` | 状态迁移 |
-| `notify_lead` | 组装 `LeadNotice` 并调 ACP 客户端投递 | `TaskId`、`LeadNotice.kind`、`state`、`summary`、`reason`、`refs`、`RequestMeta` | `LeadDelivery` |
+| `notify_lead` | 组装 `LeadNotice` 并调 ACP 客户端投递（P0 收件箱，P1 才推送） | `TaskId`、`LeadNotice.kind`、`state`、`summary`、`reason`、`refs`、`RequestMeta` | `LeadDelivery` |
 | `wake_task` | 终态迁移后唤醒 `task.wait` 等待者 | `TaskId`、`TaskView` | 无（工具面内部回调） |
 | `reconcile` | 启动时按账本未完成任务重建内存 | `tuple[Task, ...]` | 重建结果 |
 | `queue_index` | 按 lead 点名目标分桶的队列 | `QueueEntry` | 队首 / 移除结果 |
