@@ -201,7 +201,7 @@ Agent 忙闲。
 | `adapter` | `str` | 适配器：`claude` / `codex` / `dsh` / `gemini` | 无 |
 | `command` | `str` | 启动命令 | 无 |
 | `args` | `tuple[str, ...]` | 命令参数 | `()` |
-| `workdir` | `str` | 工作目录 | 无 |
+| `workdir` | `str` | 工作目录；缺省为 hub 工作目录 `.` | `"."` |
 | `env_keys` | `tuple[str, ...]` | 需要注入的环境变量键名，只存键不存值 | `()` |
 
 `agent_id` 由 `template.name` 派生：一个模板同时只有一个存活进程；需要并行实例时配多个模板名。
@@ -603,7 +603,7 @@ lead 的答复，`ask.answer` 的请求体。
 
 ### 5.36 RoundOutcome
 
-一次轮次结束的回调参数；`on_round_finished` 的入参。
+一次轮次结束的回调参数；`on_round_finished` 的入参。ACP 客户端产出时 `round_id` / `session_id` / `trace_id` / `finished_at` 均非空；调度器接收侧保留可空以兼容旧回调，缺省时按 `task_id` 生成审计用追踪号。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -1052,4 +1052,4 @@ sequenceDiagram
 - elicitation 的线缆字段名与 `requestedSchema` 形状随 ACP SDK 版本不同，实现时按 SDK 核对。
 - `session/load` / `session/resume` 只在能力声明支持时使用，默认新建会话。
 - MCP 工具面启用 Streamable HTTP 后的 `mcpServers` 写法、令牌注入与能力降级。
-- 配置层补齐 `workdir` 与 `[process]` 段：当前示例与 `AgentSpec` 还未提供，装配层按 6.10 的契约实现时一并补。
+- 装配层按 6.10 映射现有配置：`AgentSpec.env` 的键名即 `env_keys`，`workdir` 缺省 `.`，`[process]` 段缺失时用默认值；不要求扩配置字段。

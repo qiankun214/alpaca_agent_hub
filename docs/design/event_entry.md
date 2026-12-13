@@ -1070,7 +1070,7 @@ flowchart TD
 | 接收 | `transport`、`source`、`bytes`、`line_hash`、`received_at` | 原始行、对端路径 |
 | 归一化 | `type`、`task_id`、`payload_bytes`、`payload_hash`、`occurred_at`、`oversize`（是否归档） | 载荷正文、归档文件内容 |
 | 落库 | `event_id`、`seq`、`ledger_result` | 账本 SQL、写事务细节 |
-| 唤醒 | `woken`（`on_event` 返回的 `poll_id` 列表长度）、`wake_result`（`ok` / `error` / `skipped`）、`wake_ms` | 订阅方列表、过滤条件 |
+| 唤醒 | `woken`（`on_event` 同步匹配到的 `poll_id` 数；跨线程调度时为 0，不代表没唤醒）、`wake_result`（`ok` / `error` / `skipped`）、`wake_ms` | 订阅方列表、过滤条件 |
 
 规则：
 

@@ -40,7 +40,7 @@
 | hub 装配层 | `export(snapshot, meta)` | 同步调用 | 手动导出或由 `schedule` 线程调用；传入已组装的 `Snapshot` |
 | hub 生命周期 | `schedule(interval_s)`、`close(timeout_s)` | 同步调用 | 启动时拉起后台线程，关闭时停线程并做最后一次写 |
 | 注册表 | `page(AgentQuery)` | 同步读取 | 在 hub 事件循环上调用，只取 `agents`，忽略 `templates` |
-| 任务账本（SQLite） | 自开只读连接，读 `tasks` / `task_results` / `task_events` | 同步读取 | `mode=ro`，不占账本 `read_pool`、不经过 `page`；六态分列与时间线都从这三张表读 |
+| 任务账本（SQLite） | 自开只读连接，读 `tasks` / `task_results` / `task_events` / `progress_events` | 同步读取 | `mode=ro`，不占账本 `read_pool`、不经过 `page`；六态分列与时间线都从这四张表读 |
 | 进程管理 | `list_status()` | 同步读取 | 一次取全量 `ProcessInfo`，按 `agent_id` 映射；缺行跳过 |
 | 注册表 / 任务账本 / 进程管理（经 hub 装配层转发） | `mark_dirty(source)` | 单向通知 | 成功改变状态后置脏并唤醒导出线程；不等待、不失败 |
 | 审计日志 → `state/audit/status.json` | 读 `mode` / `backpressure` / `generated_at` | 只读消费 | 只做审计健康计数；不读卷、`spool/`、链，也不写审计 |
@@ -232,7 +232,7 @@ flowchart TB
 
 ### 4.3 SnapshotDiff
 
-两次快照之间的 Agent 与进程差异，`append_events` 据此生成对应事件；任务时间线来自 `LedgerRows`，不在这里差分。
+两次快照之间的 Agent 与进程差异，`append_events` 据此生成对应事件；任务状态与进度时间线来自 `LedgerRows`，不在这里差分。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -270,14 +270,14 @@ flowchart TB
 | `seq` | `Seq` | 看板事件序号，跨重启从文件尾部续号 | 无 |
 | `key` | `str` | 幂等键，重试或重启后据此跳过重复行 | 无 |
 | `at` | `Timestamp` | 事件发生时间；任务事件取 `task_events.at`，Agent/进程取本次 `generated_at` | 无 |
-| `kind` | `str` | `task.state` / `agent.state` / `process.state` / `dashboard.start` | 无 |
+| `kind` | `str` | `task.state` / `task.progress` / `agent.state` / `process.state` / `dashboard.start` | 无 |
 | `task_id` | `TaskId \| None` | 关联任务 | `None` |
 | `agent_id` | `AgentId \| None` | 关联 Agent | `None` |
 | `from_state` | `str \| None` | 变化前状态；新建为 `None` | `None` |
 | `to_state` | `str \| None` | 变化后状态 | `None` |
 | `summary` | `str` | 一行摘要，最多 200 字符 | `""` |
 
-`key` 的生成规则：任务事件用 `task:<task_id>:<账本 task_events.seq>`，同一条账本事件跨重试稳定；Agent 事件用 `agent:<agent_id>:<from_state>:<to_state>:<since>`，进程事件用 `process:<agent_id>:<from_state>:<to_state>:<restarts>:<since>`，`since` 是 4.3 里上次基线的时间；启动事件用 `start:<generated_at>`。同一批事件重试时任务 `seq` 与 `since` 都不变，键相同，可据此跳过已写入的行；启动事件是唯一例外，首轮写失败重试可能留下两条 `dashboard.start`，不影响四项数据，时间线可接受。
+`key` 的生成规则：任务事件用 `task:<task_id>:<账本 task_events.seq>`；进度事件用 `progress:<task_id>:<账本 progress_events.seq>`，同一条账本事件跨重试稳定；Agent 事件用 `agent:<agent_id>:<from_state>:<to_state>:<since>`，进程事件用 `process:<agent_id>:<from_state>:<to_state>:<restarts>:<since>`，`since` 是 4.3 里上次基线的时间；启动事件用 `start:<generated_at>`。同一批事件重试时任务 `seq` 与 `since` 都不变，键相同，可据此跳过已写入的行；启动事件是唯一例外，首轮写失败重试可能留下两条 `dashboard.start`，不影响四项数据，时间线可接受。
 
 ### 4.7 ExportHealth
 
@@ -343,6 +343,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | `snapshot` | `Snapshot \| None` | 上次差分基线；首次为 `None` | `None` |
 | `last_task_event_seq` | `Seq` | 已写进时间线的最大 `task_events.seq` | `0` |
+| `last_progress_seq` | `Seq` | 已写进时间线的最大 `progress_events.seq` | `0` |
 | `events_tail` | `tuple[DashboardEvent, ...]` | 上次写进 `state.js` 的事件尾部，降级发布复用 | `()` |
 | `generated_at` | `Timestamp \| None` | 上次基线的生成时间，用于防时钟回拨 | `None` |
 
@@ -350,15 +351,16 @@ flowchart TB
 
 ### 4.11 LedgerRows
 
-`read_ledger` 用只读连接在一个读事务里取回的一组行；`tasks` 与 `events` 可以由两次调用分别取，不保证跨调用同一快照。
+`read_ledger` 用只读连接取回的一组行；`tasks`、`task_events` 与 `progress_events` 可以由多次调用分别取，不保证跨调用同一快照。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `tasks` | `tuple[Task, ...]` | 六态当前任务，按状态与 `updated_at` / `task_id` 排序 | `()` |
 | `results` | `dict[TaskId, str]` | 最近一段 `task_results.summary`，按 200 字符截断，只给时间线摘要 | `{}` |
 | `events` | `tuple[TaskEvent, ...]` | `seq > last_task_event_seq` 的任务事件，按 `seq` 升序，最多 200 条 | `()` |
+| `progress` | `tuple[ProgressEvent, ...]` | `seq > last_progress_seq` 的进度事件，按 `seq` 升序，最多 200 条 | `()` |
 
-三张表按 `task_ledger.md` 5.2 的列名直接读：`tasks` 提供六态与卡字段，`task_events` 提供时间线与 `task_id` / `from_state` / `to_state` / `cause` / `at`，`task_results` 只取 `summary` 做 `done` 事件的摘要；结果正文不写进 `Snapshot`。生成事件时 `task.state` 的 `summary` 优先用 `results[task_id]`（`to_state = done` 且找得到结果），否则用 `event.cause`，两者都截断 200 字符。账本 schema 改列或改枚举时，本模块必须同步改这三条查询。
+四张表按 `task_ledger.md` 5.2 的列名直接读：`tasks` 提供六态与卡字段，`task_events` 提供状态时间线与 `task_id` / `from_state` / `to_state` / `cause` / `at`，`task_results` 只取 `summary` 做 `done` 事件的摘要，`progress_events` 提供执行进度时间线（`task_id` / `kind` / `summary` / `at`）；结果正文不写进 `Snapshot`。生成事件时 `task.state` 的 `summary` 优先用 `results[task_id]`（`to_state = done` 且找得到结果），否则用 `event.cause`，两者都截断 200 字符。账本 schema 改列或改枚举时，本模块必须同步改这些查询。
 
 ### 4.12 AuditHealth
 
@@ -417,23 +419,25 @@ window.__HUB_EVENTS__ = <事件尾部 JSON 数组>;
 - **重试**：`atomic_write` 整体重试 1 次（新建临时文件）；仍失败就放弃本次文件，保留旧文件，记失败。
 - **多文件顺序**：先追加 `events.jsonl`，再写 `state.js`，最后写 `state.json`。事件先落盘，保证 `state.js` 里的 `__HUB_EVENTS__` 不会比文件本身新；浏览器优先拿到新快照，桌面最多晚一个写盘间隔。
 - **多文件不是事务**：`state.js` 成功而 `state.json` 失败时，两个文件短暂不同代；失败方保留旧文件，`schedule` 保持脏标记，下一轮重写。查看器各自读到的文件都是完整的，不会解析失败。
-- **事件先推进基线**：`append_events` 成功后就更新 `LastSnapshot` 的快照、`last_task_event_seq` 与事件尾部，再写 `state.js` / `state.json`。这样状态文件写失败后的重试不会重复追加事件，只会补写文件；如果进程在写文件前崩溃，内存基线丢失，重启后首轮只写 `dashboard.start`，也不会重复事件。
+- **事件先推进基线**：`append_events` 成功后就更新 `LastSnapshot` 的快照、`last_task_event_seq`、`last_progress_seq` 与事件尾部，再写 `state.js` / `state.json`。这样状态文件写失败后的重试不会重复追加事件，只会补写文件；如果进程在写文件前崩溃，内存基线丢失，重启后首轮只写 `dashboard.start`，也不会重复事件。
 - **`index.html`**：缺失时从包内复制（同样走 `atomic_write`）；已存在时不覆盖，即使与包内版本不同，只记一条日志，避免抹掉用户自定义页。
-- **`events.jsonl` 追加**：用 `O_APPEND | O_CREAT | O_WRONLY` 与 `0600` 打开，把本批所有行拼成一个字节串一次写入，再 `fsync`；不逐行打开、不逐行 `fsync`。追加前按 4.6 的 `key` 去重：`seen_keys` 在启动时从文件尾部 `events_keep_lines` 行建立，滚动后只保留尾部键；命中键的行直接跳过，不分配新 `seq`。启动时检查文件末尾：最后一个字节不是 `\n` 时，截断到最后一个 `\n`，丢弃可能写了一半的最后一行，并记一条日志；中间解析失败的行保留，查看器跳过并计数。
+- **`events.jsonl` 追加**：用 `O_APPEND | O_CREAT | O_WRONLY` 与 `0600` 打开，把本批所有行拼成一个字节串一次写入，再 `fsync`；不逐行打开、不逐行 `fsync`。将 `task_events` 与 `progress_events` 按各自的 `seq` 做归并排序（两者共用账本全局序号），再按 4.6 的 `key` 去重：`seen_keys` 在启动时从文件尾部 `events_keep_lines` 行建立，滚动后只保留尾部键；命中键的行直接跳过，不分配新 `seq`。启动时检查文件末尾：最后一个字节不是 `\n` 时，截断到最后一个 `\n`，丢弃可能写了一半的最后一行，并记一条日志；中间解析失败的行保留，查看器跳过并计数。
 - **滚动**：追加前若「当前大小 + 本批大小 > `events_max_bytes`」，先读尾部 `events_keep_lines` 行，用 `atomic_write` 重写 `events.jsonl`，再追加本批。滚动期间读者可能短暂读到旧文件或新文件，两者都是完整行；滚动不重置 `seq`，新事件继续从文件尾部的最大 `seq` 加一。
 - **读者不会读到半截 JSON**：`state.json` 与 `state.js` 只会被 `rename` 整体替换；`events.jsonl` 的一行在单次 `write` 内完成，且启动时修复尾行。这是本模块对查看器的核心承诺。
 
 ### 5.4 快照组装、排序与时间
 
 - **Agent**：注册表 `page(AgentQuery(capability=None))` 一次取回全部在册 Agent；只取 `agents`，忽略 `templates`。按 `agent_id` 升序写入 `Snapshot.agents`；`offline` 的 Agent 也保留，隐藏会让看板误以为名字不存在。
-- **账本连接**：调度线程持有一条 `sqlite3` 只读连接，按 `mode=ro` 打开 `state/hub.db`；手动导出在调用线程临时开一条，用完关闭。连接不跨线程共享、不借账本 `read_pool`、不开写连接、不设长事务。每次 `read_ledger` 调用在自己的读事务里完成；`tasks` 与 `task_events` 是两次调用，不保证跨调用同一快照，允许事件与卡片差一个周期（事件可能比卡片新）。
-- **任务**：直接查 `tasks`：六个状态各一次 `WHERE state = ? ORDER BY updated_at DESC, task_id DESC LIMIT <每态上限> + 1`；`task_results` / `task_events` 的读取见 4.11 与 8.1。组装顺序固定为 `queued`、`running`、`blocked`、`done`、`failed`、`cancelled`，同状态内按 `updated_at` 降序、`task_id` 降序；裁剪见 5.5。
-- **进程**：调进程管理 `list_status()` 一次取全量 `ProcessInfo`，按 `agent_id` 映射到 `Snapshot.agents`；没有对应行的 Agent 跳过。`ProcessInfo.command` 超过 512 B 时按 UTF-8 字节截断并加 `…`，环境变量值不进入 `ProcessInfo`，也不由导出补写。`ProcessInfo` 已含 `workdir` 与 `stdio_held`，进程表直接展示工作目录与 stdio 是否在握，导出不自行拼路径、不推断句柄状态。
+- **账本连接**：调度线程持有一条 `sqlite3` 只读连接，按 `mode=ro` 打开 `state/hub.db`；手动导出在调用线程临时开一条，用完关闭。连接不跨线程共享、不借账本 `read_pool`、不开写连接、不设长事务。每次 `read_ledger` 调用在自己的读事务里完成；`tasks`、`task_events` 与 `progress_events` 是多次调用，不保证跨调用同一快照，允许事件与卡片差一个周期（事件可能比卡片新）。
+- **任务卡片**：字段直接来自 `Task`，含目标、截止时间、`assignee`、`attempts`（重试次数）；看板只读，不计算新的重试次数。
+- **任务**：直接查 `tasks`：六个状态各一次 `WHERE state = ? ORDER BY updated_at DESC, task_id DESC LIMIT <每态上限> + 1`；`task_results` / `task_events` / `progress_events` 的读取见 4.11 与 8.1。组装顺序固定为 `queued`、`running`、`blocked`、`done`、`failed`、`cancelled`，同状态内按 `updated_at` 降序、`task_id` 降序；裁剪见 5.5。
+- **Agent 卡片**：字段来自 `AgentDescriptor`（名称、能力、忙闲、当前任务、pid、`started_at`）；「最近事件」从本次时间线里按 `agent_id` 取最近一条，没有则留空。
+- **进程**：调进程管理 `list_status()` 一次取全量 `ProcessInfo`，按 `agent_id` 映射到 `Snapshot.agents`；没有对应行的 Agent 跳过。`ProcessInfo.command` 已由进程管理打码，超过 512 B 时按 UTF-8 字节截断并加 `…`，环境变量值不进入 `ProcessInfo`，也不由导出补写、不回落原始 argv。`ProcessInfo` 已含 `workdir` 与 `stdio_held`，进程表直接展示工作目录与 stdio 是否在握，导出不自行拼路径、不推断句柄状态。
 - **时间**：`generated_at` 取组装开始时的 UTC 时间；如果比上次快照的 `generated_at` 早（时钟回拨），取上次值加 1 毫秒，保证严格递增。`collected_at` 只用于日志，不写进 `Snapshot`。
 - **审计健康**：`read_audit_status` 读 `state/audit/status.json`；`mode = ok` 时 `audit_degraded = 0`，`degraded` / `fatal` 时为 `1`，`backpressure` 原样映射为 `audit_backpressure`，`audit_last_ok_at` 直接取 `status.json` 的 `last_ok_at` 转 epoch 秒（审计在 `mode = ok` 时写入本次 `generated_at`，降级/致命时为 `null`），`null` 或字段缺失时记 `0`。文件缺失、JSON 损坏时置 `audit_degraded = 1`、`audit_last_ok_at = 0`，记一条日志，**不让整次导出失败**。
 - **计数**：`assemble_snapshot` 末尾调用 `build_counters`，从裁剪后的 `agents` / `tasks` / `processes`、当前 `ExportHealth` 与 `AuditHealth` 生成 4.9 的键；`export_ok` 在组装时先按健康状态给值，`export` 在序列化前把本次要写的快照置 `export_ok = 1`、`export_last_ok_at` 为当前时间，`export_failed_at` 保留最近失败时间；写盘失败时文件没有替换，旧文件里的 `export_ok` 仍是 `0`。
 - **排序稳定**：同一份状态每次组装出同样的顺序，便于查看器对比与测试断言；`Snapshot` 的元组不依赖字典遍历顺序。
-- **首轮与不补历史**：启动时把 `last_task_event_seq` 初始化为账本里的 `max(0, MAX(task_events.seq) - events_tail)`，首轮最多取最近 200 条，不补更早历史；之后按 `seq > last_task_event_seq` 增量取。更早的历史在账本与审计里。
+- **首轮与不补历史**：启动时把 `last_task_event_seq` 初始化为账本里的 `max(0, MAX(task_events.seq) - events_tail)`，`last_progress_seq` 同理取 `max(0, MAX(progress_events.seq) - events_tail)`；首轮两张表各最多取最近 200 条，合并后按 `seq` 排序取尾部 200 条，不补更早历史；之后分别按 `seq > last_task_event_seq` 与 `seq > last_progress_seq` 增量取，再合并按 `seq` 排序。更早的历史在账本与审计里。
 
 ### 5.5 裁剪与配额
 
@@ -474,13 +478,13 @@ window.__HUB_EVENTS__ = <事件尾部 JSON 数组>;
 | 阶段 | 典型原因 | 处理 | 文件结果 |
 | --- | --- | --- | --- |
 | `assemble` | 注册表 `page` 抛错、账本只读连接打开或 `tasks` 查询失败、`provider` 超时 | `record_failure`；用上次快照发布降级版；保持脏标记 | `state.js` / `state.json` 数据仍是上次，`export_ok = 0`；没有上次快照时写空快照 |
-| `events` | `task_events` / `task_results` 读取失败、`events.jsonl` 追加失败、滚动重写失败 | `record_failure`；**不写** `state.js` / `state.json`，保留旧文件；保持脏标记 | 旧文件不动，避免时间线领先于状态 |
+| `events` | `task_events` / `task_results` / `progress_events` 读取失败、`events.jsonl` 追加失败、滚动重写失败 | `record_failure`；**不写** `state.js` / `state.json`，保留旧文件；保持脏标记 | 旧文件不动，避免时间线领先于状态 |
 | `serialize` | 快照字段异常、JSON 编码失败 | `record_failure`；**不写** `state.js` / `state.json`，保留旧文件；保持脏标记 | 旧文件不动 |
 | `write` | 磁盘满、只读文件系统、权限被改 | `record_failure`；重试 1 次；仍失败保留旧文件；保持脏标记 | 旧文件不动；临时文件清掉 |
 
 - **进程取数失败不拖垮整次导出**：`list_status()` 抛错时把 `processes` 置空、`process_errors` 记原因，注册表与账本部分照常组装；单个 `ProcessInfo` 字段异常只跳过该行。
 - **审计状态不可读不拖垮导出**：`status.json` 缺失、JSON 损坏或 `last_ok_at` 缺失时，`audit_degraded = 1`、`audit_last_ok_at = 0`，记日志后继续写状态文件；审计故障只让查看器标红，不停止看板。
-- **降级发布**：`publish_degraded` 复制 `last_snapshot`（没有则用空快照），把 `counters.export_ok` 置 `0`、`export_failed_at` 置当前 epoch 秒，`export_last_ok_at` 沿用上次成功值；然后按正常序列化与原子写发布。降级发布**不更新 `last_snapshot`**，恢复后 Agent/进程仍按上次快照差分，任务事件按 `last_task_event_seq` 补，失败期间发生的变化会在恢复后的第一轮补进时间线。降级发布不追加 `events.jsonl`，避免在故障路径上再扩大写失败面；失败原因进应用日志与审计。
+- **降级发布**：`publish_degraded` 复制 `last_snapshot`（没有则用空快照），把 `counters.export_ok` 置 `0`、`export_failed_at` 置当前 epoch 秒，`export_last_ok_at` 沿用上次成功值；然后按正常序列化与原子写发布。降级发布**不更新 `last_snapshot`**，恢复后 Agent/进程仍按上次快照差分，任务事件与进度事件分别按 `last_task_event_seq` / `last_progress_seq` 补，失败期间发生的变化会在恢复后的第一轮补进时间线。降级发布不追加 `events.jsonl`，避免在故障路径上再扩大写失败面；失败原因进应用日志与审计。
 - **限频**：降级快照最多每 `error_publish_interval_s = 10` 秒重写一次；同类失败最多每 `error_audit_interval_s = 60` 秒写一条审计。两者都不改变「每个失败都记日志」。
 - **恢复**：`record_success` 在连续失败后第一次成功时返回「恢复」，`export_ok` 回到 `1`，写一条恢复审计；`export_failed_at` 保留上次失败时间供查看器显示。恢复不追加 `events.jsonl` 行，时间线只记录业务变化与启动。
 - **谁记失败、谁记成功**：`export` 在自己的校验、事件、序列化、写盘失败时先 `record_failure` 再抛出；`schedule` 在整轮 `export` 返回成功后调 `record_success`。手动导出失败也会记健康，但没有调度线程收尾，下一次调度成功时再关窗口。
@@ -501,7 +505,7 @@ window.__HUB_EVENTS__ = <事件尾部 JSON 数组>;
 
 - **启动**：读配置 → 确保 `state/` 与 `state/dashboard/`（`0700`）→ 清理过期临时文件 → 确保 `index.html` → 打开账本只读连接，读 `MAX(task_events.seq)` 并回退 `events_tail` 初始化 `last_task_event_seq` → 从 `events.jsonl` 尾部读最大 `seq`（文件不存在或尾行损坏时从 1 开始）→ 首轮导出。**不把旧 `state.json` 当作差分基线**，避免重启后重复生成上次已经写过的事件；旧文件在首轮成功后被覆盖。
 - **崩溃**：进程被杀时可能留下临时文件或半行事件；下次启动按 5.3 清理临时文件、修复尾行。旧 `state.json` / `state.js` 仍然是完整文件，查看器不会解析失败，只是 `generated_at` 较旧。
-- **重启后的时间线**：`events.jsonl` 的 `seq` 从尾部续号；`last_task_event_seq` 从账本尾部回退 200 条重新扫一遍，已写过的行按 `key` 去重，因此不会重复，但只回看最近 200 条，更早的不补。空档在审计与账本里。
+- **重启后的时间线**：`events.jsonl` 的 `seq` 从尾部续号；`last_task_event_seq` 与 `last_progress_seq` 分别从账本尾部回退 200 条重新扫一遍，已写过的行按 `key` 去重，因此不会重复，但只回看最近 200 条，更早的不补。空档在审计与账本里。
 - **关闭**：`close` 先置停止标志，再让线程做最后一次导出；最后写失败只记日志，不阻塞 hub 退出。关闭后不再响应 `mark_dirty`，也不接受新的 `export` 调用（返回 `unavailable`）。
 - **不做 schema 迁移**：`state.json` 加字段时靠查看器忽略未知字段；`schema_version` 变化才需要改查看器，导出端不读旧文件做迁移。
 - **账本 schema 版本**：只读连接打开后读 `PRAGMA user_version`；高于本模块支持的版本时 `read_ledger` 返回 `unavailable` 并记日志，不改库、不猜列；见 12.4。
@@ -634,13 +638,13 @@ sequenceDiagram
 5. `diff_snapshot` 读 `last_snapshot` 里的快照与事件尾部；首次导出时为空。
 6. `last_snapshot` 返回上次快照或 `None`，`None` 表示这是本次进程首轮。
 7. `diff_snapshot` 返回 `SnapshotDiff`；首轮只置 `started = True`，任务事件另从账本读。
-8. `export` 调 `read_ledger`，输入 `last_task_event_seq`，用只读连接取增量任务事件与 `done` 事件的结果摘要。
-9. `read_ledger` 返回 `LedgerRows`（`task_events` 按 `seq` 升序、`task_results.summary` 已截断 200 字符）。
+8. `export` 调 `read_ledger`，输入 `last_task_event_seq` 与 `last_progress_seq`，用只读连接取增量任务事件、进度事件与 `done` 事件的结果摘要。
+9. `read_ledger` 返回 `LedgerRows`（`task_events` 与 `progress_events` 各按 `seq` 升序、`task_results.summary` 已截断 200 字符）。
 10. `export` 调 `append_events`，输入 `LedgerRows`、`SnapshotDiff` 与本次 `generated_at`，要求生成事件行并按 `seq` 递增。
 11. `append_events` 先按 `key` 跳过 `seen_keys` 里已有的行，再把剩余行拼成一批追加到 `events.jsonl` 并 `fsync`；必要时先按 5.3 滚动（滚动复用 `atomic_write`，本图只画非滚动路径）。
 12. 状态目录确认落盘并把新的最大 `seq` 返回给 `append_events`。
 13. `append_events` 返回本次新增事件与尾部 200 条，供 `state.js` 内嵌。
-14. `export` 更新 `last_snapshot`、`last_task_event_seq` 与事件尾部；此后即使状态文件写失败，重试也不会重复追加事件。
+14. `export` 更新 `last_snapshot`、`last_task_event_seq`、`last_progress_seq` 与事件尾部；此后即使状态文件写失败，重试也不会重复追加事件。
 15. `export` 调 `ensure_index_html`，输入状态目录；页面不存在时复制包内 `index.html`，存在时保留。
 16. `index.html` 资源返回「已存在 / 已复制 / 警告」；包内资源缺失只警告，不中断导出。
 17. `export` 调 `serialize`，输入规范化快照与第 13 步的事件尾部，生成 `state.js` 与 `state.json` 两份字节。
@@ -1036,7 +1040,7 @@ flowchart TD
 以下是本文与上游文档的差异；已同步的标「已同步」，仍需上游 MR 跟进的标「待同步」。
 
 - **已同步：看板读账本的方式（与 `task_ledger` 5.1 对齐）**：5.1 已允许看板自己开 `mode=ro` 的只读连接读同一个库；本文按此执行，不占账本 `read_pool`、不经过 `page`，直接按 5.2 的列读 `tasks` / `task_results` / `task_events`，5.1 不需要再补句。代价是账本 schema 改列或改枚举时本模块必须同步改 5.4 的查询。
-- **已决策：时间线只覆盖状态事件**：本文从 `task_events` 取增量（首轮最近 200）并把 `cause` 写进摘要，能覆盖派活、状态迁移、交结果；`progress_events` 仍只有按任务的 `progress(task_id, since_seq)`，**本期不把进度事件入线**，lead 要看执行到哪一步用 `task.progress`。`recent_progress` 全局查询留作后续（见 13.2），不在本期扩账本接口。
+- **已同步：时间线覆盖状态与进度**：本文从 `task_events` 取状态事件，从 `progress_events` 取进度事件；两者按全局 `seq` 合并排序，首轮各取最近 200 条、合并后取尾部 200 条。进度事件以 `task.progress` 入线，摘要取 `ProgressEvent.summary`；`task.state` 仍取 `cause`/结果摘要。账本 5.1 已允许看板只读连接读 `progress_events`。
 - **已同步：`Snapshot.counters` 的契约键**：top_design 5.29 已把 `tasks_truncated`、`export_ok`、`export_failed_at`、`export_last_ok_at`、`stale_after_s`、`audit_backpressure`、`audit_degraded`、`audit_last_ok_at` 写进跨组件契约；本文 4.9 解释这些键与其余计数键（`schema_version`、`agents_*`、`tasks_*`、`processes_*`、`events_tail`）的含义，不再建议加 `truncated` / `export_status` 之类的正式字段。
 - **已同步：`AuditStatus.last_ok_at`**：`audit_log` 4.12 已补 `last_ok_at`（`mode = ok` 时为本次 `generated_at`，否则为 `null`）。本文 4.12 / 5.4 直接读它并转 epoch 秒，不再用 `generated_at` 推断，也不需要在消费方保留上次 ok。
 - **已同步：`state.js` 的第二个全局**：structure 的文件说明已改成「快照 + 事件尾部」，与本文一致：`state.js` 同时定义 `window.__HUB_STATE__` 与 `window.__HUB_EVENTS__`，不再是「同内容」单全局。
@@ -1072,10 +1076,10 @@ flowchart TD
 
 ### 13.2 仍未决
 
-- **进度事件是否入线**：`task_events` 已提供带 `cause` 的状态时间线与最近 200 条起点；`progress_events` 仍只有按任务的 `progress(task_id, since_seq)`，没有全局增量。本期不扩账本接口、不把进度事件入线，lead 要看执行到哪一步用 `task.progress`；`recent_progress(since_seq, limit)` 作为后续选项保留。
+- **进度事件的保留与量**：本期时间线已读 `progress_events`，但它仍是按任务写入的进度摘要，不保证全量；如果任务多、进度密，200 条时间线可能被进度淹没。是否给看板单独配额或按任务折叠，留待实际使用后调。
 - **查看器的陈旧判定**：无变更时 `generated_at` 本来就不更新，黄色「数据未更新」可能被误读为导出停滞。要不要单独写一个心跳文件，或让 `events.jsonl` 的空周期写心跳行？当前不加文件，靠 `export_ok` 与 `generated_at` 组合解释。
 - **事件滚动阈值**：8 MiB / 2000 行是估值，取决于任务变更频率。要不要改成按天数（如保留 7 天）而不是按大小？按大小实现简单，按天数更符合人的预期；当前倾向前者。
 - **多 hub / 多状态目录**：同一台机器跑两个 hub 时，各自 `state/dashboard` 会互相覆盖。要不要在目录名里带 hub 实例标识？当前假设一个工作目录一个 hub。
 - **降级快照的重写频率**：每 10 秒重写一次降级 `state.js` / `state.json`，在长时间故障时会持续写盘。是否改成只在状态位变化时写一次，其余周期只写日志？当前保留 10 秒，让查看器的 `export_failed_at` 能更新。
-- **`ProcessInfo.command` 的脱敏**：命令行可能内联 `TOKEN=...`，目录 `0600` 只能保护文件本身。要不要在导出时按正则打码？当前原样截断，理由是进程表要能排障；若发现真实泄露再补。
+- **已同步：`ProcessInfo.command` 的脱敏**：`ProcessInfo.command` 由进程管理在生成 `command_display` 时就已打码（见进程管理 5.4 / 7.1），看板只按 512 B 截断并展示，不重复打码、也不回退到原始 argv；目录 `0600` 是第二道保护，不是唯一保护。
 - **浏览器页的 `state.js` 内嵌事件**：`__HUB_EVENTS__` 让 `state.js` 变大（200 条事件），是否改成单独的 `events.js`？当前合在一个文件，减少一次请求；事件变大后再拆。

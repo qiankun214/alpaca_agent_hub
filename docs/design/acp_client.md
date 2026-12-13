@@ -1642,12 +1642,12 @@ flowchart TD
 
 | top_design 6.5 的接口 | 本文 | 说明 |
 | --- | --- | --- |
-| `ensure_session(agent) -> SessionHandle` | 7.1 | 增加 `channel`、`meta`，改为 `async`；`channel` 是进程管理 `channel(agent_id)` 返回的 `AgentChannel`，`SessionHandle.capabilities` 是 `CapabilityProfile` |
-| `prompt(session, text) -> RoundOutcome` | 7.2 | 改为 `async -> PromptTicket`；轮次结果走 7.7 的 `on_round_finished` |
-| `cancel(session) -> Ack` | 7.3 | 改为 `async`；增加 `reason`、`meta`；等 `cancelled` 响应 |
-| `close(session) -> Ack` | 7.4 | 改为 `async`；增加 `reason`、`meta`；不回收进程、不关闭原始 fd |
-| `on_update(session, update) -> None` | 7.5 | 参数改为 `ProgressDraft`（4.13）；回调在事件循环线程，由 `progress_worker` 调用 |
-| `on_permission(session, ask) -> PermissionDecision` | 7.6 | 返回改为 `PermissionDecision \| None`；`None` 表示等待 `resolve` |
+| `ensure_session(agent, channel, meta) -> SessionHandle` | 7.1 | 一致；`channel` 是进程管理 `channel(agent_id)` 返回的 `AgentChannel`，`SessionHandle.capabilities` 是 `CapabilityProfile` |
+| `prompt(session, text, meta, task_id, timeout_s) -> PromptTicket` | 7.2 | 一致；轮次结果走 7.7 的 `on_round_finished` |
+| `cancel(session, reason, meta) -> Ack` | 7.3 | 一致；等 `cancelled` 响应 |
+| `close(session, reason, meta) -> Ack` | 7.4 | 一致；不回收进程、不关闭原始 fd |
+| `on_update(session, update: ProgressDraft) -> None` | 7.5 | 一致；回调在事件循环线程，由 `progress_worker` 调用 |
+| `on_permission(session, ask) -> PermissionDecision \| None` | 7.6 | 一致；`None` 表示等待 `resolve` |
 | `notify_lead(notice, meta) -> LeadDelivery` | 7.8 | 一致；增加 `async`、24 小时去重与推送失败回退收件箱的规则 |
 | 未列：`on_round_finished(task_id, outcome)` | 7.7 | 新增出站回调，对齐调度器 7.3 |
 | 未列：`resolve(...)` | 7.6 | 新增，供 `ask.answer` 回填；改为 `async` |

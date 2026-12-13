@@ -358,7 +358,7 @@ sequenceDiagram
 15. 点名模板分支：调度器调进程管理 `spawn(template, reason, meta)`，阻塞到 `Popen` 与登记都完成，输出 `ProcessInfo(state=ready)`；没有「等注册」的轮询。
 16. 进程管理在 `spawn` 内部调注册表 `register(AgentDescriptor)`，把新 worker 的身份、能力与进程号登记进去；登记失败时回滚进程并返回错误，不会留下半个 worker。
 17. 调度器调进程管理 `channel(agent_id)`，取该代次的 `stdin`/`stdout` 原始管道、`workdir` 与 `generation`，输出 `AgentChannel`。
-18. 调度器调 ACP 客户端 `ensure_session(agent, channel, meta)`，在事件循环里包装管道并握手，输出 `SessionHandle(session_id)`。
+18. 调度器调 ACP 客户端 `ensure_session(agent, channel, meta)`，在事件循环里包装管道并握手，输出 `SessionHandle(session_id, agent_id, capabilities)`。
 19. 调度器调注册表 `occupy(agent_id, task_id, meta)`，标记占用，输出 `true`；模板路径先建会话再占用，避免占住一个还没握手的进程。
 20. 在册分支：调度器先调注册表 `occupy(agent_id, task_id, meta)`，把该 Agent 标记为占用，输出 `true`。
 21. 调度器调进程管理 `channel(agent_id)`，输出该在册 worker 的 `AgentChannel`。
@@ -939,7 +939,7 @@ sequenceDiagram
         Q-->>T: TaskWaitEntry(future)
         Note over S,Q: 以下为异步：任务进入终态后由调度器唤醒
         alt 被 wake_task 唤醒
-            S->>Q: wake_task(TaskId, TaskView)
+            S->>Q: wake_task(TaskId, TaskView)（经工具面回调）
             Q-->>T: TaskView
             T->>K: result(TaskId)
             K-->>T: TaskResult 或 None

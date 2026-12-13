@@ -398,7 +398,7 @@ pid 文件的内容，用于崩溃后只回收自己的进程组。
 1. **派生 `agent_id`**：直接取 `template.name`。一个模板一条在册名，同一模板不能同时拉两个；需要并行实例时应配置两个模板名（见 13.2）。
 2. **展开 argv**：`argv = (template.command, *template.args)`，不经过 shell，不做变量替换、通配符展开与引号解析。`command` 必须是 PATH 里可解析的程序名或绝对路径，拉起前用宿主 PATH 校验可执行；`args` 逐项原样传入。含 `\0`、`\n`、`\r` 的参数返回 `invalid_argument`，防止日志与审计被换行注入。
 3. **解析工作目录**：相对路径按 hub 启动目录解析成绝对路径；必须是已存在的目录，不自动创建；不存在或不可进入返回 `invalid_argument`。
-4. **装配环境**：从 `ManagerConfig.env_base_keys` 取宿主环境的基础键，再逐个取 `template.env_keys` 的值。键名必须匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，重复键去重；**任何一个键在宿主环境里不存在就返回 `invalid_argument`，`details` 写明缺哪个键**，不静默降级为空串。空字符串是合法值，与「不存在」区分。
+4. **装配环境**：从 `ManagerConfig.env_base_keys` 取宿主环境的基础键，再逐个取 `template.env_keys`。键名必须匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，重复键去重；值若是 `${VAR}` 形式就从宿主环境取，宿主没有该变量就返回 `invalid_argument` 并点名；字面值按字面值注入。空字符串是合法值，与「不存在」区分。
 5. **生成打码命令行**：`command_display` 由 `argv` 拼接，对疑似凭据的参数打码；`LaunchPlan.env` 的值不进入任何字符串表示。
 
 凭据规则：
@@ -406,7 +406,7 @@ pid 文件的内容，用于崩溃后只回收自己的进程组。
 - 值只在 `LaunchPlan.env` 与 `Popen(env=...)` 之间存在；`launch` 返回后进程管理不再持有 `LaunchPlan`。
 - 不写 `records`、不写 pid 文件、不写 stderr 日志、不写审计、不写 `ProcessInfo.command`。
 - 日志与审计只出现 `env_keys` 的**键名**，这样能看出「用了哪份凭据」但看不出值。
-- 配置里 `env = { KEY = "${KEY}" }` 的写法由装配层映射成 `env_keys = ("KEY",)`；**字面值（无论是否密钥）都不进入 `AgentTemplate`**，装配层应拒绝并在报错里点名键，避免配置里出现任何固定值或明文密钥。示例里的 `DSH_ACP_LOG_LEVEL = "info"` 因此要把值放进宿主环境，或改成不需要该变量的启动方式（见 12.4）。
+- 配置里 `env = { KEY = "${KEY}" }` 的写法由装配层映射成 `env_keys = ("KEY",)`；字面值（如 `DSH_ACP_LOG_LEVEL = "info"`）允许作为固定环境值注入，但**审计与日志只记键名、不记值**。凭据类变量必须用 `${VAR}` 从宿主环境取，不允许在配置里写明文。
 
 ### 5.5 进程组、stdio 与日志
 
@@ -723,8 +723,8 @@ sequenceDiagram
 8. `spawn` 在锁内写占位记录：`state = starting`、`generation = 旧代 + 1`、`pid = None`、`restarts = 0`、`spawn_trace = meta.trace_id`，清 `stop_requested` / `stop_trace` / `abandoned` / `shutting_down` / `exit_reported`，并释放锁。
 9. `records` 确认占位记录已写入，返回这条记录；从这一刻起并发的第二个 `spawn` 会看到它并得到 `conflict`。
 10. `spawn` 调 `expand_template`，输入第 3 步确认过的模板，要求输出可直接执行的启动计划。
-11. `expand_template` 校验 `command` 可解析、`args` 不含控制字符、`workdir` 是已存在目录、`env_keys` 都能从宿主环境取到值，并把基础环境键与凭据值组装进 `LaunchPlan`。
-12. `expand_template` 返回 `LaunchPlan`；`command` 不可执行、`workdir` 不存在或任一 `env_keys` 缺失时返回 `invalid_argument`（`details` 点名键），`spawn` 删除第 8 步的占位并返回错误。
+11. `expand_template` 校验 `command` 可解析、`args` 不含控制字符、`workdir` 是已存在目录；对 `${VAR}` 形式的 `env_keys` 从宿主环境取值，字面值按字面值注入，全部组装进 `LaunchPlan`。
+12. `expand_template` 返回 `LaunchPlan`；`command` 不可执行、`workdir` 不存在或任一 `${VAR}` 键在宿主环境缺失时返回 `invalid_argument`（`details` 点名键），`spawn` 删除第 8 步的占位并返回错误。
 13. `spawn` 调 `start_generation`，把第 9 步的占位记录与第 12 步的 `LaunchPlan` 交给它，由它完成这一代的管道、进程、pid 文件与监督线程。
 14. `start_generation` 调 `open_stdio`，输入 `agent_id`，要求建立三个标准流并准备本代日志文件。
 15. `open_stdio` 让 `state/logs` 轮转旧日志（`.1` → `.2`、当前 → `.1`）并打开新的 `<agent_id>.log`，避免新一代覆盖上一代现场。
@@ -1161,7 +1161,7 @@ flowchart TD
 - **`ProcessState.READY` 的含义（已同步）**：`top_design` 4.3 已改为「已拉起并登记，可建会话；不表示 ACP 握手完成」，与本文的 `ready` 定义一致；握手由 ACP 客户端的 `ensure_session` 完成。
 - **缺少 `STOPPING` 状态**：`ProcessState` 只有四个状态，没有「正在停止」。本文用内部 `stop_requested` 表示，`status` 在停止期间仍返回 `ready` / `starting`；看板无法直接看出「正在被停」。要么给枚举加一个状态，要么接受这个盲区（见 13.2）。
 - **`agent_id` 的派生规则（已同步）**：top_design 5.4 已补「`agent_id` 由 `template.name` 派生，一个模板同时只有一个存活进程」；本文按同一规则设计，需要并行实例时配多个模板。
-- **实现前置：配置缺口**：`configs/agents.example.toml` 的 `env` 是键值对（`KEY = "${KEY}"`，也有 `DSH_ACP_LOG_LEVEL = "info"` 这类字面值），`config.py` 的 `AgentSpec.env` 也存键值对；`AgentTemplate.env_keys` 只存键名，`workdir` 在示例与 `AgentSpec` 里都不存在。装配层实现时按 top_design 6.10 的契约补 `${同名变量}` → 键名映射、`workdir` 与 `[process]` 段；字面值应被拒绝并点名，示例里的字面值要挪到宿主环境。
+- **已对齐：配置形态**：`configs/agents.example.toml` 的 `env` 键值对直接映射为 `AgentTemplate.env_keys`（只取键名，`${VAR}` 从宿主环境取值，字面值按字面值注入，审计只记键名）；`AgentSpec` 没有 `workdir` 时 `AgentTemplate.workdir` 默认 `.`（hub 工作目录），必须已存在；`[process]` 段缺失时用 `ManagerConfig` 默认值。以上与现有配置/领域模型一致，实现时不需要再扩字段。
 - **孤儿清理（已同步）**：`structure.md` 的失败模式已补「hub 崩溃时子进程随 stdio 关闭退出，启动时再按 pid 文件做五重校验的孤儿清理兜底」；本文的 5.9 与 9.3 与它一致，清理限制在五重校验内，不碰没有 pid 文件的进程。
 - **`stdio` 的交接方式（已同步）**：`top_design` 6.6 的 `spawn` 只返回 `ProcessInfo`，没有交出 `stdin` / `stdout` 的句柄，但 `structure.md` 要求「输出可供 ACP 客户端使用的标准输入输出连接」；`top_design` 6.6 已补 `channel(agent_id)`。现口径已统一：进程管理在 `channel(agent_id)` 暴露 `AgentChannel`（原始二进制 `stdin` / `stdout`、`generation`、`workdir`、`started_at`），调度器在 `spawn` 后取通道并交给 ACP 的 `ensure_session`，ACP 在事件循环里用 `loop.connect_read_pipe` / `loop.connect_write_pipe` 包装；`spawn` 仍只返回 `ProcessInfo`，句柄不塞进 `ProcessInfo`。
 - **子进程创建方式（已同步）**：ACP 客户端 design 曾建议进程管理改用 `asyncio.create_subprocess_exec` 并交出 `proc`；现口径已统一为：进程管理保持 `Popen` + `StdioPair` + 监督线程，`AgentChannel` 里没有 `asyncio.subprocess.Process`，ACP 用 `connect_*` 包装进程管理交出的原始管道。`spawn` 同步阻塞到 `register` 完成，返回 `ready`，没有等注册轮询。
@@ -1172,7 +1172,7 @@ flowchart TD
 
 ### 13.1 已决策
 
-- **模板展开（2026-12-13）**：`argv = (command, *args)` 不经 shell；环境只透传基础键与 `env_keys`，值从宿主环境取，缺键即 `invalid_argument`；工作目录必须已存在；凭据只存在于内存，不写记录、日志、审计与 pid 文件。理由：最小权限、失败早、可复核；代价是新增环境依赖时要显式加键或改基础列表，且模板不能用 shell 语法拼命令。
+- **模板展开（2026-12-13）**：`argv = (command, *args)` 不经 shell；环境只透传基础键与 `env_keys`；`${VAR}` 从宿主环境取，缺键即 `invalid_argument`，字面值按字面值注入且只记键名；工作目录必须已存在；凭据只存在于内存，不写记录、日志、审计与 pid 文件。理由：最小权限、失败早、可复核；代价是新增环境依赖时要显式加键或改基础列表，且模板不能用 shell 语法拼命令。
 - **进程组与管道（2026-12-13）**：`start_new_session=True` 让子进程自成会话与进程组，回收一律 `killpg`；stdout 经 `AgentChannel` 只对 ACP 客户端可见并保持原始二进制管道，stderr 只由监督线程写入 `state/logs/<agent_id>.log` 并按 10 MiB × 2 份轮转。理由：整组回收解决孤儿进程，stdout 不被日志污染，stderr 不污染 ACP 帧；代价是 stdout 的消费速度成为背压，且日志占磁盘需要保留策略。
 - **监督与回收（2026-12-13）**：每个进程一个监督线程（`waitpid` + stderr 排空），不用全局 `waitpid(-1)` reaper；退出码按 `128 + signal` 归一化；`on_exit` 是唯一退出写入口，顺序为 `cleanup` → `mark_offline` → `scheduler.release_agent` → 重启判定，`mark_offline` 由进程管理直接调，`release_agent` 经线程安全网关在事件循环执行、失败只记日志；清理、离线、释放、审计、重启判定都在这里。理由：`waitpid(-1)` 会抢别的子进程，每线程状态自洽，进程数上限 32 可控；`release_agent` 先于 `register` 才能清掉旧占用。代价是每进程一个线程与一个 stderr 管道，退出路径多一次跨线程调用。
 - **重启策略（2026-12-13）**：只对「非主动 stop、非关闭、非回滚、次数未满」的退出自动重启；退避 1/2/4 秒，上限 3 次，复用 `agent_id` 但开启新一代，重启后重新 `register`（冲突按 1 秒 × 5 次重试）；`register` 之前必须先由 `release_agent` 清占用。不恢复会话与任务：任务由调度器在 `release_agent` 里按账本状态处置（回队列、判失败或取消），进程管理不判定。理由：进程崩溃值得一次自动拉起，但会话已丢、任务上下文已断，进程管理无权替调度器决定任务命运；代价是崩溃后任务有一段「无主」窗口，且重启可能撞上调度器尚未释放的占用。

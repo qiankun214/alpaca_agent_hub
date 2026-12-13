@@ -910,7 +910,7 @@ flowchart TD
 - **已同步：心跳没有接口**：structure 的注册表职责已删掉「心跳」，只保留启停与占用；top_design 6.3 也没有 `heartbeat`。本文 1 / 5.3 按「不做心跳」设计，在线判定只靠进程退出与 MCP 连接断开；13.2 仍记着心跳这个方向，但当前不实现。
 - **已同步：「登记即 busy」的措辞**：structure 一次派活的时序图已改成「注册身份与能力，置 idle」，占用由调度器写；本文 5.3 / 7.1 的「登记一律 `idle`」与之一致。
 - **已同步：`meta` 参数**：top_design 6.3 的四个写接口已补 `meta`；本文 7.1–7.4 按上游签名执行，且要求调用方（进程管理 / 调度器）必传，注册表不补默认值。
-- **实现前置：配置字段缺口**：`AgentTemplate` 需要 `workdir` 与 `env_keys`（只存键名），但现有 `configs/agents.example.toml` 与 `config.py` 的 `AgentSpec` 没有 `workdir`，`env` 是键值对。装配层实现时按 top_design 6.10 的契约补这两项映射；top_design 12 已把「配置层补齐」列为实现前置，不属于文档待同步项。
+- **已对齐：配置形态**：`AgentTemplate` 的 `workdir` 缺省为 `.`（hub 工作目录），`env_keys` 取现有 `AgentSpec.env` 的键名（值可为 `${VAR}` 或字面值，审计只记键名）；`[process]` 缺失时用默认值。现有示例与领域模型不需要扩字段，装配层按 top_design 6.10 映射即可。
 - **保留的取舍：`release` 缺 `task_id`**：当前签名只按 `agent_id` 释放，注册表无法校验「释放的是不是调度器以为的那一单」。现在一个 Agent 只持有一个任务，风险可控；如果将来允许排队，需要给 `release` 加 `task_id`（见 13.2）。
 - **保留的取舍：离线原因不外露**：`AgentDescriptor` 没有 `last_reason` 与 `updated_at`，`agent.list` 看不到「为什么离线」；本文把原因留在内部记录与日志里，成功离线时写一条审计。若 lead 需要在选人时看到原因，得给 `AgentDescriptor` 加可选字段，属于破坏性变更，先在 13.2 记着。
 - **已同步：分页问题关闭**：top_design 12 已删掉「`page` 是否需要分页游标」；本文 5.4 / 7.6 的「不分页，用 256 个在册上限兜住」是唯一结论。

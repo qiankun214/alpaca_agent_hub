@@ -192,7 +192,7 @@ flowchart TB
     ORF --"判 failed 后"--> WAKE
 
     OTIME --"transition(running→failed)"--> LED
-    OTIME --"cancel(session)"--> ACP
+    OTIME --"cancel(session, reason, meta)"--> ACP
     OTIME --"nudge prompt（一次）"--> ACP
     OTIME --"phase 清理"--> INF
     OTIME --"disarm / arm"--> TIMER
@@ -207,7 +207,7 @@ flowchart TB
     OPT --"task(task_id)"--> LED
     LED --"Task(state)"--> OPT
     OPT --"transition(running→blocked)"--> LED
-    OPT --"cancel(session)"--> ACP
+    OPT --"cancel(session, reason, meta)"--> ACP
     OPT --"phase=blocked"--> INF
     OPT --"arm(BLOCKED_TTL)"--> TIMER
     OPT --"LeadNotice"--> NOTIFY
@@ -216,7 +216,7 @@ flowchart TB
     CAN --"task(task_id)"--> LED
     LED --"Task(state)"--> CAN
     CAN --"remove(task_id)"--> QIDX
-    CAN --"cancel(session)"--> ACP
+    CAN --"cancel(session, reason, meta)"--> ACP
     CAN --"transition(cancelled)"--> LED
     CAN --"release(assignee, meta)"--> REG
     CAN --"clear(record/watch)"--> INF
@@ -248,7 +248,7 @@ flowchart TB
 
     EXPIRE --"task(task_id)"--> LED
     LED --"Task(state)"--> EXPIRE
-    EXPIRE --"cancel(session)"--> ACP
+    EXPIRE --"cancel(session, reason, meta)"--> ACP
     EXPIRE --"transition(failed)"--> LED
     EXPIRE --"release(assignee, meta)"--> REG
     EXPIRE --"remove / put(QueueEntry)"--> QIDX
@@ -881,7 +881,7 @@ sequenceDiagram
     D->>M: channel(agent_id)
     M-->>D: AgentChannel(stdin, stdout, generation, workdir) 或 None
     D->>P: ensure_session(agent, channel, meta)
-    P-->>D: SessionHandle(session_id)
+    P-->>D: SessionHandle(session_id, agent_id, capabilities)
     D->>I: phase=session_ready
     D->>P: prompt(session_id, brief, meta, task_id, timeout_s)
     P-->>D: PromptTicket(round_id)
@@ -914,7 +914,7 @@ sequenceDiagram
 17. `dispatch` 向进程管理 `channel(agent_id)`，输入第 7 步的 `agent_id`，输出该代次的 `AgentChannel`（原始 `stdin` / `stdout`、`generation`、`workdir`）或 `None`。
 18. 进程管理返回 `AgentChannel`；返回 `None` 说明进程未就绪或已退出，`dispatch` 按 `DispatchFailure(step=channel)` 回滚：`release` 占用、清在飞记录、队列项放回。
 19. `dispatch` 向 ACP 客户端 `ensure_session(agent, channel, meta)`，输入第 7 步的描述符与第 18 步的通道；握手超时取 `session_timeout_s`。
-20. ACP 客户端返回 `SessionHandle(session_id, capabilities)`；失败时按 `DispatchFailure(step=session)` 回滚，释放占用并回队列。
+20. ACP 客户端返回 `SessionHandle(session_id, agent_id, capabilities)`；失败时按 `DispatchFailure(step=session)` 回滚，释放占用并回队列。
 21. `dispatch` 把记录推进到 `phase=session_ready`，输入是第 20 步的会话句柄，输出带 `session_id` 的记录。
 22. `dispatch` 向 ACP 客户端 `prompt(session_id, brief, meta, task_id, timeout_s)`，`brief` 由 `task_id`、`goal`、`acceptance`、`deadline` 拼成；提交超时取 `prompt_timeout_s`。
 23. ACP 客户端返回 `PromptTicket(round_id)`，表示轮次已开；失败时按 `DispatchFailure(step=prompt)` 回滚，先 `cancel` 再释放并回队列。
@@ -970,7 +970,7 @@ sequenceDiagram
     D->>M: channel(agent_id)
     M-->>D: AgentChannel
     D->>P: ensure_session(agent, channel, meta)
-    P-->>D: SessionHandle(session_id)
+    P-->>D: SessionHandle(session_id, agent_id, capabilities)
     D->>I: phase=session_ready
     D->>G: occupy(agent_id, task_id, meta)
     G-->>D: true
@@ -1008,7 +1008,7 @@ sequenceDiagram
 20. `dispatch` 向进程管理 `channel(agent_id)`，输入第 9 步的 `agent_id`，输出 `AgentChannel`（原始 `stdin` / `stdout`、`generation`、`workdir`）。
 21. 进程管理返回 `AgentChannel`；返回 `None` 说明进程刚退出，按 `DispatchFailure(step=channel)` 回滚：`stop(agent_id)`、清 `agent_reserve`、队列项放回。
 22. `dispatch` 向 ACP 客户端 `ensure_session(agent, channel, meta)`，输入第 11 步的描述符与第 21 步的通道；模板路径的会话是新建的，握手超时取 `session_timeout_s`。
-23. ACP 客户端返回 `SessionHandle(session_id)`；失败时停进程、清预留、回队列，不在注册表里留下无人使用的 `idle` worker。
+23. ACP 客户端返回 `SessionHandle(session_id, agent_id, capabilities)`；失败时停进程、清预留、回队列，不在注册表里留下无人使用的 `idle` worker。
 24. `dispatch` 把记录推进到 `phase=session_ready`，输入第 23 步的会话句柄，输出带 `session_id` 的记录。
 25. `dispatch` 向注册表 `occupy(agent_id, task_id, meta)`；模板路径的顺序是先建会话再占用，避免占了一个还没握手的进程。
 26. 注册表返回 `true`；返回 `false` 时（极少见，说明有人在 `ensure_session` 期间抢了它）先清 `agent_reserve`；若该 Agent 仍空闲或仍归本任务，再 `close(session)`、`stop(agent_id)` 后回队列，若已被别的任务占用则只清预留与队列，不动别人的会话。
@@ -1079,6 +1079,7 @@ sequenceDiagram
     participant I as inflight_table / round_watch
     participant L as 审计日志
 
+    Note over A,W: 前置：升级权限请求时已登记镜像，下面只是超时交接
     A->>W: track_question(ask, task_id, agent_id, session_id, trace_id)
     W-->>A: QuestionWatch
     A->>R: on_permission_timeout(question_id)
@@ -1296,8 +1297,8 @@ flowchart TD
 | `channel` | 在册路径已占用但无会话；模板路径未占用 | 在册：`release(agent_id, meta)`；模板：`stop(agent_id)` + 清 `agent_reserve`；队列项放回 | 仍 `queued`，退避后重试 |
 | `occupy` | 无占用（`occupy` 返回 `false`） | 清 `agent_reserve`；不调 `release`，只重排 | 仍 `queued`，按原因决定是否通知 |
 | `session` | 已占用、无会话 | `release(agent_id, meta)`，队列项放回 | 仍 `queued`，退避后重试 |
-| `prompt` | 已占用、有会话、轮次未开或已开 | `cancel(session)` + `release`，队列项放回 | 仍 `queued`，清 `RoundWatch` 草稿 |
-| `transition` | 已占用、有会话、轮次已开 | `cancel(session)` + `release`，队列项放回 | 仍 `queued`，写 `queued → queued` 原因 |
+| `prompt` | 已占用、有会话、轮次未开或已开 | `cancel(session, reason, meta)` + `release`，队列项放回 | 仍 `queued`，清 `RoundWatch` 草稿 |
+| `transition` | 已占用、有会话、轮次已开 | `cancel(session, reason, meta)` + `release`，队列项放回 | 仍 `queued`，写 `queued → queued` 原因 |
 
 模板路径的回滚差异：`spawn`（含 `register`）/ `channel` / `ensure_session` 失败发生在 `occupy` 之前，`stop(agent_id)` 后回队列、不调 `release`；`occupy` / `prompt` / `transition` 失败在占用之后，先 `stop(agent_id)` 再清 `agent_reserve`，`release` 只在 `occupy` 成功时调。在册路径的 `channel` / `session` / `prompt` / `transition` 失败都在 `occupy` 之后，只 `release`、不停进程。
 
@@ -1313,11 +1314,11 @@ flowchart TD
 flowchart TD
     A["on_timer / on_round_finished / release_agent"] --> B{"事件类型"}
     B -- "DEADLINE，queued" --> Q1["transition(queued→failed) → notify_lead → wake_task"]
-    B -- "DEADLINE，running" --> R1["cancel(session) → transition(running→failed) → notify_lead → wake_task"]
+    B -- "DEADLINE，running" --> R1["cancel(session, reason, meta) → transition(running→failed) → notify_lead → wake_task"]
     B -- "DEADLINE，blocked" --> B1["transition(blocked→cancelled) → notify_lead → wake_task → release"]
-    B -- "ROUND_TIMEOUT" --> R2["cancel(session) → transition(running→failed) → notify_lead → wake_task"]
+    B -- "ROUND_TIMEOUT" --> R2["cancel(session, reason, meta) → transition(running→failed) → notify_lead → wake_task"]
     B -- "ROUND_GRACE，未催办" --> G1["发一次 nudge prompt，重新 arm ROUND_GRACE"]
-    B -- "ROUND_GRACE，已催办" --> G2["cancel(session) → transition(running→failed) → notify_lead → wake_task"]
+    B -- "ROUND_GRACE，已催办" --> G2["cancel(session, reason, meta) → transition(running→failed) → notify_lead → wake_task"]
     B -- "BLOCKED_TTL" --> B2["transition(blocked→cancelled) → notify_lead → wake_task → release"]
     B -- "轮次结束 end_turn" --> W1["保持 running，arm ROUND_GRACE"]
     B -- "轮次结束 error/cancelled/limit" --> F1["transition(running→failed) → notify_lead → wake_task → release"]
@@ -1550,13 +1551,13 @@ flowchart TD
 
 - **队列权威与重建（2026-12-13）**：账本是队列的权威，`queue_index` 只是按 `worker_key` 分桶的派生索引；启动时 `reconcile` 用 `unfinished()` 重建，运行期发现账本 `queued` 而没有条目时补建。理由：队列位置是进程内调度事实，账本状态才是权威；只存内存不会在重启后留下过期条目。代价：`dispatch_tries` 与 `next_attempt_at` 不持久化，重启后重试计数归零；由截止时间兜底，避免无限重试。
 - **队内排序（2026-12-13）**：同一 `worker_key` 桶内按 `deadline` 升序，同一截止时间按 `task_id` 升序（FIFO）；跨桶不比较。理由：lead 用截止时间表达紧急程度，EDF 比纯 FIFO 更少误期；`task_id` 兜底保证顺序稳定可测。代价：不支持显式优先级，lead 要插队只能改截止时间或新建任务。
-- **派发各步与补偿（2026-12-13）**：在册路径固定 `occupy → channel → ensure_session → prompt → transition(running)`；`occupy` 失败不 release，其后每步（含 `channel` 返回 `None`）失败都 `release` 并把任务回 `queued`；`transition` 失败先 `cancel(session)` 再 `release` 再回队列。理由：账本只在 `transition` 成功后才承认 `running`，先占后派可以把「占用」与「轮次」两个事实分开补偿；不允许半占用、不允许卡在 `running`。代价：`prompt` 成功而 `transition` 失败时，已经产生一次轮次，`cancel` 存在短暂窗口；这是账本不可用时的最小代价。
+- **派发各步与补偿（2026-12-13）**：在册路径固定 `occupy → channel → ensure_session → prompt → transition(running)`；`occupy` 失败不 release，其后每步（含 `channel` 返回 `None`）失败都 `release` 并把任务回 `queued`；`transition` 失败先 `cancel(session, reason, meta)` 再 `release` 再回队列。理由：账本只在 `transition` 成功后才承认 `running`，先占后派可以把「占用」与「轮次」两个事实分开补偿；不允许半占用、不允许卡在 `running`。代价：`prompt` 成功而 `transition` 失败时，已经产生一次轮次，`cancel` 存在短暂窗口；这是账本不可用时的最小代价。
 - **模板路径顺序（2026-12-13）**：`spawn（阻塞到 ready，内部 register）→ channel → ensure_session → occupy → prompt → transition`；拉起/登记失败、通道为空、握手失败、`occupy` 失败都 `stop(agent_id)` 后回队列，不留半成品 worker。理由：模板任务在 `spawn` 前没有 `agent_id`，无法先占用；`spawn` 已同步登记，可以立刻取通道建会话；先建会话再占用可以避免占到一个还没握手的进程。代价：与在册路径顺序不同，实现要两条分支；同一模板的 `spawn` 串行（`max_spawn_per_template = 1`），冷启动会排队。
 - **模板拉起同步返回（2026-12-13）**：删除 `SPAWN_REGISTER` 定时器、`spawn_timeout_s` 与 `spawn_poll_ms`；`spawn` 同步阻塞到 `Popen` 与 `register` 完成并返回 `ProcessInfo(state=ready)`，调度器用 `await asyncio.to_thread(pm.spawn, ...)` 包它，失败直接按 `DispatchFailure(step=spawn)` 补偿。理由：进程管理已经能在一次调用里完成登记，调度器再轮询只会多一个定时器类型与一套代次管理。代价：模板拉起占用一个工作线程；工作线程池要能容纳同时在飞的模板 spawn。
 - **定时器排法（2026-12-13）**：一个定时器线程 + `heapq` + `threading.Condition`；`DEADLINE` / `ROUND_TIMEOUT` / `ROUND_GRACE` / `BLOCKED_TTL` / `DISPATCH_BACKOFF` 共用一个堆；到点用 `call_soon_threadsafe(on_timer)` 回 hub 事件循环，`generation` 让旧项作废。理由：单线程排序成本低，条件变量避免忙等，业务判断仍留在事件循环，符合注册表「只能在事件循环线程调用」的纪律。代价：多一个线程与一套代次管理；`disarm` 是懒删除，堆里会短暂留无效项。
 - **超时的任务状态（2026-12-13）**：截止时间与轮次超时置 `failed`；权限超时置 `blocked`；`blocked` 存活期到期置 `cancelled`。理由：`blocked` 的语义是「等人决策或补信息」，不是「执行失败」；截止/轮次超时是执行或契约失败，置 `failed` 才能让 lead 明确改派；权限超时缺的是人的决定，structure.md 与账本 5.7 都要求 `blocked`。代价：截止一到就 `cancel`，可能差一点完成；lead 需要重新建任务。
 - **轮次结束但未交结果（2026-12-13）**：任务保持 `running`，arm `ROUND_GRACE`（默认 300 s）；宽限内允许一次 nudge prompt（同一会话再发一条催办）；再到期由调度器 `cancel` 并置 `failed`。理由：结构上「完成只以 `task.complete` 为准」，轮次结束只说明 worker 停了；直接置 `blocked` 会把「没有人在等」误判成「等人」，直接置 `failed` 又不给 worker 交结果的机会。代价：worker 最多被占用两个宽限期（默认 10 分钟）。
-- **进程退出的任务处置（2026-12-13）**：`running` → `failed`（不自动重排）；`blocked` 且未过截止、`attempts < max_attempts` → `queued` 并重排，否则 → `cancelled`；终态分支统一「迁移 → `notify_lead` → `wake_task` → `release` → 清定时器」，`blocked → queued` 是非终态，不通知也不唤醒。理由：账本没有 `running → queued` 边，且轮次结果未知，自动重跑可能重复副作用；`blocked` 没有在飞轮次，重排是安全的。代价：`running` 失败只能由 lead 新建任务改派；`blocked` 重排会重新触发权限提问。
+- **进程退出的任务处置（2026-12-13）**：structure 说的「按策略改派」由 lead 决定，不是 hub 自动重跑；`running` → `failed`（不自动重排）；`blocked` 且未过截止、`attempts < max_attempts` → `queued` 并重排，否则 → `cancelled`；终态分支统一「迁移 → `notify_lead` → `wake_task` → `release` → 清定时器」，`blocked → queued` 是非终态，不通知也不唤醒。理由：账本没有 `running → queued` 边，且轮次结果未知，自动重跑可能重复副作用；`blocked` 没有在飞轮次，重排是安全的。代价：`running` 失败只能由 lead 新建任务改派；`blocked` 重排会重新触发权限提问。
 - **重试与 `attempts`（2026-12-13）**：只有进入 `running` 前的派发错误自动重排（`busy`、`offline`、`not_registered`、`channel` 为空、会话 `unavailable`、握手/`prompt` `timeout`）；`capability` 缺项、名字既不在册也不是模板、截止已过、`brief` 超长直接 `failed`；`dispatch_tries` 上限 5，指数退避 1–30 s。`attempts` 本身是账本里进入 `running` 的次数，调度器只在 `blocked` 回队列时用它做上限（默认 3）；派发重试记在 `dispatch_tries`，不写 `attempts`。理由：失败发生在占用之前时没有副作用，重试安全；进入 `running` 后结果未知，自动重试不安全；两个计数器语义不同，混用会让 `attempts` 失真。代价：队列满/名字错误等情况需要 lead 看到通知后手动处理。
 - **lead 结果投递的唯一触发者（2026-12-13）**：调度器是终态通知的唯一触发者——`release_agent` 的 `done` 分支先用账本新增的只读 `result` 读结果，再组 `LeadNotice(task_done)` 调 ACP 客户端 `notify_lead`；`failed` / `cancelled` 同理带原因；`blocked`（权限超时）由 `on_permission_timeout` 发 `awaiting_decision`。投递后统一调 MCP 工具面 `wake_task(task_id, TaskView)`，再释放。理由：任务状态机只有一个写入口（账本），终态通知也只能有一个触发者，否则 `task.complete`、进程退出、超时三条路径会各发一次；读 `result` 才能把结果摘要带进通知，避免 lead 再拉一次。代价：调度器多依赖一个只读接口与一个回调；通知失败只能记日志，不改变已定状态。
 - **通知的迁移与投递顺序（2026-12-13）**：统一「先迁移、再提交投递、再唤醒、最后释放」。理由：通知正文里的 `state` 必须是迁移后的状态；账本对 `hub → lead` 的 `inform` 通知已开终态例外（任务账本 7.9），不再需要靠「先写消息」绕开终态拒收。代价：投递失败时任务已进入终态，无法回滚；这是有意的——状态与投递是两件事，投递失败只影响提醒，不影响任务事实。
