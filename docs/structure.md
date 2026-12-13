@@ -67,6 +67,8 @@ flowchart LR
     SCHED <-->|"占用与校验"| REG
     SCHED <-->|"任务事件"| LEDGER
     SCHED -->|"派活指令"| ACPC
+    SCHED -->|"notify_lead"| ACPC
+    SCHED -->|"wake_task"| MCP
     SCHED -->|"启停与重启"| PMGR
     ACPC -->|"轮次异常"| SCHED
     PMGR -->|"在线状态"| REG
@@ -76,18 +78,18 @@ flowchart LR
     W1 -->|"session/update"| ACPC
     W1 -->|"task.complete / peer.send"| MCP
     W2 -->|"peer.inbox"| MCP
-    ACPC -->|"进度与结果"| L
+    ACPC -->|"结果与待决策"| L
     L -->|"答复"| U
 ```
 
 ### 每个框在做什么
 
 - **用户**：根据收到的答复与进度提出需求、给验收意见，输出新的要求或验收结论。
-- **lead 主 Agent**：根据用户需求与 hub 推回的进度，把需求拆成子任务、定验收标准，先用 `agent.list` 看清能力与忙闲再在 `task.assign` 里点名派给哪个 worker，必要时用 `peer.*` 追问，输出面向用户的汇总答复。
-- **MCP 工具面**：根据 Agent 的工具调用校验身份与参数，翻译成入队、查询（成员问注册表、任务问账本）、收件箱读写、交结果等动作，输出任务快照或投递回执。
-- **任务调度器**：根据 lead 在 `task.assign` 里点名的 worker 与注册表的占用状态，校验「在册、空闲、能力覆盖、一个 worker 一个任务」并下发派活指令，超时 `cancel` 后回报 lead；目标不可用就退回队列并说明原因，不自行换人。
+- **lead 主 Agent**：根据用户需求与 hub 推回的进度和结果，把需求拆成子任务、定验收标准，先用 `agent.list` 看清能力与忙闲再在 `task.assign` 里点名派给哪个 worker，必要时用 `peer.*` 追问、用 `task.wait` 在同一个 turn 内等结果，输出面向用户的汇总答复。
+- **MCP 工具面**：根据 Agent 的工具调用校验身份与参数，翻译成入队、查询（成员问注册表、任务问账本）、收件箱读写、交结果，以及同一 turn 内等待结果（`task.wait` 长轮询），输出任务快照或投递回执。
+- **任务调度器**：根据 lead 在 `task.assign` 里点名的 worker 与注册表的占用状态，校验「在册、空闲、能力覆盖、一个 worker 一个任务」并下发派活指令，超时 `cancel` 后回报 lead；目标不可用就退回队列并说明原因，不自行换人。任务进入终态后，它读结果并经 ACP 客户端把终态通知投回 lead，再唤醒 `task.wait` 的等待者。
 - **注册表**：根据进程管理报来的启停、心跳与调度器写回的占用，维护每个 Agent 的身份、能力与忙闲，输出供 lead 选人的快照（附可拉起的模板）。
-- **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，向 lead 推归一化后的进度与结果。
+- **ACP 客户端**：根据派活指令与进程管理给的连接建会话、发 `session/prompt`、收 `session/update`，向调度器报轮次异常，并负责把结果与待决策投给 lead：lead 会话空闲时同一会话开新 turn 推送，忙或没有会话时落 lead 收件箱。
 - **进程管理**：根据配置里的 Agent 定义与 lead 指定的模板拉起子进程并监管退出，向注册表汇报在线状态，输出可供 ACP 客户端使用的标准输入输出连接。
 - **任务账本**：根据调度器写入的任务、消息与事件变更落 SQLite，输出重启后供调度器恢复的历史。它只存「现在是什么状态」，发生过什么由审计日志承担。
 - **审计日志**：根据协议层、工具面、调度、进程管理与事件入口的每一次信息传递，按序追加 JSON Lines 并算哈希链，负责脱敏、按日轮转与保留期清理，输出可离线检索的事件流。它不参与业务判定，只记不改。
@@ -150,20 +152,31 @@ sequenceDiagram
     W-->>A: session/update（进度）
     A->>K: 写进度事件
     K-->>S: 在飞任务更新
-    A-->>L: 进度摘要进收件箱（lead 空闲时 ACP 推送）
+    Note over L,K: 进度只落账本、由 lead 用 task.progress 拉取；结果与待决策才由 ACP 投递
     W->>M: MCP task.complete(task_id, summary, refs)
     M->>K: 置 done、写结果与审计
     M-->>W: 幂等确认
+    S->>K: result(task_id) 读结果
+    K-->>S: TaskResult
+    S->>A: notify_lead(LeadNotice: task_done)
+    alt lead 会话空闲
+        A->>L: session/prompt（同一会话开新 turn 投递结果）
+        L-->>A: 本轮结束
+    else lead 正在跑 turn 或没有会话
+        A->>K: append_message（写 lead 收件箱）
+        Note over K,L: 不双发；lead 下次调工具时随返回附带未读
+    end
+    S->>M: wake_task(task_id, TaskView)
     S->>R: 释放占用
-    M-->>L: 结果进收件箱
     L-->>U: 验收与汇总答复
 ```
 
-三点说明：
+四点说明：
 
 - **选人归 lead**：候选比较、任务与人的匹配、拆分粒度都在 lead 的推理里完成；hub 只维护可被查询的事实（谁在、谁忙、会什么），并守住「一个 worker 一个任务」这条硬约束。这样同一条任务每次派给谁可以被复盘（lead 的决策在对话里），hub 侧也不需要模型。
 - **复用与新建**：lead 点名在册 worker 就直接 `session/prompt`；点名模板才走「进程管理拉起 → initialize → session/new」的完整握手。新建贵在握手与冷启动，所以 lead 在 `agent.list` 里能直接看到谁空闲。
 - **注册与占用分工**：进程管理只负责把进程拉起来、向注册表登记在线与能力，占用由调度器写；两者都完成，这个 worker 才进入可派活状态。
+- **结果怎么回 lead**：`task.complete` 落账后由调度器读结果、经 ACP 客户端投递；lead 会话空闲就同一会话开新 turn 推送，忙或没有会话就落收件箱，同一条通知只走一条路。lead 也可以不等推送，在同一个 turn 里用 `task.wait` 长轮询等任务到终态（最多 60 秒），到点返回当前快照。
 
 各部件在这一单里的动作：
 
@@ -171,11 +184,11 @@ sequenceDiagram
 | --- | --- | --- |
 | 用户 | 提需求、给验收标准、最后验收 | 需求与验收结论 |
 | lead | 拆解任务、定验收、查能力与忙闲、点名派发、汇总 | `agent.list` 与 `task.assign` 调用、最终答复 |
-| MCP 工具面 | 校验身份与参数，转成账本与注册表的动作 | 任务号、快照、回执 |
-| 任务调度器 | 取队列、校验 lead 点名的 worker、下发、超时 `cancel` 并回报 | 派活与启停指令 |
+| MCP 工具面 | 校验身份与参数，转成账本与注册表的动作 | 任务号、快照、回执、`task.wait` 的等待结果 |
+| 任务调度器 | 取队列、校验 lead 点名的 worker、下发、超时 `cancel` 并回报；终态后读结果、`notify_lead` 投递、`wake_task` 唤醒等待者 | 派活与启停指令、`LeadNotice` |
 | 注册表 | 回答能力与忙闲，登记与释放占用 | 候选快照、占用状态 |
 | 进程管理 | lead 点名模板时启动子进程、登记在线、交回连接 | stdio 连接 |
-| ACP 客户端 | 新 worker 走 initialize 与 session/new，之后发 prompt、收 update | 轮次与进度事件 |
+| ACP 客户端 | 新 worker 走 initialize 与 session/new，之后发 prompt、收 update；按忙闲把结果与待决策推给 lead 或落收件箱 | 轮次、进度事件、`LeadDelivery` |
 | 任务账本 | 落任务、结果与事件，供重启恢复 | 可重放的历史 |
 | worker | 执行任务、报进度、交结果 | `task.complete` |
 
@@ -341,6 +354,7 @@ timeout_s = 180                                        # 从升级起算，含 l
 规则：
 
 - **用户只和 lead 对话**，worker 永远不直接触达用户。lead 空闲时 hub 用 ACP 推送待决策，lead 忙着就进收件箱，等它下次调工具时顺带取。
+- **结果与待决策走同一条投递通道**：任务终态与待决策都由 ACP 客户端投给 lead——空闲时同一会话开新 turn 推送，忙或没有会话时落收件箱；同一条通知只走一条路，推送与收件箱互斥，不双发。lead 也可以不靠推送，用 `task.wait` 在同一个 turn 内长轮询等终态；`task.wait` 是拉取，不占投递通道。
 - **lead 判断要留痕**：自治决策必须在 `ask.answer` 里带一句理由，审计记 `decision_source = lead`，事后能逐条回看。lead 拿不准时一律转用户，不允许「猜一个放行」。
 - **只传结构化摘要**：worker 的自由文本不进用户视野，lead 必须重述成「工具、命令、路径、为什么」；防止 worker 借提示注入让用户替它执行操作。
 - **超时按拒绝**：从升级起算，默认 180 秒无人应答就拒绝并 `session/cancel`，任务置 `blocked` 而不是 `failed`，因为缺的是人的决定，不是执行失败；lead 补完信息可以让它重新排队。
@@ -465,6 +479,7 @@ timeout_s = 180                                        # 从升级起算，含 l
 | `task.complete` | worker | `task_id`、`summary`、`refs` | 任务置 `done`，结果推给 lead，写审计；重复调用幂等 |
 | `task.cancel` | lead | `task_id`、`reason` | 取消或改派前置动作，释放 worker |
 | `task.progress` | lead | `task_id`、`since_seq`（可选）、`limit` | 进度事件增量：文本、工具调用、状态变化 |
+| `task.wait` | lead | `task_id`、`timeout_s`（1..60，默认 30） | 同一 turn 内等任务到终态：已终态立即返回，未终态挂起到被调度器 `wake_task` 唤醒或到点；返回快照与结果（`done` 时），到点置 `timed_out`；只读，不改任务状态、不写业务审计 |
 
 同侪通信工具：
 

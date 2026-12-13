@@ -16,6 +16,7 @@
 | C4 | 所有带 `since_seq` 的查询返回 `seq > since_seq`，`next_seq` 只增不减 |
 | C5 | `task.assign`、`task.complete`、`ask.answer` 对同一 `(actor, client_request_id)` 重复调用返回同一结果 |
 | C6 | 审计行首尾相接（`prev_hash` / `hash`），任何删改都会在下一行暴露 |
+| C7 | 同一条 lead 通知（`task_id` + `kind` + `summary` 哈希）只能落到推送或收件箱之一；24 小时内重复调用返回首次 `LeadDelivery` |
 
 ## 2. 类型约定
 
@@ -503,6 +504,41 @@ lead 的答复，`ask.answer` 的请求体。
 | `next_seq` | `Seq` | 下次续取的游标 | 无 |
 | `task_state` | `TaskState` | 当前任务状态 | 无 |
 
+### 5.32 LeadNotice
+
+一条投给 lead 的结果或待决策通知：终态通知与超时后的 `awaiting_decision` 由调度器组装，升级时的 `awaiting_decision` 由 ACP 客户端组装；统一经 ACP 客户端投递。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 通知对应哪个任务 | 无 |
+| `kind` | `str` | `task_done` / `task_failed` / `task_cancelled` / `awaiting_decision` | 无 |
+| `state` | `TaskState \| None` | 生成通知时的任务状态；无任务态的待决策为 `None` | `None` |
+| `summary` | `str` | 通知正文摘要，含任务号、状态、目标摘要与结果摘要，上限 2 KiB | 无 |
+| `reason` | `str \| None` | 失败或取消原因，正常完成时为 `None` | `None` |
+| `refs` | `tuple[str, ...]` | 证据线索，最多 8 项 | `()` |
+| `at` | `Timestamp` | 生成时间 | 无 |
+
+### 5.33 LeadDelivery
+
+一次 lead 通知的投递结果，保证推送与收件箱二选一。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `status` | `str` | `delivered` 当轮推送成功 / `inboxed` 已落 lead 收件箱 | 无 |
+| `message_id` | `MessageId \| None` | `inboxed` 时写入收件箱的消息号 | `None` |
+| `session_id` | `SessionId \| None` | `delivered` 时被推送的 lead 会话 | `None` |
+| `at` | `Timestamp` | 投递时间 | 无 |
+
+### 5.34 TaskWaitResult
+
+`task.wait` 的返回：终态快照与结果，或到点时的当前快照。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task` | `TaskView` | 任务当前快照 | 无 |
+| `result` | `TaskResult \| None` | 任务为 `done` 时的结果，其余状态为 `None` | `None` |
+| `timed_out` | `bool` | 是否到点返回；终态返回为 `False` | `False` |
+
 
 ## 6. 组件接口
 
@@ -517,6 +553,7 @@ task.assign(TaskSpec, RequestMeta) -> TaskReceipt
 task.status(TaskId) -> TaskView
 task.list(TaskFilter) -> TaskListPage
 task.progress(task_id: TaskId, since_seq: Seq = 0, limit: int = 50) -> TaskProgressPage
+task.wait(task_id: TaskId, timeout_s: int = 30) -> TaskWaitResult
 task.complete(TaskResult, RequestMeta) -> Ack
 task.cancel(TaskId, reason: str, RequestMeta) -> Ack
 # 同侪
@@ -564,16 +601,20 @@ create_task(spec: TaskSpec) -> Task
 transition(task_id: TaskId, to: TaskState, cause: str, at: Timestamp) -> TaskEvent
 attach_result(result: TaskResult) -> Ack
 task(task_id: TaskId) -> Task | None
+result(task_id: TaskId) -> TaskResult | None
 events(task_id: TaskId, since_seq: Seq = 0) -> tuple[TaskEvent, ...]
 page(filter: TaskFilter) -> TaskListPage
 rebuild_from_audit(audit_dir: str) -> Ack              # 灾备：从审计重放
 ```
+
+账本的同侪消息接口（`append_message(PeerMessage) -> Seq`、`inbox(InboxQuery) -> InboxPage`、`reply(...) -> Ack`）见任务账本 design 的 7.9–7.11；其中 `hub → lead`、`kind = inform` 的系统通知允许挂在终态任务上，其余同侪消息仍拒绝终态任务（终态后要沟通只能新开任务）。
 
 ### 6.5 ACP 客户端
 
 ```python
 ensure_session(agent: AgentDescriptor) -> SessionHandle
 prompt(session: SessionId, text: str) -> RoundOutcome
+async notify_lead(notice: LeadNotice, meta: RequestMeta) -> LeadDelivery
 cancel(session: SessionId) -> Ack
 close(session: SessionId) -> Ack
 # 反向回调，由 hub 注册
@@ -581,7 +622,7 @@ on_update(session: SessionId, update: ProgressEvent) -> None
 on_permission(session: SessionId, ask: PermissionAsk) -> PermissionDecision
 ```
 
-`ProgressEvent = {kind, summary, at}`；`SessionHandle = {session_id, agent_id, capabilities}`。
+`ProgressEvent = {kind, summary, at}`；`SessionHandle = {session_id, agent_id, capabilities}`。`notify_lead` 按 C7 推送与收件箱二选一；`wake_task` 是 MCP 工具面注册给调度器的回调（不是 MCP 工具），只在任务进入终态后调用。
 
 ### 6.6 进程管理
 
@@ -621,14 +662,18 @@ schedule(interval_s: int = 2) -> None
 | lead | MCP 工具面 | MCP `tools/call` | `agent.list` / `task.assign` / `ask.answer` | 同步 |
 | worker | MCP 工具面 | MCP `tools/call` | `task.complete`、`peer.*`、`event.inbox` | 同步（长轮询） |
 | lead | MCP 工具面 | MCP `tools/call` | `task.progress`（看执行进度） | 同步 |
+| lead | MCP 工具面 | MCP `tools/call` | `task.wait`（同一 turn 内等任务到终态） | 同步（长轮询，≤ 60 s） |
 | MCP 工具面 | 注册表 | 函数调用 | `page` / `occupy` / `release` | 同步 |
-| MCP 工具面 | 任务账本 | 函数调用 | `create_task` / `page` | 同步 |
+| MCP 工具面 | 任务账本 | 函数调用 | `create_task` / `page` / `task` / `result` | 同步 |
 | MCP 工具面 | 任务调度器 | 函数调用 | `submit` / `dispatch` / `cancel` | 同步 |
 | 任务调度器 | 注册表 | 函数调用 | `occupy` / `release` / `get` | 同步 |
-| 任务调度器 | ACP 客户端 | 函数调用 | `ensure_session` / `prompt` | 异步（开轮次即返回控制权） |
-| 任务调度器 | 任务账本 | 函数调用 | `transition` / `attach_result` | 同步 |
+| 任务调度器 | ACP 客户端 | 函数调用 | `ensure_session` / `prompt` / `notify_lead` | 异步（开轮次即返回控制权） |
+| 任务调度器 | 任务账本 | 函数调用 | `transition` / `attach_result` / `result` | 同步 |
+| 任务调度器 | MCP 工具面 | 回调 | `wake_task(task_id, TaskView)` | 通知 |
 | 任务调度器 | 进程管理 | 函数调用 | `spawn` / `stop` | 异步（spawn 返回即算提交） |
 | ACP 客户端 | worker | ACP `session/prompt` | `prompt(text)` → `RoundOutcome` | 轮次级异步 |
+| ACP 客户端 | lead | ACP `session/prompt` | `notify_lead` 推送：同一会话开新 turn | 提交即返回 |
+| ACP 客户端 | 任务账本 | 函数调用 | `append_message`（忙或无会话时写 lead 收件箱） | 同步 |
 | worker | ACP 客户端 | ACP 通知与请求 | `session/update`、`request_permission` | 流式 |
 | ACP 客户端 | 任务调度器 | 回调 | `on_round_finished` | 通知 |
 | 外部系统 | 事件入口 | Unix socket / CLI | `ingest(RawEvent)` → `ExternalEvent` | 同步回执 |
@@ -659,6 +704,10 @@ schedule(interval_s: int = 2) -> None
 | `PeerMessage.body` | 4 KiB | `invalid_argument` |
 | `RawEvent.payload` | 16 KiB | 只存 `payload_hash` 与截断摘要，原始载荷落盘留档 |
 | `DecisionAnswer.text` | 4 KiB | `invalid_argument` |
+| `LeadNotice.summary` | 2 KiB | 截断到 2 KiB 并在审计留 `summary_hash` 与长度 |
+| `LeadNotice.refs` | 8 项、每项 256 B | 截断到前 8 项 |
+| `TaskWaitResult` | 1 个任务快照 + 至多 1 个结果 | 只读，不分页 |
+| `task.wait.timeout_s` | 1..60 | 夹到边界；只读调用不记录事件 |
 | 审计单行 | 8 KiB | 参数超限只留哈希与键名 |
 | `timeout_s` | 1..60（`event.inbox` 允许 0） | 夹到边界并写事件 |
 | `TaskFilter.limit` | 1..200 | 夹到边界 |
@@ -688,13 +737,19 @@ flowchart LR
 
     USR -->|"自然语言"| LEAD
     LEAD -->|"agent.list / task.assign（类型见 6.1）"| MCP
+    LEAD -->|"task.wait(TaskId,timeout_s)->TaskWaitResult"| MCP
     MCP -->|"submit(TaskSpec)->TaskReceipt"| SCH
     MCP -->|"page(AgentQuery)"| REG
+    MCP -->|"result(TaskId)->TaskResult?"| K
     SCH -->|"occupy(AgentId,TaskId)->bool"| REG
     SCH -->|"ensure_session / prompt"| ACPC
+    SCH -->|"notify_lead(LeadNotice)->LeadDelivery"| ACPC
     SCH -->|"transition(TaskId,TaskState)"| K
+    SCH -->|"wake_task(TaskId,TaskView)"| MCP
     SCH -->|"spawn(AgentTemplate)->ProcessInfo"| PMGR
     ACPC -->|"session/prompt(text)"| W
+    ACPC -->|"session/prompt（lead 通知）"| LEAD
+    ACPC -->|"append_message(PeerMessage)->Seq"| K
     W -->|"session/update(ProgressEvent)"| ACPC
     W -->|"task.complete(TaskResult)->Ack"| MCP
     SRC -->|"ingest(RawEvent)->ExternalEvent"| ENT
@@ -745,8 +800,17 @@ sequenceDiagram
     W-->>A: session/update(ProgressEvent)
     A->>K: 写进度事件
     W->>M: task.complete(TaskResult) -> Ack
-    M->>K: attach_result(TaskResult) -> Ack
-    M-->>L: TaskView(done)，进收件箱
+    M->>K: attach_result(TaskResult) -> TaskEvent
+    M->>S: release_agent(agent_id, meta)
+    S->>K: result(task_id) -> TaskResult | None
+    S->>A: notify_lead(LeadNotice(task_done), meta) -> LeadDelivery
+    alt lead 会话空闲
+        A->>L: session/prompt(通知正文)，同会话开新 turn
+    else lead 忙或无会话
+        A->>K: append_message(PeerMessage(hub→lead)) -> Seq
+    end
+    S->>M: wake_task(task_id, TaskView)
+    M-->>L: TaskWaitResult（若有 task.wait 等待者）
 ```
 
 ### 10.3 权限与人工决策：类型怎么流动
@@ -781,10 +845,10 @@ sequenceDiagram
 
 | structure.md 部件 | 本文接口 | 数据结构 |
 | --- | --- | --- |
-| MCP 工具面 | 6.1、第 7 节 | TaskSpec / TaskReceipt / InboxPage / EventPage / PendingPage |
-| 任务调度器 | 6.2 | DispatchOutcome / RoundOutcome |
+| MCP 工具面 | 6.1、第 7 节 | TaskSpec / TaskReceipt / TaskWaitResult / InboxPage / EventPage / PendingPage |
+| 任务调度器 | 6.2 | DispatchOutcome / RoundOutcome / LeadNotice（组装） |
 | 注册表 | 6.3 | AgentDescriptor / AgentPage |
-| ACP 客户端 | 6.5 | SessionHandle / ProgressEvent / PermissionAsk |
+| ACP 客户端 | 6.5 | SessionHandle / ProgressEvent / PermissionAsk / LeadNotice / LeadDelivery |
 | 进程管理 | 6.6 | ProcessInfo / AgentTemplate |
 | 任务账本 | 6.4 | Task / TaskEvent / TaskResult |
 | 事件入口 | 6.7 | RawEvent / ExternalEvent |
