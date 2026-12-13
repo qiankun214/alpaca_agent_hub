@@ -8,17 +8,18 @@
 
 ## 1. 职责与边界
 
-进程管理是 hub 里唯一直接创建和回收操作系统进程的部件：它把配置里的模板展开成可执行的 argv 与环境变量，用独立进程组拉起子进程，把标准输入输出交给 ACP 客户端、把标准错误写进日志，并在进程退出、被停止或需要重启时把事实报给注册表、调度器与审计。
+进程管理是 hub 里唯一直接创建和回收操作系统进程的部件：它把配置里的模板展开成可执行的 argv 与环境变量，用独立进程组拉起子进程，把标准输入输出装配成可按代际取用的 `AgentChannel`、把标准错误写进日志，并在进程退出、被停止或需要重启时把事实报给注册表、调度器与审计。
 
 负责：
 
 - **模板展开与校验**：输入 `AgentTemplate` 与本次原因，输出 `LaunchPlan`（argv、只含所需键的环境变量、工作目录、日志路径）；凭据只从宿主环境按 `env_keys` 取值，缺失即失败，不落盘、不进命令行。
 - **拉起**：按 `LaunchPlan` 建独立进程组与管道，输出 `Popen` 的 pid 与 pgid；写 pid 文件、启动监督线程，再向注册表 `register`，成功后输出 `ProcessInfo(state = ready)`。
-- **管道与日志装配**：输入子进程的三个标准流，输出两件东西——交给 ACP 客户端的 `StdioPair`（stdin 写端、stdout 读端）与交给监督线程的 stderr 管道；stderr 逐字节落到 `state/logs/<agent_id>.log` 并按大小轮转。
+- **管道与日志装配**：输入子进程的三个标准流，输出三件东西——`StdioPair`（stdin 写端、stdout 读端）、由它连同模板 `workdir` 与本代 `generation` 构造的 `AgentChannel`、交给监督线程的 stderr 管道；`AgentChannel` 由 `channel(agent_id)` 只读暴露给 ACP 客户端，而 stderr 逐字节落到 `state/logs/<agent_id>.log` 并按大小轮转。
 - **监督与回收**：监督线程等待 `waitpid`、排空 stderr，把退出码归一化后调 `on_exit`；`on_exit` 关闭管道、删除 pid 文件、调注册表 `mark_offline`、调调度器 `release_agent` 处置任务，再决定是否重启。
 - **停止**：接收任务调度器或关闭流程的 `stop`，对进程组发 `SIGTERM`，宽限期后升级 `SIGKILL`，等进程真正被回收后返回。
 - **重启**：只对「没有主动 stop 的异常退出」按退避重启，次数有上限，复用 `agent_id`、刷新 pid 与进程组、重新登记；不恢复 ACP 会话与任务。
 - **状态查询**：按 `agent_id` 返回不可变的 `ProcessInfo` 快照，供调度器与看板读取 pid、启动时间、退出码、重启次数。
+- **通道暴露**：按 `agent_id` 只读返回当前代的 `AgentChannel`（原始二进制 stdin/stdout、`generation`、`workdir`、`started_at`），供调度器转交 ACP 客户端建会话；记录不存在或未 `ready` 返回 `None`，句柄始终归进程管理所有，调用方不得关闭。
 - **孤儿清理**：hub 启动时扫自己写的 pid 文件，用 boot_id、pid、pgid、进程启动时间与 argv 摘要五重校验后，只回收确属上一代 hub 的进程组；校验不过只删陈旧文件，不杀进程。
 - **审计**：成功改变进程状态时写 `layer = proc` 的 `proc.spawn` / `proc.exit` / `proc.stop` / `proc.restart`，记模板名、工作目录、环境变量键名（不记值）、退出码与原因。
 
@@ -44,31 +45,31 @@
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |
 | --- | --- | --- | --- |
-| 任务调度器 | `spawn`、`stop` | 同步调用 | 点名模板时拉起；取消、改派、任务失败后回收。调度器在事件循环上必须用 `asyncio.to_thread` 包一层，`stop` 最长阻塞一个宽限期 |
+| 任务调度器 | `spawn`、`stop`、`channel` | 同步调用 | 点名模板时拉起；取消、改派、任务失败后回收；`spawn` 返回后取通道交给 ACP 建会话。调度器在事件循环上必须用 `asyncio.to_thread` 包一层 `spawn` / `stop`，`stop` 最长阻塞一个宽限期；`channel` 只读，直接在事件循环调用 |
 | hub 关闭流程 | `shutdown_all`（内部方法，语义同 `stop`） | 同步调用 | 停机时按记录逐个终止进程组，关闭重启与离线上报 |
 | 看板导出 / CLI | `status` | 同步只读 | 进程表要 pid、命令行、启动时间、退出码、重启次数 |
 | 监督线程 | `on_exit` | 回调 | 唯一退出入口；`waitpid` 返回后先把退出码归一化再回调 |
 | 进程管理 → 注册表 | `register`、`mark_offline` | 单向依赖 | 拉起成功后登记；退出或停止后置离线；这两次调用经装配层注入的线程安全网关排回事件循环执行 |
 | 进程管理 → 任务调度器 | `release_agent(agent_id)` | 单向通知 | 退出清理完成后、重启登记前调用，经事件循环线程安全网关；失败只记日志，不阻塞回收 |
-| 进程管理 → ACP 客户端 | `attach_stdio(agent_id, stdin, stdout)` | 单向交接 | 拉起后把标准输入输出交过去；`spawn` 的返回值仍只有 `ProcessInfo` |
+| 进程管理 ← ACP 客户端（经调度器转交） | `channel(agent_id)` | 同步只读 | ACP 客户端通过它取得当前代 `AgentChannel`；调度器在 `spawn` 返回后调用并把结果交给 `ensure_session`，`spawn` 的返回值仍只有 `ProcessInfo` |
 | 进程管理 → 审计日志 | `emit(AuditRecord)` | 单向投递 | 只在成功变更后投递；入队即返回，失败不回滚 |
 | 装配层 → 进程管理 | 启动时传入模板元组与 `ManagerConfig` | 初始化 | 模板运行期不重载；改配置要重启 hub |
 | 操作系统 | `fork` / `exec`、管道、信号、`/proc`、文件系统 | 单向 | 进程组与孤儿校验依赖 Linux 的 `/proc` 与进程组语义 |
 
 进程管理自身只依赖六样东西：`domain` 里的纯数据类型、`errors` 的异常类型、注入的注册表网关、注入的调度器网关、注入的审计投递接口、状态目录的文件系统。它**不** import `acp`、`mcp_server`、任务账本或调度器实现，避免形成环；它不认识任务、会话与协议帧，也不知道 Agent 的推理内容。
 
-ACP 客户端不是 `stop` 的调用方：`session/close` 只回收会话，进程由调度器按任务处置后或关闭流程回收；进程管理只把 `StdioPair` 交给它，并在 EOF 后清理自己持有的句柄。
+ACP 客户端不是 `stop` 的调用方：`session/close` 只回收会话，进程由调度器按任务处置后或关闭流程回收；进程管理只通过 `channel(agent_id)` 暴露当前代的 `AgentChannel`，原始管道句柄仍归进程管理，由 `cleanup` 在退出后统一关闭。
 
 ## 3. 设计结构
 
-图中的箭头表示数据流，标注的是流过去的数据；返回数据沿原边反向流动，只画一次。分区按 6.6 的四个接口划分——`spawn`、`stop`、`status`、`on_exit` 各一个执行区；**公共的模板展开、管道装配、进程拉起、pid 文件、监督线程、信号升级、清理、快照生成与状态锁不分区**，画在区外，被各执行区共用；`templates` 索引、`records` 表、pid 文件与 stderr 日志作为资源也画在区外。
+图中的箭头表示数据流，标注的是流过去的数据；返回数据沿原边反向流动，只画一次。分区按 6.6 的四个接口划分——`spawn`、`stop`、`status`、`on_exit` 各一个执行区；**公共的模板展开、管道装配、通道生成、进程拉起、pid 文件、监督线程、信号升级、清理、快照生成与状态锁不分区**，画在区外，被各执行区共用；`templates` 索引、`records` 表、pid 文件与 stderr 日志作为资源也画在区外。
 
 ```mermaid
 flowchart TB
     SCH["任务调度器<br/>派活 spawn、取消 stop、退出接 release_agent"]
     SHUT["hub 关闭流程<br/>回收全部子进程"]
     VIEW["看板导出 / CLI<br/>读进程快照"]
-    ACP["ACP 客户端<br/>写 stdin、读 stdout"]
+    ACP["ACP 客户端<br/>取 AgentChannel、写 stdin、读 stdout"]
     SUP["监督线程<br/>waitpid 与 stderr 转发"]
     REG["注册表<br/>register / mark_offline"]
     AUD["审计日志<br/>proc 层留痕"]
@@ -89,6 +90,7 @@ flowchart TB
 
     PREP["expand_template(template)<br/>argv、env、workdir 校验"]
     PIPE["open_stdio(agent_id)<br/>管道与 stderr 日志装配"]
+    CH["channel(agent_id)<br/>取当前代 AgentChannel"]
     LAUNCH["launch(plan, stdio)<br/>Popen 拉起子进程"]
     STAMP["write_pid_stamp(record)<br/>写 pid、pgid、boot_id、argv 摘要"]
     SG["start_generation(record, plan)<br/>装配并拉起一代进程"]
@@ -109,8 +111,11 @@ flowchart TB
     SHUT -- "读存活记录" --> REC
     VIEW -- "AgentId" --> STAT
     STAT -- "ProcessInfo 或 None" --> VIEW
-    PIPE -- "stdin/stdout 句柄" --> ACP
-    ACP -- "EOF 后释放句柄" --> CLEAN
+    SG -- "StdioPair + workdir + generation" --> CH
+    ACP -- "agent_id" --> CH
+    CH -- "AgentChannel 或 None" --> ACP
+    CH -- "按 agent_id 加锁" --> LOCK
+    LOCK -- "记录或 None" --> CH
     SUP -- "退出通知（agent_id + exit_code）" --> EX
 
     SP -- "template 名" --> TPL
@@ -187,6 +192,7 @@ flowchart TB
 | `spawn` | 校验模板与容量，占位、拉起、登记并返回快照 | `AgentTemplate`、`reason`、`RequestMeta` | `ProcessInfo` |
 | `stop` | 标记停止、发信号、等回收并审计 | `AgentId`、`reason`、`RequestMeta` | `Ack` |
 | `status` | 按名字取不可变快照 | `AgentId` | `ProcessInfo \| None` |
+| `channel` | 按名字取当前代通道（只读，不产生副作用） | `AgentId` | `AgentChannel \| None` |
 | `on_exit` | 归一化退出、清场、上报离线并决策重启 | `AgentId`、`exit_code` | `None` |
 | `expand_template` | 把模板展开成 argv、环境与工作目录 | `AgentTemplate` | `LaunchPlan` |
 | `open_stdio` | 建 stdin/stdout 管道与 stderr 日志文件 | `AgentId` | `StdioPair` |
@@ -206,6 +212,7 @@ flowchart TB
 - **占位唯一**：`spawn` 先在锁内确认同名无存活记录并写入 `STARTING` 占位，第二个并发 `spawn` 看到占位就返回 `conflict`，不会重复 `fork`。
 - **`start_generation` 只拉起、不登记**：它负责管道、进程、pid 文件与监督线程；`register` 由 `spawn` 与 `schedule_restart` 在拉起成功后调用，这样两处共用同一段装配代码，又各自决定登记失败怎么回滚。
 - **`cleanup` 幂等**：允许 `on_exit` 与 `spawn` 回滚同时调用；已关闭的管道与已删除的 pid 文件不报错。
+- **`channel` 只读**：只读 `records` 并返回已经构造好的 `AgentChannel`；不创建、不关闭、不登记、不写审计，也不改 `updated_at`。记录不存在或未 `ready` 返回 `None`，调用方不得关闭 `stdin` / `stdout`。
 - **`on_exit` 是退出状态的唯一写入口**，`stop` 只写 `stop_requested`，不把记录改成 `exited`；进程真的被回收并由监督线程回调后才改状态。
 - **审计只报成功变更**：`spawn` 在登记成功后写 `proc.spawn`，退出在状态落定后写 `proc.exit`，`stop` 在进程被回收后写 `proc.stop`，重启在登记成功后写 `proc.restart`；失败由调用方按自己的层写。
 
@@ -239,6 +246,7 @@ flowchart TB
 | `template` | `AgentTemplate` | 拉起它的模板，重启时直接复用它 | 无 |
 | `state` | `ProcessState` | `starting` / `ready` / `exited` / `failed` | `ProcessState.STARTING` |
 | `generation` | `int` | 第几代进程，从 1 开始，重启加一 | `1` |
+| `channel` | `AgentChannel \| None` | 当前代通道；`start_generation` 构造，`cleanup` 后置 `None` | `None` |
 | `pid` | `int \| None` | 当前代进程号；未拉起或已回收为 `None` | `None` |
 | `pgid` | `int \| None` | 当前代进程组号，等于 `pid` | `None` |
 | `started_at` | `Timestamp \| None` | 当前代进程启动时间 | `None` |
@@ -271,12 +279,12 @@ flowchart TB
 
 ### 4.4 StdioPair
 
-子进程三个标准流的装配结果；进程管理只持有、不消费 stdin/stdout。
+子进程三个标准流的装配结果；进程管理只持有、不消费 stdin/stdout。`stdin` / `stdout` 是构造 `AgentChannel` 的原料，不直接对外。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `stdin` | `IO[bytes]` | 子进程标准输入写端，交给 ACP 客户端 | 无 |
-| `stdout` | `IO[bytes]` | 子进程标准输出读端，交给 ACP 客户端 | 无 |
+| `stdin` | `IO[bytes]` | 子进程标准输入写端，构造进 `AgentChannel.stdin` | 无 |
+| `stdout` | `IO[bytes]` | 子进程标准输出读端，构造进 `AgentChannel.stdout` | 无 |
 | `stderr` | `IO[bytes]` | 子进程标准错误读端，只交给监督线程 | 无 |
 | `stderr_path` | `str` | 日志文件路径 | 无 |
 
@@ -302,7 +310,24 @@ pid 文件的内容，用于崩溃后只回收自己的进程组。
 | --- | --- | --- | --- |
 | `by_name` | `dict[TemplateName, AgentTemplate]` | 按模板名查；`spawn` 校验模板存在性用 | `{}` |
 
-### 4.7 对外类型
+### 4.7 AgentChannel
+
+当前代进程的通道，由进程管理构造并持有，只通过 `channel(agent_id)` 交给调用方；这不是 `ProcessInfo` 的字段，也不随 `spawn` 返回。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `agent_id` | `AgentId` | 通道属于哪个 Agent | 无 |
+| `stdin` | `BinaryIO` | 子进程标准输入的原始二进制写端；ACP 用 `loop.connect_write_pipe` 包装成 `StreamWriter` | 无 |
+| `stdout` | `BinaryIO` | 子进程标准输出的原始二进制读端；ACP 用 `loop.connect_read_pipe` 包装成 `StreamReader` | 无 |
+| `generation` | `str` | 代际标识，建议 `{pid}-{started_at}`，由本代 pid 与启动时间派生；与 `ProcessRecord.generation`（第几代）对应，重启即换代 | 无 |
+| `workdir` | `str` | 本代工作目录，来自 `LaunchPlan.workdir` | 无 |
+| `started_at` | `Timestamp` | 本代进程启动时间 | 无 |
+
+- **构造**：`start_generation` 用 `StdioPair` 的 `stdin` / `stdout`、`LaunchPlan.workdir` 与本代 `generation` 标识（建议 `{pid}-{started_at}`）构造，存进 `ProcessRecord.channel`；新一代覆盖旧通道，`cleanup` 后置 `None`。
+- **所有权**：`stdin` / `stdout` 是 `Popen` 的原始管道，句柄归进程管理所有；调用方只读、只包装，不得 `close`，回收由 `cleanup` 统一做。
+- **生命周期**：随记录，`generation` 变化即失效；只有记录处于 `ready` 时 `channel()` 才返回它，`starting` / 退出 / 回滚都返回 `None`。
+
+### 4.8 对外类型
 
 `AgentTemplate`、`ProcessInfo`、`ProcessState`、`RequestMeta` 沿用 [top_design.md](../top_design.md) 3–5，不重复字段。本组件只负责三条生成规则：
 
@@ -316,7 +341,7 @@ pid 文件的内容，用于崩溃后只回收自己的进程组。
 
 - **形态**：进程内一张 `records` 字典（`agent_id → ProcessRecord`）、一个模板索引、每个存活进程一个 pid 文件与一个 stderr 日志文件。没有 SQLite、没有数据库表。
 - **为什么不落库**：pid、管道与进程组都是「进程活着才成立」的事实，落库只会在重启后留下过期行；需要留痕的启停事实由审计日志负责。
-- **生命周期**：hub 启动 → 装载模板、扫 pid 文件做孤儿清理 → 运行期 `spawn` / `stop` / `on_exit` / `status` → hub 关闭时 `shutdown_all` 回收全部进程组 → 记录随进程消失。
+- **生命周期**：hub 启动 → 装载模板、扫 pid 文件做孤儿清理 → 运行期 `spawn` / `stop` / `on_exit` / `status` / `channel` → hub 关闭时 `shutdown_all` 回收全部进程组 → 记录随进程消失。
 - **记录不删除**：`exited` / `failed` 记录保留到 hub 退出，让看板能看到「最后怎么退的」；显式 `spawn` 同名时替换记录并开启新一代，不新增第二行。只有 `spawn` 回滚会删除占位记录，因为那一代从未成功对外可见。
 - **重启语义**：新 hub 进程里 `records` 为空。旧进程组若还活着，由 5.9 的孤儿清理回收；任务从账本恢复，注册表重新登记，Agent 由调度器重新 `spawn`。
 
@@ -395,14 +420,14 @@ pid 文件的内容，用于崩溃后只回收自己的进程组。
 
 | 流 | 去向 | 规则 |
 | --- | --- | --- |
-| stdin | ACP 客户端写端 | 二进制管道；进程管理不写，避免与 ACP 客户端抢写 |
-| stdout | ACP 客户端读端 | 一行一条 JSON-RPC 帧；进程管理不读、不解析、不落日志，避免拆坏帧 |
+| stdin | `AgentChannel.stdin` | 原始二进制写端；ACP 客户端用 `loop.connect_write_pipe` 包装后写，进程管理不写，避免抢写 |
+| stdout | `AgentChannel.stdout` | 原始二进制读端；ACP 客户端用 `loop.connect_read_pipe` 包装后读，一行一条 JSON-RPC 帧；进程管理不读、不解析、不落日志，避免拆坏帧 |
 | stderr | 监督线程 → `state/logs/<agent_id>.log` | 原始字节；不继承 hub 的 stderr，不并进 stdout |
 
 - stderr 不并进 stdout 的原因：stdout 是 ACP 的 JSON-RPC 通道，混入人类可读日志会让 ACP 客户端解析失败。
 - stderr 不继承 hub 的原因：hub 的 stderr 是运维日志，混入 Agent 输出会污染告警与审计兜底文件。
 - 管道是阻塞的：ACP 客户端读得慢时子进程会阻塞在写 stdout，这是协议层背压，不在进程管理里加缓冲或丢弃。
-- ACP 客户端与进程管理都关闭自己持有的管道端；`cleanup` 幂等，重复关闭不报错。
+- 原始管道句柄归进程管理所有：ACP 客户端的 `close` 只释放自己包装出的 `StreamReader` / `StreamWriter`，不关闭底层 fd；`cleanup` 在退出或回滚时统一关闭，重复关闭不报错。
 
 **日志轮转**：
 
@@ -486,19 +511,21 @@ pid 文件的内容，用于崩溃后只回收自己的进程组。
 
 | 调用方 | 可调接口 | 说明 |
 | --- | --- | --- |
-| 任务调度器 | `spawn`、`stop` | 只有它能决定「按哪个模板新建」与「何时回收」；派活前的四项校验在它 |
+| 任务调度器 | `spawn`、`stop`、`channel` | 只有它能决定「按哪个模板新建」与「何时回收」；`spawn` 返回后取通道交给 ACP 建会话；派活前的四项校验在它 |
 | hub 关闭流程 | `shutdown_all` | 停机回收，不经过调度器 |
 | 看板导出 / CLI | `status` | 只读快照，不写 |
+| ACP 客户端 | `channel` | 只在事件循环线程取当前代通道（只读内存），不调 `stop`、不改记录 |
 | 监督线程 | `on_exit` | 唯一退出入口，由本模块自己的线程调用 |
 | 注册表 / 调度器 / 审计 | 被调方 | 进程管理只调它们的 `register` / `mark_offline` / `release_agent` / `emit`，它们不反向调进程管理 |
 
-ACP 客户端不在上表：它只持有 `StdioPair`，`session/close` 不回收进程；进程回收由调度器在任务处置后调 `stop`，或由关闭流程统一处理。
+ACP 客户端在上表里只有 `channel` 一项：它不调 `stop`，`session/close` 只回收会话；进程回收由调度器在任务处置后调 `stop`，或由关闭流程统一处理。`channel` 返回的句柄归本模块所有，客户端只读、只包装。
 
 `meta.actor` 只用于写审计，不参与授权；参数里的 `agent_id` 也不可信到可以越过状态判定——所有检查以 `records` 与注册表的实际状态为准。
 
 ### 6.2 线程与调用纪律
 
-- **接口可被任意线程调用**：`spawn` / `stop` 常由调度器在工作线程里调，`status` 由看板线程调，`on_exit` 由监督线程调；`records` 的读写全部在 `state_lock`（`threading.RLock`）内完成。
+- **接口可被任意线程调用**：`spawn` / `stop` 常由调度器在工作线程里调，`status` 由看板线程调，`on_exit` 由监督线程调；`channel` 由调度器或 ACP 客户端在事件循环线程调；`records` 的读写全部在 `state_lock`（`threading.RLock`）内完成。
+- **`channel` 只读**：内部只持 `state_lock` 读一行并返回已经构造好的 `AgentChannel`，不 `Popen`、不 `waitpid`、不关句柄、不写审计；记录不存在或未 `ready` 返回 `None`，不抛业务错误。返回的 `stdin` / `stdout` 归进程管理所有，调用方只包装、不关闭。
 - **锁内不做阻塞动作**：不在持锁时 `Popen`、`waitpid`、`killpg`、写日志，或调注册表与调度器；先占位/改标记，释放锁，再做阻塞动作，最后回锁更新。这样 `status` 不会被一次 `stop` 卡住 7 秒。
 - **阻塞边界**：`spawn` 阻塞到 `Popen` 返回与 `register` 结果返回（网关超时 2 秒）；`stop` 最长阻塞 `stop_grace_s + kill_wait_s`，再加 `mark_offline` 与 `release_agent` 的网关等待（各上限 2 秒）；`status` 只读内存，毫秒级；`on_exit` 不阻塞在任务上，但重启路径会按退避 `sleep`，只占用监督线程。
 - **重入**：`on_exit` 内部不再调 `stop` / `spawn` 的公开入口，重启走内部 `start_generation`，避免在退出处理里再等一次退出；`cleanup` 与 `terminate_group` 幂等，允许回滚路径与退出路径重复调用。
@@ -522,7 +549,7 @@ spawn(template: AgentTemplate, reason: str, meta: RequestMeta) -> ProcessInfo
 | `reason` | `str` | 为什么拉起，≤ 512 B，进审计与 `last_reason` | 无 |
 | `meta` | `RequestMeta` | 追踪号与调用方；`actor` 通常是 `scheduler` | 无 |
 
-- 返回：`ProcessInfo`，`state = ready`、`pid` / `started_at` 已填、`restarts = 0`、`exit_code = None`；`command` 是打码后的命令行。
+- 返回：`ProcessInfo`，`state = ready`、`pid` / `started_at` 已填、`restarts = 0`、`exit_code = None`；`command` 是打码后的命令行。返回发生在内部完成 `register` 之后：调用方拿到 `ready` 时，同一次调用链里紧接着就能用 `channel(agent_id)` 取到 `AgentChannel` 去建会话，没有 `starting` 返回值，也没有等注册的轮询。
 - 错误：`invalid_argument`（模板字段非法、模板不在目录、`workdir` 不存在、`env_keys` 缺失、argv 含控制字符、配额超限、`reason` 超长）、`conflict`（同名存活、`starting`、停止进行中、登记冲突）、`unavailable`（存活数上限、`fork`/管道/pid 文件失败、hub 关闭、登记网关超时）、`internal`。
 - 幂等：**不幂等**。同名进程存活时重复调用返回 `conflict`，不复用、不返回已有快照；调用方要拿现状用 `status`。`spawn` 不按 `client_request_id` 去重，重放会得到 `conflict`，这比悄悄返回一个「可能还没就绪」的进程更安全。
 - 备注：先占位再阻塞；拉起或登记失败会回滚——杀进程组、关管道、删 pid 文件、删占位记录，不留半个进程。登记网关超时也回滚，因为不能让一个未登记的进程继续跑。拉起成功、登记之前如果记录被另一个线程标了 `stop_requested` 或 `shutting_down`，`spawn` 不再登记，直接按回滚处理并返回 `conflict` / `unavailable`。`reason` 是自由文本，调度器可写 `task 42` 之类的线索，但任务号不进结构化字段，进程管理不认识任务。
@@ -574,6 +601,32 @@ on_exit(agent_id: AgentId, exit_code: int) -> None
 - 错误：无；记录不存在（已被回滚删除）时只做一次幂等清理并返回。
 - 幂等：**是**。同一代只处理一次：`exit_reported` 已置位、或记录已处于 `exited` / `failed` 时直接返回；重复通知不重复清理、不重复重启、不重复审计。
 - 备注：这是监督线程与进程管理之间的回调，不是给调度器的接口；它在监督线程上执行，调注册表与调度器时经网关排回事件循环，不占事件循环。处理顺序固定：读记录并校验 → 归一化并置 `failed`（有 `stop_requested` 时 `exited`）→ 清理 → `mark_offline` → `scheduler.release_agent` → `proc.exit` 审计 → 重启判定。`abandoned`（拉起回滚）与 `shutting_down` 两条路径只清理，不写审计、不上报离线、不调 `release_agent`、不重启。重启失败（拉起失败或登记重试耗尽）在同一次回调里把记录置 `failed`，不再排下一次重试。无论走哪条分支，`exit_event` 都在 `finally` 里置位，`stop` 不会因此等到超时。
+
+### 7.5 channel
+
+```python
+channel(agent_id: AgentId) -> AgentChannel | None
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `agent_id` | `AgentId` | 要取通道的 Agent，即模板名 | 无 |
+
+- 返回：当前代的 `AgentChannel`（见 4.7），含 `agent_id`、原始二进制 `stdin` / `stdout`、`generation`、`workdir`、`started_at`；记录不存在，或 `state` 不是 `ready`（`starting` / `exited` / `failed`），返回 `None`。
+- 错误：没有业务错误通道；`internal` 只可能来自未预期异常，不存在或未就绪一律返回 `None`。
+- 幂等：天然幂等，只读；不改记录、不写审计、不动 `updated_at`。
+- 备注：只读内存，最多短暂持 `state_lock`，不触碰 `/proc`、不发信号、不读日志。**不得关闭 `stdin` / `stdout`**：原始句柄归进程管理，由 `cleanup` 统一关闭，调用方只做 `loop.connect_read_pipe` / `loop.connect_write_pipe` 包装。调用方是任务调度器（`spawn` 返回后立即取，转交 `ensure_session`）或 ACP 客户端，两者都在事件循环线程调用；`AgentChannel` 不放进 `ProcessInfo`，避免看板快照携带句柄。
+
+### 7.6 list_status
+
+```python
+list_status() -> tuple[ProcessInfo, ...]
+```
+
+- 返回：全部 `records` 的 `ProcessInfo` 快照，按 `agent_id` 升序；没有记录时返回空元组。
+- 错误：`internal`；不存在不报错。
+- 幂等：天然幂等，只读；不改记录、不写审计。
+- 备注：给看板一次取全量进程表用，避免对 256 个 Agent 逐个调 `status`；与 `status` 同一把 `state_lock`，快照内一致，跨调用不保证。看板仍可只用 `status`，两者字段完全相同。
 
 ## 8. 调用时序
 
@@ -635,7 +688,7 @@ sequenceDiagram
     SG->>SUP: start_supervisor(record)
     SUP-->>SG: 线程已启动
     SG-->>SP: ProcessInfo(STARTING)
-    SP->>REG: register(AgentDescriptor)
+    SP->>REG: register(AgentDescriptor, meta)
     REG-->>SP: Ack 或 conflict
     alt 登记失败
         SP->>REC: 标记 abandoned
@@ -657,6 +710,8 @@ sequenceDiagram
         SP-->>SCH: ProcessInfo(READY)
     end
 ```
+
+本图不展开建会话：`spawn` 返回后，调度器在同一次调用链里用 `channel(agent_id)` 取 `AgentChannel`（见 7.5），再交给 ACP 客户端的 `ensure_session`；`AgentChannel` 不随 `spawn` 的返回值传递，也不进 `ProcessInfo`。
 
 1. 任务调度器在 lead 点名模板、且通过四项校验后，把该模板的 `AgentTemplate`、原因 `reason` 与本次派发的 `RequestMeta` 交给 `spawn`；输入是模板对象与调用信息，输出进入模板校验。
 2. `spawn` 用 `template.name` 查 `templates` 索引，确认这个模板确实由装配层装载过，而不是调用方随手构造的对象。
@@ -684,7 +739,7 @@ sequenceDiagram
 24. `start_generation` 启动监督线程，输入记录与第 17 步的 stderr，要求它负责 `waitpid`、日志转发与最终退出回调。
 25. 监督线程确认已启动并持有第 17 步的 stderr 句柄；它此后独立运行，直到进程退出。
 26. `start_generation` 把 `ProcessInfo(state = starting, pid, started_at)` 返回给 `spawn`，此时进程已拉起但尚未登记。
-27. `spawn` 调注册表 `register`，输入由模板与第 19 步 pid 组成的 `AgentDescriptor`，把新 Agent 登记为 `idle`。
+27. `spawn` 调注册表 `register(agent_descriptor, meta)`，输入由模板与第 19 步 pid 组成的 `AgentDescriptor` 与本次 `RequestMeta`，把新 Agent 登记为 `idle`。
 28. 注册表返回 `Ack`、`conflict`、`invalid_argument` 或网关超时 `unavailable`；`conflict` 说明同名记录还带着旧占用（调度器尚未 `release`），`invalid_argument` 说明模板在注册表侧不合法。
 29. 登记失败时，`spawn` 把第 9 步的记录标记为 `abandoned`，让随后到达的 `on_exit` 只做清理、不写审计也不重启。
 30. `records` 确认 `abandoned` 已置位，回滚路径正式生效。
@@ -701,7 +756,7 @@ sequenceDiagram
 41. 登记成功时，`spawn` 更新第 9 步的记录：`state = ready`、`restarts = 0`、`updated_at = now`；`pid` / `pgid` / `started_at` 已在第 20 步写入。
 42. `records` 确认记录已更新，`status` 从此可以读到 `ready` 与 pid。
 43. `spawn` 向审计日志投递 `AuditRecord(layer = proc, kind = proc.spawn)`，记模板名、工作目录、`env_keys` 键名、打码命令与原因。
-44. `spawn` 把 `ProcessInfo(READY)` 返回给调度器；`StdioPair` 已在同一次调用里由装配层交给 ACP 客户端（见 12.4），调度器只拿 `ProcessInfo`，随后由 ACP 客户端用那条连接建会话。
+44. `spawn` 把 `ProcessInfo(READY)` 返回给调度器；这一代已经拉起并登记，调度器在同一次调用里通过 `channel(agent_id)` 就能取得 `AgentChannel`（见 7.5），再交给 ACP 客户端的 `ensure_session` 建会话；`spawn` 的返回值仍只有 `ProcessInfo`。
 
 ### 8.2 stop
 
@@ -790,7 +845,7 @@ sequenceDiagram
 4. `records` 返回 `ProcessRecord` 或 `None`，没有记录时第 6–7 步跳过。
 5. `state_lock` 把记录或 `None` 交回 `status` 并释放锁；读路径不等待进程、不发信号。
 6. `status` 把第 5 步的记录交给 `to_process_info`，要求生成不可变快照。
-7. `to_process_info` 按 4.7 的规则构造 `ProcessInfo`：状态、pid、打码命令、启动时间、退出码、重启次数，返回给 `status`。
+7. `to_process_info` 按 4.8 的规则构造 `ProcessInfo`：状态、pid、打码命令、启动时间、退出码、重启次数，返回给 `status`。
 8. `status` 把 `ProcessInfo` 或 `None` 返回给调用方；只读调用不写审计。
 
 ### 8.4 on_exit
@@ -852,7 +907,7 @@ sequenceDiagram
         SG->>SUP: start_supervisor(record)
         SUP-->>SG: 线程已启动
         SG-->>RS: ProcessInfo(STARTING)
-        RS->>REG: register(AgentDescriptor)
+        RS->>REG: register(AgentDescriptor, meta)
         REG-->>RS: Ack（冲突按 4.1 退避重试）
         RS->>REC: 置 READY、restarts + 1、更新 pid
         REC-->>RS: 已更新
@@ -894,7 +949,7 @@ sequenceDiagram
 31. `start_generation` 为新进程启动监督线程。
 32. 监督线程确认启动，接管新一代的 stderr 与 `waitpid`。
 33. `start_generation` 把 `ProcessInfo(STARTING)` 返回给 `schedule_restart`。
-34. `schedule_restart` 调注册表 `register`，把新 pid 的 `AgentDescriptor` 重新登记；此时 `release_agent` 已在第 12 步释放旧占用，登记不应再撞 `current_task`。
+34. `schedule_restart` 调注册表 `register(agent_descriptor, meta)`，把新 pid 的 `AgentDescriptor` 与本次重启的 `RequestMeta` 重新登记；此时 `release_agent` 已在第 12 步释放旧占用，登记不应再撞 `current_task`。
 35. 注册表返回 `Ack`；返回 `conflict` 说明调度器还没释放旧占用，按 4.1 的 `register_retry_s` 与 `register_retry_max` 退避重试，仍冲突则终止新进程并把记录置 `failed`。
 36. `schedule_restart` 更新记录：`state = ready`、`spawn_trace` 换成重启的新追踪号、清 `stop_requested` / `stop_trace` / `abandoned`，写新 `started_at`。
 37. `records` 确认更新，`status` 与看板看到的是新一代。
@@ -922,7 +977,7 @@ flowchart TD
     J -- 否 --> E5["删占位与半成品，unavailable"]
     J -- 是 --> J2{"stop_requested / shutting_down？"}
     J2 -- 是 --> M["标记 abandoned、杀组、cleanup、删占位，conflict / unavailable"]
-    J2 -- 否 --> K["register(AgentDescriptor)"]
+    J2 -- 否 --> K["register(AgentDescriptor, meta)"]
     K --> L{"登记成功？"}
     L -- 否 --> M
     L -- 是 --> N["置 READY，emit proc.spawn"]
@@ -1022,6 +1077,7 @@ flowchart TD
 | 并发 | 两个线程同时 `spawn` 同一模板，一个成功一个 `conflict`，只 `fork` 一次；`stop` 与 `spawn` 并发时 `spawn` 被拒 |
 | 进程组 | 子进程拉起的孙进程随组回收；`SIGTERM` 被忽略时升级 `SIGKILL`；只杀自己的 `pgid`，不影响同机其它进程 |
 | stdio | stdout 字节原样到达 ACP 客户端；stderr 只进日志不混入 stdout；进程管理不消费 stdout；大输出不丢字节、可背压 |
+| 通道 | `spawn` 返回后 `channel(agent_id)` 立即返回 `ready` 通道，字段与记录一致；`starting` / `exited` / 不存在返回 `None`；取通道不改记录、不写审计、不关句柄；ACP 包装后的 `close` 不关闭原始 fd |
 | 日志 | 单代超过阈值时轮转、保留份数正确；重启开新一代日志；旧文件按策略删除 |
 | 退出码 | 正常返回码、`SIGTERM`（143）、`SIGKILL`（137）都归一化正确；审计里的 `signal` 与 `exit_code` 对得上 |
 | 退出幂等 | 同一 pid 的 `on_exit` 重复送达只处理一次；`cleanup` 重复调用不报错；记录不存在时只清理 |
@@ -1034,7 +1090,7 @@ flowchart TD
 | 关闭 | `shutdown_all` 并发回收全部进程组；关闭期间 `spawn` 返回 `unavailable`；不写 `mark_offline`、不调 `release_agent`、不重启 |
 | 状态 | `status` 不存在返回 `None`；快照是只读副本，改它不影响记录；`stopping` 期间状态不越级 |
 | 审计 | `spawn`、`proc.exit`、`proc.restart` 各一条；一次成功 `stop` 产生 `proc.stop` 与 `proc.exit` 两条；`trace_id` 与调用方一致；`args` 不含凭据值；失败与幂等命中不写 |
-| 契约 | 四个接口的签名与 top_design 6.6 一致（`meta` 扩展见 12.2）；错误码只来自 5.8 的集合 |
+| 契约 | 六个接口的签名与 top_design 6.6 一致（`meta`、`channel`、`list_status` 见 12.2）；错误码只来自 5.8 的集合 |
 
 ## 12. 覆盖与对应
 
@@ -1042,27 +1098,29 @@ flowchart TD
 
 | structure.md 的部件或链路 | 本文对应 |
 | --- | --- |
-| 进程管理职责：按配置与模板拉起、监管退出、报在线状态、交 stdio 连接 | 1、5、7.1、8.1 |
+| 进程管理职责：按配置与模板拉起、监管退出、报在线状态、暴露 `AgentChannel` | 1、5、7.1、7.5、8.1 |
 | 进程退出：报离线、通知调度器释放占用 | 5.3、8.4、9.2 |
-| 一次派活：点名模板时「拉起 → 登记 → 交连接」 | 7.1、8.1、9.1 |
-| 会话生命周期：拉起、握手、建会话、收尾、关闭 | 5.4、5.5、7.1（握手与建会话在 ACP 客户端，本文只交 stdio） |
+| 一次派活：点名模板时「拉起 → 登记 → 取通道」 | 7.1、7.5、8.1、9.1 |
+| 会话生命周期：拉起、握手、建会话、收尾、关闭 | 5.4、5.5、7.1、7.5（握手与建会话在 ACP 客户端，本文只暴露通道） |
 | 进程与端口：stdio 传输、不监听端口 | 1、5.5、7.1 |
 | 状态、持久化与失败模式：孤儿进程、进程异常退出 | 5.9、9.2、9.3 |
 | 审计日志：进程管理的拉起、退出、重启 | 10 |
-| 看板进程表：pid、命令行、启动时间、退出码、重启次数 | 4.7、7.3、8.3 |
+| 看板进程表：pid、命令行、启动时间、退出码、重启次数 | 4.8、7.3、8.3 |
 
 ### 12.2 与 top_design.md 的对应
 
 | top_design 6.6 的接口 | 本文 | 说明 |
 | --- | --- | --- |
-| `spawn(template, reason) -> ProcessInfo` | 7.1 | 增加 `meta`（C3 与审计）；`agent_id` 由 `template.name` 派生；失败回滚不留进程 |
-| `stop(agent_id, reason) -> Ack` | 7.2 | 增加 `meta`；明确同步阻塞到回收，最长 `stop_grace_s + kill_wait_s`，外加 `mark_offline` / `release_agent` 的网关等待 |
+| `spawn(template, reason, meta) -> ProcessInfo` | 7.1 | 一致；同步阻塞到内部 `register` 完成再返回 `ready`；`agent_id` 由 `template.name` 派生；失败回滚不留进程 |
+| `stop(agent_id, reason, meta) -> Ack` | 7.2 | 一致；明确同步阻塞到回收，最长 `stop_grace_s + kill_wait_s`，外加 `mark_offline` / `release_agent` 的网关等待 |
 | `status(agent_id) -> ProcessInfo \| None` | 7.3 | 一致；只读不加 `meta`，不写审计 |
 | `on_exit(agent_id, exit_code) -> None` | 7.4 | 一致；明确 `exit_code` 已归一化、每代只处理一次、重启也走这条回调 |
+| `channel(agent_id) -> AgentChannel \| None` | 7.5 | 一致；只读、按代返回原始 `stdin` / `stdout`，调度器在 `spawn` 后取，转交 ACP 的 `ensure_session` |
+| `list_status() -> tuple[ProcessInfo, ...]` | 7.6 | 一致；只读，给看板一次取全量进程表 |
 
 - `ProcessInfo` / `AgentTemplate` 沿用 top_design 5.28 / 5.4，不重复定义；`ProcessState` 沿用 4.3。
 - `release_agent` 是 top_design 6.2 的调度器接口，不在 6.6；进程管理作为 `on_exit` 的调用方，见 2 的依赖表、5.3 的退出顺序与 8.4。
-- 新增的内部类型：`ManagerConfig`、`ProcessRecord`、`LaunchPlan`、`StdioPair`、`PidStamp`、`TemplateIndex`，均在 4 节定义；与上游签名或语义相关的变化见 12.4。
+- 新增的内部类型：`ManagerConfig`、`ProcessRecord`、`LaunchPlan`、`StdioPair`、`AgentChannel`、`PidStamp`、`TemplateIndex`，均在 4 节定义；与上游签名或语义相关的变化见 12.4。
 
 ### 12.3 函数覆盖表
 
@@ -1071,6 +1129,8 @@ flowchart TD
 | `spawn` | 8.1、9.1 |
 | `stop` | 8.2 |
 | `status` | 8.3 |
+| `channel` | 3（结构图）、7.5、8.1（第 44 步说明） |
+| `list_status` | 7.6、附：看板 5.4（一次取全量进程表） |
 | `on_exit` | 8.4、9.2 |
 | `expand_template` | 8.1、8.4、9.1 |
 | `open_stdio` | 8.1、8.4、9.1、9.2 |
@@ -1094,25 +1154,26 @@ flowchart TD
 
 ### 12.4 与上游文档的差异
 
-以下几处需要在后续 MR 同步，本文以进程管理的职责边界为准：
+以下几处是本文与上游的差异；已在上游同步的条目直接注明「已同步」，其余待后续 MR。本文以进程管理的职责边界为准：
 
-- **`spawn` 的入参**：`mcp_tool_surface` 3.2 的第 16 步写「调度器调 `spawn(AgentTemplate)`，输入模板与任务号」，`top_design` 6.6 写的是 `spawn(template, reason)`。本文取 `reason: str`，任务号由调度器写进原因或 `trace_id`，进程管理不解析；建议把 mcp 设计的该步改成「输入模板与原因」。
-- **`meta` 扩展**：`top_design` 6.6 的 `spawn` / `stop` 没有 `meta`，本文加上了；理由与注册表、账本一致——C3 要求跨部件请求带 `trace_id`，进程管理成功变更要写审计。`on_exit` 是内部回调，不加 `meta`，沿用 `spawn_trace`。建议同步 6.6 的签名。
-- **`ProcessState.READY` 的含义**：`top_design` 4.3 写「握手完成，可派活」，但进程管理不做 ACP 握手，无法知道 `initialize` 是否成功。本文把 `ready` 定义为「进程已拉起且已登记，可接受 ACP 建会话」，握手由 ACP 客户端的 `ensure_session` 完成；建议在 top_design 4.3 补一句区分。
+- **`spawn` 的入参（已同步）**：`top_design` 6.6 与 `mcp_tool_surface` 3.2 均已改为 `spawn(template, reason, meta)`，并写明「内部 `register` 完成后返回 `ready`、没有等注册轮询」；任务号由调度器写进原因或 `trace_id`，进程管理不解析。
+- **`meta` 扩展（已同步）**：`top_design` 6.6 的 `spawn` / `stop` 已补 `meta`；理由与注册表、账本一致——C3 要求跨部件请求带 `trace_id`，进程管理成功变更要写审计。`on_exit` 是内部回调，不加 `meta`，沿用 `spawn_trace`。
+- **`ProcessState.READY` 的含义（已同步）**：`top_design` 4.3 已改为「已拉起并登记，可建会话；不表示 ACP 握手完成」，与本文的 `ready` 定义一致；握手由 ACP 客户端的 `ensure_session` 完成。
 - **缺少 `STOPPING` 状态**：`ProcessState` 只有四个状态，没有「正在停止」。本文用内部 `stop_requested` 表示，`status` 在停止期间仍返回 `ready` / `starting`；看板无法直接看出「正在被停」。要么给枚举加一个状态，要么接受这个盲区（见 13.2）。
-- **`agent_id` 的派生规则**：top_design 只说 `AgentTemplate.name` 是「模板名，lead 点名时用」、`AgentDescriptor.agent_id` 是「在册名」，没写两者关系。本文定为 `agent_id = template.name`，一个模板同时只有一个存活进程；需要并行实例时要配多个模板。建议在 top_design 5.4 或 6.6 写明。
-- **配置缺口**：`configs/agents.example.toml` 的 `env` 是键值对（`KEY = "${KEY}"`，也有 `DSH_ACP_LOG_LEVEL = "info"` 这类字面值），`config.py` 的 `AgentSpec.env` 也存键值对；`AgentTemplate.env_keys` 只存键名，`workdir` 在示例与 `AgentSpec` 里都不存在。装配层需要把 `${同名变量}` 映射成键名并从宿主环境取值，字面值目前无法表达（本文按只传键名设计，字面值应被拒绝并点名），示例里的字面值要挪到宿主环境；同时补 `workdir`。`[process]` 段也需要新增，否则 4.1 的配置项无处可放。
-- **孤儿清理不在上游**：`structure.md` 只说「hub 崩溃时子进程随 stdio 关闭退出」，没有写「启动时扫 pid 文件」；本文把清理作为兜底并限制在五重校验内。建议在 `structure.md` 的失败模式里补一句，避免实现时误以为崩溃后一定干净。
-- **`stdio` 的交接方式**：`top_design` 6.6 的 `spawn` 只返回 `ProcessInfo`，没有交出 `stdin` / `stdout` 的句柄，但 `structure.md` 要求「输出可供 ACP 客户端使用的标准输入输出连接」。本文用装配层注入的 `attach_stdio(agent_id, stdin, stdout)` 回调交接，`spawn` 仍只返回 `ProcessInfo`，不把句柄塞进 `ProcessInfo`；这不在 6.6 的四个接口里，建议在 top_design 7 的接口总表补一条进程管理 → ACP 客户端的 stdio 交接。
-- **`release_agent` 退出通知**：调度器 design 7.6 把 `release_agent(agent_id, meta?)` 设计成进程管理 `on_exit` 的接收端，并要求先 `release_agent` 再同名 `register`；但 `top_design` 7 的接口总表没有「进程管理 → 调度器」这一行。本文按调度器 design 接上，建议在 top_design 7 补一行，并注明 `meta` 可省略。
-- **旧代码**：`src/agent_hub/acp/client.py` 的 `WorkerHandle` 与 `open_worker` 是早期骨架，把「拉起进程」写在 ACP 客户端里，且 `AgentSpec.env` 存键值对；实现时应把拉起与监督移到进程管理，ACP 客户端只接收 `StdioPair`，不沿用 `WorkerHandle` 的字段。
+- **`agent_id` 的派生规则（已同步）**：top_design 5.4 已补「`agent_id` 由 `template.name` 派生，一个模板同时只有一个存活进程」；本文按同一规则设计，需要并行实例时配多个模板。
+- **实现前置：配置缺口**：`configs/agents.example.toml` 的 `env` 是键值对（`KEY = "${KEY}"`，也有 `DSH_ACP_LOG_LEVEL = "info"` 这类字面值），`config.py` 的 `AgentSpec.env` 也存键值对；`AgentTemplate.env_keys` 只存键名，`workdir` 在示例与 `AgentSpec` 里都不存在。装配层实现时按 top_design 6.10 的契约补 `${同名变量}` → 键名映射、`workdir` 与 `[process]` 段；字面值应被拒绝并点名，示例里的字面值要挪到宿主环境。
+- **孤儿清理（已同步）**：`structure.md` 的失败模式已补「hub 崩溃时子进程随 stdio 关闭退出，启动时再按 pid 文件做五重校验的孤儿清理兜底」；本文的 5.9 与 9.3 与它一致，清理限制在五重校验内，不碰没有 pid 文件的进程。
+- **`stdio` 的交接方式（已同步）**：`top_design` 6.6 的 `spawn` 只返回 `ProcessInfo`，没有交出 `stdin` / `stdout` 的句柄，但 `structure.md` 要求「输出可供 ACP 客户端使用的标准输入输出连接」；`top_design` 6.6 已补 `channel(agent_id)`。现口径已统一：进程管理在 `channel(agent_id)` 暴露 `AgentChannel`（原始二进制 `stdin` / `stdout`、`generation`、`workdir`、`started_at`），调度器在 `spawn` 后取通道并交给 ACP 的 `ensure_session`，ACP 在事件循环里用 `loop.connect_read_pipe` / `loop.connect_write_pipe` 包装；`spawn` 仍只返回 `ProcessInfo`，句柄不塞进 `ProcessInfo`。
+- **子进程创建方式（已同步）**：ACP 客户端 design 曾建议进程管理改用 `asyncio.create_subprocess_exec` 并交出 `proc`；现口径已统一为：进程管理保持 `Popen` + `StdioPair` + 监督线程，`AgentChannel` 里没有 `asyncio.subprocess.Process`，ACP 用 `connect_*` 包装进程管理交出的原始管道。`spawn` 同步阻塞到 `register` 完成，返回 `ready`，没有等注册轮询。
+- **`release_agent` 退出通知（已同步）**：调度器 design 7.6 把 `release_agent(agent_id, meta?)` 设计成进程管理 `on_exit` 的接收端，并要求先 `release_agent` 再同名 `register`；`top_design` 7 的接口总表已补「进程管理 → 调度器 `release_agent(agent_id, meta?)`」一行，`meta` 可省略。
+- **旧代码**：`src/agent_hub/acp/client.py` 的 `WorkerHandle` 与 `open_worker` 是早期骨架，把「拉起进程」写在 ACP 客户端里，且 `AgentSpec.env` 存键值对；实现时应把拉起与监督移到进程管理，ACP 客户端只通过 `channel(agent_id)` 取得 `AgentChannel`，不沿用 `WorkerHandle` 的字段。
 
 ## 13. 未决问题
 
 ### 13.1 已决策
 
 - **模板展开（2026-12-13）**：`argv = (command, *args)` 不经 shell；环境只透传基础键与 `env_keys`，值从宿主环境取，缺键即 `invalid_argument`；工作目录必须已存在；凭据只存在于内存，不写记录、日志、审计与 pid 文件。理由：最小权限、失败早、可复核；代价是新增环境依赖时要显式加键或改基础列表，且模板不能用 shell 语法拼命令。
-- **进程组与管道（2026-12-13）**：`start_new_session=True` 让子进程自成会话与进程组，回收一律 `killpg`；stdout 只交 ACP 客户端，stderr 只由监督线程写入 `state/logs/<agent_id>.log` 并按 10 MiB × 2 份轮转。理由：整组回收解决孤儿进程，stdout 不被日志污染，stderr 不污染 ACP 帧；代价是 stdout 的消费速度成为背压，且日志占磁盘需要保留策略。
+- **进程组与管道（2026-12-13）**：`start_new_session=True` 让子进程自成会话与进程组，回收一律 `killpg`；stdout 经 `AgentChannel` 只对 ACP 客户端可见并保持原始二进制管道，stderr 只由监督线程写入 `state/logs/<agent_id>.log` 并按 10 MiB × 2 份轮转。理由：整组回收解决孤儿进程，stdout 不被日志污染，stderr 不污染 ACP 帧；代价是 stdout 的消费速度成为背压，且日志占磁盘需要保留策略。
 - **监督与回收（2026-12-13）**：每个进程一个监督线程（`waitpid` + stderr 排空），不用全局 `waitpid(-1)` reaper；退出码按 `128 + signal` 归一化；`on_exit` 是唯一退出写入口，顺序为 `cleanup` → `mark_offline` → `scheduler.release_agent` → 重启判定，`mark_offline` 由进程管理直接调，`release_agent` 经线程安全网关在事件循环执行、失败只记日志；清理、离线、释放、审计、重启判定都在这里。理由：`waitpid(-1)` 会抢别的子进程，每线程状态自洽，进程数上限 32 可控；`release_agent` 先于 `register` 才能清掉旧占用。代价是每进程一个线程与一个 stderr 管道，退出路径多一次跨线程调用。
 - **重启策略（2026-12-13）**：只对「非主动 stop、非关闭、非回滚、次数未满」的退出自动重启；退避 1/2/4 秒，上限 3 次，复用 `agent_id` 但开启新一代，重启后重新 `register`（冲突按 1 秒 × 5 次重试）；`register` 之前必须先由 `release_agent` 清占用。不恢复会话与任务：任务由调度器在 `release_agent` 里按账本状态处置（回队列、判失败或取消），进程管理不判定。理由：进程崩溃值得一次自动拉起，但会话已丢、任务上下文已断，进程管理无权替调度器决定任务命运；代价是崩溃后任务有一段「无主」窗口，且重启可能撞上调度器尚未释放的占用。
 - **`spawn` 幂等（2026-12-13）**：`agent_id = template.name`；同名存活/`starting` 返回 `conflict`，不复用、不返回已有快照；按 `agent_id` 加锁占位，并发只有一个能 `fork`；模板不存在 `invalid_argument`，容量满 `unavailable`。理由：`spawn` 的语义是「给我一个新进程」，复用会让调用方拿到一个可能没就绪、也没有新会话的旧进程；冲突比猜测诚实。代价是同一模板不能并行拉多个实例，需要多实例时要多配模板名。

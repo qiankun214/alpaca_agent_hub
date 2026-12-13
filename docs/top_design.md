@@ -5,13 +5,13 @@
 
 ## 1. 范围与设计约束
 
-- 覆盖范围：structure.md 里的九个部件——用户与 lead、MCP 工具面、任务调度器、注册表、ACP 客户端、进程管理、任务账本、事件入口、审计日志、看板导出，以及 worker 与外部事件源。
+- 覆盖范围：structure.md 里的十个部件——用户与 lead、MCP 工具面、任务调度器、注册表、ACP 客户端、进程管理、任务账本、事件入口、审计日志、看板导出，以及 worker 与外部事件源；另含第 6.10 节的装配与 CLI（进程内组合层，不是独立运行部件）。
 - 不在本文：函数内部逻辑、SQL 语句、性能优化。
 
 | 编号 | 设计约束 |
 | --- | --- |
 | C1 | 一个 `task_id` 只能有一个终态（`done` / `failed` / `cancelled`），状态切换只走允许的路径 |
-| C2 | 一个 `agent_id` 同时最多持有 1 个 `running` 任务 |
+| C2 | 一个 `agent_id` 同时最多持有 1 个 `running` 或 `blocked` 任务 |
 | C3 | 所有跨部件请求都带 `trace_id`，审计行里必须出现同一个 `trace_id` |
 | C4 | 所有带 `since_seq` 的查询返回 `seq > since_seq`，`next_seq` 只增不减 |
 | C5 | `task.assign`、`task.complete`、`ask.answer` 对同一 `(actor, client_request_id)` 重复调用返回同一结果 |
@@ -24,7 +24,7 @@
 - 线缆侧：MCP 与 ACP 都用 JSON-RPC 2.0 + JSON，字段名 `snake_case` 原样透传；时间一律 ISO 8601 UTC 毫秒字符串，例如 `2026-12-12T10:21:33.512Z`。
 - 未知字段：接收方忽略并保留（写审计时原样存 `args`），保证加字段不破坏旧实现。
 - 版本：审计行带 `schema_version`；工具参数只加可选字段，破坏性变更换工具名（如 `task.assign_v2`）。
-- 错误：接口返回 `Ack` 或带 `error` 的结果，错误码见第 6 节；异常不跨进程边界。
+- 错误：同步接口返回 `Ack` 或带 `error` 的结果；异步接口失败抛带 `ErrorEnvelope` 的异常（如 `AcpError`），不跨进程边界。错误码见第 8 节。
 
 ## 3. 标量类型
 
@@ -38,6 +38,7 @@
 | `MessageId` | `str` | 同侪消息编号 | 无 |
 | `EventId` | `str` | 外部事件编号 | 无 |
 | `TraceId` | `str` | 一次请求或轮次的追踪号 | 无 |
+| `RoundId` | `str` | 轮次标识，形如 `r-{task_id}-{attempts}-{毫秒}` | 无 |
 | `Seq` | `int` | 单调递增序号，用于增量查询 | 无 |
 | `Timestamp` | `str` | ISO 8601 UTC 毫秒时间字符串 | 无 |
 | `Sha256` | `str` | 内容摘要，`sha256:<hex>` 形式 | 无 |
@@ -75,7 +76,7 @@ Agent 忙闲。
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `STARTING` | `str` | 已拉起，尚未完成握手 | `"starting"` |
-| `READY` | `str` | 握手完成，可派活 | `"ready"` |
+| `READY` | `str` | 已拉起并登记，可建会话；不表示 ACP 握手完成 | `"ready"` |
 | `EXITED` | `str` | 进程已正常退出 | `"exited"` |
 | `FAILED` | `str` | 进程异常退出或拉起失败 | `"failed"` |
 
@@ -136,6 +137,27 @@ Agent 忙闲。
 | `DENIED` | `str` | 权限被规则或决策拒绝 | `"denied"` |
 | `INTERNAL` | `str` | 未预期异常 | `"internal"` |
 
+### 4.9 StopReason
+
+一次 ACP 轮次结束的原因；调度器与 ACP 客户端只认这一套值。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `END_TURN` | `str` | 正常结束 | `"end_turn"` |
+| `MAX_TOKENS` | `str` | token 触顶 | `"max_tokens"` |
+| `MAX_TURNS` | `str` | 轮次或工具请求触顶 | `"max_turns"` |
+| `CANCELLED` | `str` | 被 `cancel` 中断 | `"cancelled"` |
+| `ERROR` | `str` | 本地或协议错误，具体码在 `error` 里 | `"error"` |
+
+### 4.10 QuestionKind
+
+待决策的类型；权限与 elicitation 共用一张待决策表，答案形态不同。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `PERMISSION` | `str` | 枚举选项的权限请求 | `"permission"` |
+| `ELICITATION` | `str` | 文本或表单的信息索取 | `"elicitation"` |
+
 ## 5. 数据结构
 
 每个类给一段说明加一张字段表，列依次是名称、类型、功能、默认值；「无」表示必填。
@@ -182,6 +204,8 @@ Agent 忙闲。
 | `workdir` | `str` | 工作目录 | 无 |
 | `env_keys` | `tuple[str, ...]` | 需要注入的环境变量键名，只存键不存值 | `()` |
 
+`agent_id` 由 `template.name` 派生：一个模板同时只有一个存活进程；需要并行实例时配多个模板名。
+
 ### 5.5 AgentDescriptor
 
 在册 Agent 的当前快照。
@@ -227,7 +251,7 @@ lead 派活时的任务描述，`task.assign` 的请求体。
 | `spec` | `TaskSpec` | 原始任务描述 | 无 |
 | `state` | `TaskState` | 当前状态 | `TaskState.QUEUED` |
 | `assignee` | `AgentId \| None` | 实际执行的 worker | `None` |
-| `attempts` | `int` | 已尝试次数，用于重试上限 | `0` |
+| `attempts` | `int` | 进入 `running` 的次数；派发重试由调度器的 `dispatch_tries` 记，不写这里 | `0` |
 | `created_at` | `Timestamp` | 创建时间 | 无 |
 | `updated_at` | `Timestamp` | 最近一次状态变化时间 | 无 |
 | `refs` | `tuple[str, ...]` | 指回旧任务、提交或文件 | `()` |
@@ -285,6 +309,7 @@ worker 交结果，`task.complete` 的请求体。
 | `state` | `TaskState \| None` | 只看某个状态 | `None` |
 | `worker` | `AgentId \| None` | 只看某个 worker 的任务 | `None` |
 | `limit` | `int` | 返回条数上限，1..200 | `50` |
+| `cursor` | `str \| None` | 上一页返回的 `next_cursor`，首页为 `None` | `None` |
 
 ### 5.14 TaskListPage
 
@@ -351,6 +376,7 @@ worker 之间经 hub 中转的消息。
 | `source` | `str` | 来源标识：`gitea`、`ci`、`timer`、`fs`、脚本名 | 无 |
 | `payload` | `dict[str, object] \| None` | 事件载荷，上限 16 KiB | `None` |
 | `task_id` | `TaskId \| None` | 关联任务，可空 | `None` |
+| `occurred_at` | `Timestamp \| None` | 源头发生时间；空表示等于 `received_at` | `None` |
 
 ### 5.20 ExternalEvent
 
@@ -365,7 +391,8 @@ worker 之间经 hub 中转的消息。
 | `task_id` | `TaskId \| None` | 关联任务 | `None` |
 | `payload_hash` | `Sha256` | 载荷摘要，载荷超限时只留它 | 无 |
 | `payload` | `dict[str, object] \| None` | 载荷本身，超限时为 `None` | `None` |
-| `occurred_at` | `Timestamp` | 事件发生时间 | 无 |
+| `occurred_at` | `Timestamp` | 事件发生时间，由来源给或等于收到时间 | 无 |
+| `received_at` | `Timestamp` | 事件入口收到的时间；与 `occurred_at` 分开落库 | 无 |
 
 ### 5.21 EventQuery
 
@@ -375,6 +402,7 @@ worker 之间经 hub 中转的消息。
 | --- | --- | --- | --- |
 | `types` | `tuple[EventType, ...]` | 只取这些类型，空表示全部 | `()` |
 | `task_id` | `TaskId \| None` | 只取某任务相关事件 | `None` |
+| `source` | `str \| None` | 只取某个来源，空表示全部 | `None` |
 | `since_seq` | `Seq \| None` | 从哪个序号之后取 | `None` |
 | `timeout_s` | `int` | 长轮询秒数，0 表示只取当前 | `30` |
 
@@ -403,13 +431,28 @@ worker 被拦时 hub 生成的问题。
 | `options` | `tuple[PermissionDecision, ...]` | 允许的答案集合 | 无 |
 | `expires_at` | `Timestamp` | 超时时间，到点按拒绝处理 | 无 |
 
-### 5.24 PendingQuestion
+### 5.23.1 ElicitationAsk
 
-`ask.pending` 返回的一条待决策。
+worker 用 elicitation 向客户端要信息时 hub 生成的问题；与 `PermissionAsk` 共用待决策表与超时，只是答案形态不同。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `ask` | `PermissionAsk` | 问题详情 | 无 |
+| `question_id` | `QuestionId` | 问题编号 | 无 |
+| `task_id` | `TaskId` | 关联任务 | 无 |
+| `agent_id` | `AgentId` | 发起请求的 worker | 无 |
+| `message` | `str` | 对端给的说明，清洗后 ≤ 2 KiB | 无 |
+| `schema` | `dict[str, object]` | 期望的答案结构，≤ 8 KiB | `{}` |
+| `expires_at` | `Timestamp` | 超时时间，到点按拒绝处理 | 无 |
+
+### 5.24 PendingQuestion
+
+`ask.pending` 返回的一条待决策；权限与 elicitation 二选一。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `kind` | `QuestionKind` | 这一条是权限还是 elicitation | 无 |
+| `permission` | `PermissionAsk \| None` | 权限问题，`kind = permission` 时非空 | `None` |
+| `elicitation` | `ElicitationAsk \| None` | 信息索取，`kind = elicitation` 时非空 | `None` |
 | `remaining_s` | `int` | 剩余秒数 | 无 |
 
 ### 5.25 PendingPage
@@ -455,6 +498,8 @@ lead 的答复，`ask.answer` 的请求体。
 | `prev_hash` | `Sha256` | 上一行的哈希 | 无 |
 | `hash` | `Sha256` | 本行哈希 | 无 |
 
+`seq`、`prev_hash`、`hash`、`args_hash` 是审计内部字段：生产者只填业务字段，`emit` 会覆盖前三个并按脱敏后参数重算 `args_hash`。
+
 ### 5.28 ProcessInfo
 
 进程管理对外汇报的一条状态。
@@ -464,7 +509,9 @@ lead 的答复，`ask.answer` 的请求体。
 | `agent_id` | `AgentId` | 所属 Agent | 无 |
 | `state` | `ProcessState` | 进程状态 | 无 |
 | `pid` | `int \| None` | 进程号 | `None` |
-| `command` | `str` | 启动命令 | 无 |
+| `command` | `str` | 启动命令（打码后） | 无 |
+| `workdir` | `str \| None` | 工作目录；未拉起或已清理时为 `None` | `None` |
+| `stdio_held` | `bool` | stdio 句柄是否仍由进程管理持有 | `False` |
 | `started_at` | `Timestamp \| None` | 启动时间 | `None` |
 | `exit_code` | `int \| None` | 退出码，未退出时为 `None` | `None` |
 | `restarts` | `int` | 已重启次数 | `0` |
@@ -479,11 +526,13 @@ lead 的答复，`ask.answer` 的请求体。
 | `agents` | `tuple[AgentDescriptor, ...]` | Agent 快照 | `()` |
 | `tasks` | `tuple[Task, ...]` | 任务快照 | `()` |
 | `processes` | `tuple[ProcessInfo, ...]` | 进程快照 | `()` |
-| `counters` | `dict[str, int]` | 计数：在线数、排队数、失败数等 | `{}` |
+| `counters` | `dict[str, int]` | 计数与导出状态位，保留键见下方说明 | `{}` |
+
+`counters` 的跨组件契约键是 `tasks_truncated`、`export_ok`、`export_failed_at`、`export_last_ok_at`、`stale_after_s`、`audit_backpressure`、`audit_degraded`、`audit_last_ok_at`。前五个由看板导出写，后三个由审计 `status.json` 映射；查看器只读这些键，不自行推断。`schema_version`、`agents_*`、`tasks_*`、`processes_*`、`events_tail` 等计数键由看板导出 4.9 定义，查看器忽略未知键。
 
 ### 5.30 ProgressEvent
 
-执行进度的一条记录，worker 侧产生、账本存储、lead 侧读取。
+执行进度的一条记录，worker 侧产生、账本存储、lead 侧读取。ACP 客户端的 `on_update` 回调不直接传这个类型，传 5.38 的 `ProgressDraft`，由客户端绑定 `task_id` 与 `seq` 后再落账本。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -539,6 +588,68 @@ lead 的答复，`ask.answer` 的请求体。
 | `result` | `TaskResult \| None` | 任务为 `done` 时的结果，其余状态为 `None` | `None` |
 | `timed_out` | `bool` | 是否到点返回；终态返回为 `False` | `False` |
 
+### 5.35 DispatchOutcome
+
+`dispatch` 的返回：三种回答与可重试原因。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `status` | `str` | `dispatched` / `queued` / `rejected` | 无 |
+| `task_id` | `TaskId` | 本次派发的任务 | 无 |
+| `agent_id` | `AgentId \| None` | 成功派发或已占用时的 worker | `None` |
+| `error` | `ErrorEnvelope \| None` | `rejected` / `queued` 的原因 | `None` |
+| `reason` | `str \| None` | 机器可读短原因：`busy`、`offline`、`not_registered`、`capability`、`backoff`、`inflight`、`terminal` | `None` |
+| `retry_at` | `Timestamp \| None` | `queued` 且带退避时的下次尝试时间 | `None` |
+
+### 5.36 RoundOutcome
+
+一次轮次结束的回调参数；`on_round_finished` 的入参。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 哪个任务的轮次 | 无 |
+| `stop_reason` | `StopReason` | 结束原因 | 无 |
+| `error` | `ErrorEnvelope \| None` | 轮次以错误结束时带上 | `None` |
+| `round_id` | `RoundId \| None` | 轮次号，调度器据此去重 | `None` |
+| `session_id` | `SessionId \| None` | 轮次所在会话 | `None` |
+| `trace_id` | `TraceId \| None` | 本次轮次的追踪号 | `None` |
+| `finished_at` | `Timestamp \| None` | 轮次结束时间 | `None` |
+
+### 5.37 PromptTicket
+
+`prompt` 提交成功后的回执；提交成功不等于轮次完成。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `round_id` | `RoundId` | 本次轮次号 | 无 |
+| `task_id` | `TaskId \| None` | 绑定的任务；通知轮次为 `None` | `None` |
+| `session_id` | `SessionId` | 轮次所在会话 | 无 |
+| `started_at` | `Timestamp` | 提交时间 | 无 |
+| `deadline_at` | `Timestamp` | 建议的轮次截止时间 | 无 |
+
+### 5.38 ProgressDraft
+
+ACP 客户端回调里尚未绑定 `task_id` 与全局 `seq` 的进度草稿；落账本前由客户端补齐。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `kind` | `str` | `text` / `tool` / `state` | 无 |
+| `summary` | `str` | 一行摘要，≤ 2 KiB | 无 |
+| `at` | `Timestamp` | 发生时间 | 无 |
+
+### 5.39 AgentChannel
+
+进程管理交给 ACP 客户端的原始 stdio 通道；ACP 在事件循环里包装成 StreamReader/StreamWriter，`close` 不关闭原始 fd。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `agent_id` | `AgentId` | 通道属于哪个 Agent | 无 |
+| `stdin` | `BinaryIO` | 子进程标准输入的原始管道 | 无 |
+| `stdout` | `BinaryIO` | 子进程标准输出的原始管道 | 无 |
+| `generation` | `str` | 代际标识，建议 `{pid}-{started_at}` | 无 |
+| `workdir` | `str` | 该 Agent 的工作目录，进 `session/new` 的 `cwd` | 无 |
+| `started_at` | `Timestamp` | 进程启动时间 | 无 |
+
 
 ## 6. 组件接口
 
@@ -568,76 +679,109 @@ event.inbox(EventQuery) -> EventPage
 event.list(EventQuery) -> EventPage
 ```
 
-`AgentQuery` 是 `{capability: Capability | None}` 的查询对象。所有工具返回都附 `unread_peer` 与 `unread_event` 两个计数。
+`AgentQuery` 是 `{capability: Capability | None}` 的查询对象。所有工具返回都附 `unread_peer` 与 `unread_event` 两个计数。`wake_task(task_id, TaskView)` 与 `on_event(ExternalEvent)` 是工具面暴露给调度器/事件入口的进程内回调，不是 MCP 工具，不计入 15 个工具。
 
 ### 6.2 任务调度器
 
 ```python
-submit(spec: TaskSpec) -> TaskReceipt
-dispatch(task_id: TaskId) -> DispatchOutcome          # dispatched / queued / rejected
-on_round_finished(task_id: TaskId, outcome: RoundOutcome) -> None
-on_permission_timeout(question_id: QuestionId) -> None
-cancel(task_id: TaskId, reason: str) -> Ack
-release_agent(agent_id: AgentId) -> None
+async submit(task: Task, meta: RequestMeta) -> TaskReceipt
+async dispatch(task_id: TaskId, meta: RequestMeta) -> DispatchOutcome
+def on_round_finished(task_id: TaskId, outcome: RoundOutcome) -> None
+def track_question(ask: PermissionAsk | ElicitationAsk, task_id: TaskId, agent_id: AgentId,
+                   session_id: SessionId, trace_id: TraceId) -> QuestionWatch
+def on_permission_timeout(question_id: QuestionId) -> None
+async cancel(task_id: TaskId, reason: str, meta: RequestMeta) -> Ack
+def release_agent(agent_id: AgentId, meta: RequestMeta | None = None) -> None
 ```
 
-`DispatchOutcome = {status, task_id, agent_id?, error?}`；`RoundOutcome = {task_id, stop_reason, error?}`。
+`DispatchOutcome` 见 5.35，`RoundOutcome` 见 5.36；`QuestionWatch` 是调度器内部的权限问题镜像，见调度器 4.8，只在进程内传递。
 
 ### 6.3 注册表
 
 ```python
-register(descriptor: AgentDescriptor) -> Ack
-occupy(agent_id: AgentId, task_id: TaskId) -> bool     # False 表示已被占用或离线
-release(agent_id: AgentId) -> Ack
-mark_offline(agent_id: AgentId, reason: str) -> Ack
+register(descriptor: AgentDescriptor, meta: RequestMeta) -> Ack
+occupy(agent_id: AgentId, task_id: TaskId, meta: RequestMeta) -> bool  # False 表示已被占用或离线
+release(agent_id: AgentId, meta: RequestMeta) -> Ack
+mark_offline(agent_id: AgentId, reason: str, meta: RequestMeta) -> Ack
 get(agent_id: AgentId) -> AgentDescriptor | None
 page(query: AgentQuery) -> AgentPage
 ```
 
+读接口 `get` / `page` 不带 `meta`；四个写接口必须带，用于审计串联。
+
 ### 6.4 任务账本
 
 ```python
-create_task(spec: TaskSpec) -> Task
-transition(task_id: TaskId, to: TaskState, cause: str, at: Timestamp) -> TaskEvent
-attach_result(result: TaskResult) -> Ack
+create_task(spec: TaskSpec, meta: RequestMeta,
+            refs: tuple[str, ...] = (), at: Timestamp | None = None) -> Task
+transition(task_id: TaskId, to: TaskState, cause: str, at: Timestamp,
+           meta: RequestMeta, assignee: AgentId | None = None) -> TaskEvent
+attach_result(result: TaskResult, meta: RequestMeta, at: Timestamp) -> TaskEvent
 task(task_id: TaskId) -> Task | None
 result(task_id: TaskId) -> TaskResult | None
 events(task_id: TaskId, since_seq: Seq = 0) -> tuple[TaskEvent, ...]
 page(filter: TaskFilter) -> TaskListPage
-rebuild_from_audit(audit_dir: str) -> Ack              # 灾备：从审计重放
+# 进度
+append_progress(task_id: TaskId, kind: str, summary: str, at: Timestamp,
+                meta: RequestMeta) -> Ack
+progress(task_id: TaskId, since_seq: Seq = 0, limit: int = 50) -> TaskProgressPage
+# 同侪消息
+append_message(message: PeerMessage, meta: RequestMeta) -> Seq
+inbox(query: InboxQuery, meta: RequestMeta, limit: int = 50) -> InboxPage
+reply(message_id: MessageId, body: str, meta: RequestMeta, at: Timestamp) -> Seq
+# 外部事件
+append_event(type: EventType, source: str, task_id: TaskId | None,
+             payload: dict[str, object] | None, occurred_at: Timestamp,
+             received_at: Timestamp, meta: RequestMeta) -> ExternalEvent
+event_page(query: EventQuery, meta: RequestMeta,
+           consume: bool = False, limit: int = 50) -> EventPage
+unread(agent_id: AgentId) -> UnreadCounts
+unfinished() -> tuple[Task, ...]
+maintain(now: Timestamp, meta: RequestMeta, progress_retention_days: int = 7,
+         retention_days: int = 30, full_check: bool = False) -> MaintenanceReport
 ```
 
-账本的同侪消息接口（`append_message(PeerMessage) -> Seq`、`inbox(InboxQuery) -> InboxPage`、`reply(...) -> Ack`）见任务账本 design 的 7.9–7.11；其中 `hub → lead`、`kind = inform` 的系统通知允许挂在终态任务上，其余同侪消息仍拒绝终态任务（终态后要沟通只能新开任务）。
+`hub → lead`、`kind = inform` 的系统通知允许挂在终态任务上，其余同侪消息仍拒绝终态任务。`rebuild_from_audit` 已移除：账本只从 SQLite 在线备份恢复，审计不做状态重建。重启恢复时账本不自动迁移：调度器 `reconcile` 把 `running` 置 `failed`（不自动重跑），把 `blocked` 按截止与 `attempts` 置 `queued` 或 `cancelled`。
 
 ### 6.5 ACP 客户端
 
 ```python
-ensure_session(agent: AgentDescriptor) -> SessionHandle
-prompt(session: SessionId, text: str) -> RoundOutcome
+async ensure_session(agent: AgentDescriptor, channel: AgentChannel,
+                     meta: RequestMeta) -> SessionHandle
+async prompt(session: SessionId, text: str, meta: RequestMeta,
+             task_id: TaskId | None = None, timeout_s: int | None = None) -> PromptTicket
+async cancel(session: SessionId, reason: str, meta: RequestMeta) -> Ack
+async close(session: SessionId, reason: str, meta: RequestMeta) -> Ack
+async resolve(question_id: QuestionId, decision: PermissionDecision, text: str,
+              source: DecisionSource, meta: RequestMeta) -> Ack
+def pending(task_id: TaskId | None = None) -> PendingPage
 async notify_lead(notice: LeadNotice, meta: RequestMeta) -> LeadDelivery
-cancel(session: SessionId) -> Ack
-close(session: SessionId) -> Ack
 # 反向回调，由 hub 注册
-on_update(session: SessionId, update: ProgressEvent) -> None
-on_permission(session: SessionId, ask: PermissionAsk) -> PermissionDecision
+def on_update(session: SessionId, update: ProgressDraft) -> None
+def on_permission(session: SessionId, ask: PermissionAsk) -> PermissionDecision | None
+def on_round_finished(task_id: TaskId, outcome: RoundOutcome) -> None
 ```
 
-`ProgressEvent = {kind, summary, at}`；`SessionHandle = {session_id, agent_id, capabilities}`。`notify_lead` 按 C7 推送与收件箱二选一；`wake_task` 是 MCP 工具面注册给调度器的回调（不是 MCP 工具），只在任务进入终态后调用。
+`ProgressDraft` 见 5.38，`PromptTicket` 见 5.37，`AgentChannel` 见 5.39；`SessionHandle = {session_id, agent_id, capabilities}`。`on_permission` 返回 `None` 表示已登记、等 `resolve`；`notify_lead` 按 C7 推送与收件箱二选一；`close` 只回收会话，不杀进程。
 
 ### 6.6 进程管理
 
 ```python
-spawn(template: AgentTemplate, reason: str) -> ProcessInfo
-stop(agent_id: AgentId, reason: str) -> Ack
+spawn(template: AgentTemplate, reason: str, meta: RequestMeta) -> ProcessInfo
+stop(agent_id: AgentId, reason: str, meta: RequestMeta) -> Ack
 status(agent_id: AgentId) -> ProcessInfo | None
+list_status() -> tuple[ProcessInfo, ...]
+channel(agent_id: AgentId) -> AgentChannel | None
 on_exit(agent_id: AgentId, exit_code: int) -> None
 ```
+
+`spawn` 同步阻塞到登记完成并返回 `ProcessInfo(state=ready)`；`list_status` 一次返回全部进程快照，供看板避免逐个调用；`channel` 只读，返回原始 stdio 通道，不存在或未就绪时为 `None`。
 
 ### 6.7 事件入口
 
 ```python
-ingest(raw: RawEvent) -> ExternalEvent      # 校验、归一化、落库、唤醒
-wake(event: ExternalEvent) -> None          # 唤醒匹配的挂起订阅
+ingest(raw: RawEvent, meta: RequestMeta) -> ExternalEvent  # 校验、归一化、落库、唤醒
+wake(event: ExternalEvent) -> None                        # 提交给 MCP 的 on_event，不保证已唤醒
 ```
 
 ### 6.8 审计日志
@@ -646,14 +790,31 @@ wake(event: ExternalEvent) -> None          # 唤醒匹配的挂起订阅
 emit(record: AuditRecord) -> None           # 入队；队列满则阻塞生产者
 flush() -> Ack                              # 测试与退出前强制落盘
 last_hash() -> Sha256                       # 供下一行接链
+query(filter: AuditQuery) -> AuditPage      # 命令行只读查询
+verify(filter: AuditQuery) -> VerifyReport  # 命令行完整性校验
 ```
 
 ### 6.9 看板导出
 
 ```python
-export(snapshot: Snapshot) -> str           # 返回状态目录路径
+export(snapshot: Snapshot, meta: RequestMeta | None = None) -> str  # 返回状态目录路径
 schedule(interval_s: int = 2) -> None
+mark_dirty(source: str) -> None             # 内部：装配层在状态变更后调用
+close() -> None                             # 内部：关闭调度线程
 ```
+
+### 6.10 装配与 CLI
+
+装配层是进程内组合层，不是独立运行部件：读 `configs/agents.toml`、构造九个部件、注册回调与网关、按顺序启停，并提供命令行入口。它不持有业务状态，不做任务判定。
+
+```python
+build(config_path: str) -> Hub                  # 读配置、构造并接线，不启动
+async start(hub: Hub) -> None                   # 启动顺序见下
+async stop(hub: Hub) -> None                    # 反向停
+def main(argv: list[str]) -> int                # run / mcp --stdio / event / audit / dashboard
+```
+
+启动顺序：审计 → 账本 → 注册表 → 进程管理 → ACP → 调度器 → MCP → 事件入口 → 看板；关闭反向。装配层负责把 MCP 的 `wake_task`/`on_event`、进程管理的 `on_exit`、ACP 的 `on_round_finished`/`on_permission_timeout`/`track_question`、看板的 `mark_dirty` 接上，并把事件入口的线程回调经 `call_soon_threadsafe` 排回事件循环。ACP 的 `AgentChannel` 由调度器从进程管理 `channel(agent_id)` 取到后传入 `ensure_session`，装配层不再单独注入 channel provider。
 
 ## 7. 接口总表
 
@@ -663,22 +824,28 @@ schedule(interval_s: int = 2) -> None
 | worker | MCP 工具面 | MCP `tools/call` | `task.complete`、`peer.*`、`event.inbox` | 同步（长轮询） |
 | lead | MCP 工具面 | MCP `tools/call` | `task.progress`（看执行进度） | 同步 |
 | lead | MCP 工具面 | MCP `tools/call` | `task.wait`（同一 turn 内等任务到终态） | 同步（长轮询，≤ 60 s） |
-| MCP 工具面 | 注册表 | 函数调用 | `page` / `occupy` / `release` | 同步 |
-| MCP 工具面 | 任务账本 | 函数调用 | `create_task` / `page` / `task` / `result` | 同步 |
-| MCP 工具面 | 任务调度器 | 函数调用 | `submit` / `dispatch` / `cancel` | 同步 |
-| 任务调度器 | 注册表 | 函数调用 | `occupy` / `release` / `get` | 同步 |
-| 任务调度器 | ACP 客户端 | 函数调用 | `ensure_session` / `prompt` / `notify_lead` | 异步（开轮次即返回控制权） |
-| 任务调度器 | 任务账本 | 函数调用 | `transition` / `attach_result` / `result` | 同步 |
+| MCP 工具面 | 注册表 | 函数调用 | `page` / `get` / `occupy` / `release` | 同步 |
+| MCP 工具面 | 任务账本 | 函数调用 | `create_task` / `page` / `task` / `events` / `result` / `append_message` / `event_page` | 同步 |
+| MCP 工具面 | 任务调度器 | 函数调用 | `submit` / `cancel` | 异步 |
+| MCP 工具面 | ACP 客户端 | 函数调用 | `pending` / `resolve` | 同步 / 异步 |
+| 任务调度器 | 注册表 | 函数调用 | `get` / `occupy` / `release` | 同步 |
+| 任务调度器 | 任务账本 | 函数调用 | `task` / `events` / `transition` / `result` / `unfinished` | 同步 |
+| 任务调度器 | ACP 客户端 | 函数调用 | `ensure_session` / `prompt` / `cancel` / `notify_lead` | 异步（开轮次即返回） |
+| 任务调度器 | 进程管理 | 函数调用 | `spawn`（经 `asyncio.to_thread`）/ `stop` / `channel` | spawn 阻塞到 ready；stop 同步回收 |
 | 任务调度器 | MCP 工具面 | 回调 | `wake_task(task_id, TaskView)` | 通知 |
-| 任务调度器 | 进程管理 | 函数调用 | `spawn` / `stop` | 异步（spawn 返回即算提交） |
-| ACP 客户端 | worker | ACP `session/prompt` | `prompt(text)` → `RoundOutcome` | 轮次级异步 |
+| ACP 客户端 | worker | ACP `session/prompt` | `prompt(text)` → `PromptTicket`，结果走 `on_round_finished` | 轮次级异步 |
 | ACP 客户端 | lead | ACP `session/prompt` | `notify_lead` 推送：同一会话开新 turn | 提交即返回 |
-| ACP 客户端 | 任务账本 | 函数调用 | `append_message`（忙或无会话时写 lead 收件箱） | 同步 |
-| worker | ACP 客户端 | ACP 通知与请求 | `session/update`、`request_permission` | 流式 |
-| ACP 客户端 | 任务调度器 | 回调 | `on_round_finished` | 通知 |
-| 外部系统 | 事件入口 | Unix socket / CLI | `ingest(RawEvent)` → `ExternalEvent` | 同步回执 |
-| 事件入口 | 任务账本 | 函数调用 | 写事件行并分配 `seq` | 同步 |
-| 事件入口 | MCP 工具面 | 回调 | `wake(event)` | 通知 |
+| ACP 客户端 | 任务账本 | 函数调用 | `append_progress` / `append_message`（忙或无会话时写 lead 收件箱） | 同步 |
+| worker | ACP 客户端 | ACP 通知与请求 | `session/update`、`request_permission`、elicitation | 流式 |
+| ACP 客户端 | 任务调度器 | 回调 | `on_round_finished` / `on_permission_timeout` / `track_question` | 通知 |
+| 进程管理 | 注册表 | 函数调用 | `register` / `mark_offline`（经事件循环网关） | 同步 |
+| 进程管理 | 任务调度器 | 回调 | `release_agent(agent_id, meta?)`（经事件循环网关） | 通知 |
+| 外部系统 | 事件入口 | Unix socket / CLI | `ingest(RawEvent, meta)` → `ExternalEvent` | 同步回执 |
+| 事件入口 | 任务账本 | 函数调用 | `append_event(..., received_at, meta)` | 同步 |
+| 事件入口 | MCP 工具面 | 回调 | `on_event(event)`（线程安全入口） | 通知 |
+| 看板导出 | 注册表 / 进程管理 / 任务账本 / 审计 | 函数调用 / 只读文件 | `page` / `list_status` / 只读连接 / `status.json` | 同步 |
+| CLI | 审计 / 看板导出 | 进程内调用 | `query` / `verify` / `export` / `schedule` | 同步 |
+| CLI | 事件入口 | Unix socket | `ingest(RawEvent, meta)` → `ExternalEvent` | 同步回执 |
 | 所有部件 | 审计日志 | 函数调用 | `emit(AuditRecord)` | 入队即返回 |
 
 ## 8. 错误码语义
@@ -699,7 +866,7 @@ schedule(interval_s: int = 2) -> None
 | --- | --- | --- |
 | `TaskSpec.goal` | 8 KiB | `invalid_argument` |
 | `TaskSpec.acceptance` | 2 KiB | `invalid_argument` |
-| `TaskResult.summary` | 16 KiB | 截断并在 `refs` 留全文路径，同时写审计 |
+| `TaskResult.summary` | 16 KiB | `invalid_argument`（`LeadNotice` 组装时再截到 2 KiB） |
 | `TaskResult.refs` | 32 项、每项 256 B | `invalid_argument` |
 | `PeerMessage.body` | 4 KiB | `invalid_argument` |
 | `RawEvent.payload` | 16 KiB | 只存 `payload_hash` 与截断摘要，原始载荷落盘留档 |
@@ -711,6 +878,10 @@ schedule(interval_s: int = 2) -> None
 | 审计单行 | 8 KiB | 参数超限只留哈希与键名 |
 | `timeout_s` | 1..60（`event.inbox` 允许 0） | 夹到边界并写事件 |
 | `TaskFilter.limit` | 1..200 | 夹到边界 |
+| `dashboard.schedule.interval_s` | 1..60 | `invalid_argument` |
+| `EventQuery.source` | 128 B | `invalid_argument` |
+
+`RawEvent.payload` 超过 16 KiB 时，事件入口把原文写到 `state/events/oversize/<sha256>.json`，账本只留 `payload_hash`；清理责任归事件入口的维护任务。
 
 ## 10. 用接口重画的流程图
 
@@ -730,31 +901,37 @@ flowchart LR
         PMGR["进程管理"]
         K["任务账本"]
         ENT["事件入口"]
+        DIAG["看板导出"]
         AUD["审计日志"]
     end
+    FS["状态目录 state/"]
     LEAD["lead"]
     W["worker"]
 
     USR -->|"自然语言"| LEAD
     LEAD -->|"agent.list / task.assign（类型见 6.1）"| MCP
     LEAD -->|"task.wait(TaskId,timeout_s)->TaskWaitResult"| MCP
-    MCP -->|"submit(TaskSpec)->TaskReceipt"| SCH
+    MCP -->|"submit(Task,meta)->TaskReceipt"| SCH
     MCP -->|"page(AgentQuery)"| REG
     MCP -->|"result(TaskId)->TaskResult?"| K
-    SCH -->|"occupy(AgentId,TaskId)->bool"| REG
-    SCH -->|"ensure_session / prompt"| ACPC
+    SCH -->|"occupy(AgentId,TaskId,meta)->bool"| REG
+    SCH -->|"channel(AgentId)->AgentChannel"| PMGR
+    SCH -->|"ensure_session(agent,channel,meta) / prompt(...,task_id) / cancel"| ACPC
     SCH -->|"notify_lead(LeadNotice)->LeadDelivery"| ACPC
     SCH -->|"transition(TaskId,TaskState)"| K
     SCH -->|"wake_task(TaskId,TaskView)"| MCP
-    SCH -->|"spawn(AgentTemplate)->ProcessInfo"| PMGR
+    SCH -->|"spawn(AgentTemplate)->ProcessInfo(ready)"| PMGR
     ACPC -->|"session/prompt(text)"| W
     ACPC -->|"session/prompt（lead 通知）"| LEAD
-    ACPC -->|"append_message(PeerMessage)->Seq"| K
-    W -->|"session/update(ProgressEvent)"| ACPC
+    ACPC -->|"append_progress / append_message(PeerMessage)->Seq"| K
+    W -->|"session/update(ProgressDraft)"| ACPC
     W -->|"task.complete(TaskResult)->Ack"| MCP
-    SRC -->|"ingest(RawEvent)->ExternalEvent"| ENT
-    ENT -->|"append(ExternalEvent)"| K
-    ENT -->|"wake(ExternalEvent)"| MCP
+    SRC -->|"ingest(RawEvent,meta)->ExternalEvent"| ENT
+    ENT -->|"append_event(...,received_at,meta)"| K
+    ENT -->|"on_event(ExternalEvent)"| MCP
+    DIAG -->|"page(AgentQuery)"| REG
+    DIAG -->|"list_status()"| PMGR
+    DIAG -->|"export(Snapshot)"| FS
     MCP -->|"emit(AuditRecord)"| AUD
     ACPC -->|"emit(AuditRecord)"| AUD
     SCH -->|"emit(AuditRecord)"| AUD
@@ -781,33 +958,39 @@ sequenceDiagram
     M->>R: page(AgentQuery) -> AgentPage
     M-->>L: AgentPage（含 templates）
     L->>M: task.assign(TaskSpec) -> TaskReceipt
-    M->>K: create_task(TaskSpec) -> Task(queued)
+    M->>K: create_task(TaskSpec, meta) -> Task(queued)
+    M->>S: submit(task, meta) -> TaskReceipt
     M-->>L: TaskReceipt(task_id, queued)，立即返回
     S->>K: task(task_id) / events(task_id)
-    S->>R: get(assignee) -> AgentDescriptor
+    S->>R: get(worker) -> AgentDescriptor
     alt 在册且 idle
-        S->>R: occupy(agent_id, task_id) -> true
+        S->>R: occupy(agent_id, task_id, meta) -> true
+        S->>P: channel(agent_id) -> AgentChannel
+        S->>A: ensure_session(agent, channel, meta) -> SessionHandle
     else 点名模板
-        S->>P: spawn(AgentTemplate) -> ProcessInfo
-        P->>R: register(AgentDescriptor) -> Ack
-        S->>R: occupy(agent_id, task_id) -> true
+        S->>P: spawn(AgentTemplate, reason, meta) -> ProcessInfo(ready)（to_thread，阻塞到 register）
+        P->>R: register(AgentDescriptor, meta) -> Ack
+        S->>P: channel(agent_id) -> AgentChannel
+        S->>A: ensure_session(agent, channel, meta) -> SessionHandle
+        S->>R: occupy(agent_id, task_id, meta) -> true
     else 不可用
         S->>K: transition(task_id, queued, cause) -> TaskEvent
-        S->>M: on_task_requeued(TaskId, reason)
+        Note over S,K: 可重试失败按退避自动重排；不可重试或重试耗尽才 notify_lead(task_failed)
     end
-    S->>A: prompt(session_id, text) -> RoundOutcome
+    S->>A: prompt(session_id, brief, meta, task_id, timeout_s) -> PromptTicket
+    S->>K: transition(task_id, running, cause, at, meta, assignee) -> TaskEvent
     A->>W: session/prompt(text)
-    W-->>A: session/update(ProgressEvent)
-    A->>K: 写进度事件
+    W-->>A: session/update(ProgressDraft)
+    A->>K: append_progress(..., meta)
     W->>M: task.complete(TaskResult) -> Ack
-    M->>K: attach_result(TaskResult) -> TaskEvent
+    M->>K: attach_result(TaskResult, meta, at) -> TaskEvent
     M->>S: release_agent(agent_id, meta)
     S->>K: result(task_id) -> TaskResult | None
     S->>A: notify_lead(LeadNotice(task_done), meta) -> LeadDelivery
     alt lead 会话空闲
         A->>L: session/prompt(通知正文)，同会话开新 turn
     else lead 忙或无会话
-        A->>K: append_message(PeerMessage(hub→lead)) -> Seq
+        A->>K: append_message(PeerMessage(hub→lead), meta) -> Seq
     end
     S->>M: wake_task(task_id, TaskView)
     M-->>L: TaskWaitResult（若有 task.wait 等待者）
@@ -820,24 +1003,26 @@ sequenceDiagram
     autonumber
     participant W as worker
     participant A as ACP 客户端
-    participant K as 任务账本
     participant M as MCP 工具面
     participant L as lead
     participant U as 用户
+    participant AUD as 审计日志
 
     W->>A: request_permission(tool, command, paths, options)
     A->>A: 规则判定：白名单 / 硬性拒绝 / 自治类别
     alt 规则命中
         A-->>W: PermissionDecision(allow_once 或 reject)
+        A->>AUD: emit(AuditRecord: decision_source=rule)
     else 升级
-        A->>M: PermissionAsk(question_id, task_id, tool, paths, options, expires_at)
-        M-->>L: PendingQuestion（ask.pending 可取）
+        A->>A: 登记 AskRecord + track_question(ask, task_id, ...)
+        M->>A: pending(task_id) -> PendingPage
+        M-->>L: PendingQuestion(kind, permission/elicitation, remaining_s)
         L->>U: 转述工具、命令、路径、建议
         U-->>L: 允许一次 / 拒绝 / 记住此路径
         L->>M: ask.answer(DecisionAnswer) -> Ack
-        M-->>A: DecisionAnswer
+        M->>A: resolve(question_id, decision, text, source, meta) -> Ack
         A-->>W: PermissionDecision
-        A->>K: emit(AuditRecord: decision_source)
+        A->>AUD: emit(AuditRecord: decision_source)
     end
 ```
 
@@ -845,24 +1030,26 @@ sequenceDiagram
 
 | structure.md 部件 | 本文接口 | 数据结构 |
 | --- | --- | --- |
-| MCP 工具面 | 6.1、第 7 节 | TaskSpec / TaskReceipt / TaskWaitResult / InboxPage / EventPage / PendingPage |
-| 任务调度器 | 6.2 | DispatchOutcome / RoundOutcome / LeadNotice（组装） |
+| MCP 工具面 | 6.1、第 7 节 | TaskSpec / TaskReceipt / TaskWaitResult / InboxPage / EventPage / PendingPage / PeerDelivery |
+| 任务调度器 | 6.2 | DispatchOutcome / RoundOutcome / QuestionWatch / LeadNotice（组装） |
 | 注册表 | 6.3 | AgentDescriptor / AgentPage |
-| ACP 客户端 | 6.5 | SessionHandle / ProgressEvent / PermissionAsk / LeadNotice / LeadDelivery |
-| 进程管理 | 6.6 | ProcessInfo / AgentTemplate |
-| 任务账本 | 6.4 | Task / TaskEvent / TaskResult |
+| ACP 客户端 | 6.5 | SessionHandle / AgentChannel / PromptTicket / ProgressDraft / PermissionAsk / ElicitationAsk / LeadNotice / LeadDelivery |
+| 进程管理 | 6.6 | ProcessInfo / AgentTemplate / AgentChannel |
+| 任务账本 | 6.4 | Task / TaskEvent / TaskResult / TaskProgressPage / ExternalEvent |
 | 事件入口 | 6.7 | RawEvent / ExternalEvent |
-| 审计日志 | 6.8 | AuditRecord |
+| 审计日志 | 6.8 | AuditRecord / AuditStatus |
 | 看板导出 | 6.9 | Snapshot / ProcessInfo |
+| 装配与 CLI | 6.10 | AgentChannel（只读透传）/ 各组件配置对象 |
 
 ## 12. 留给 low design 的问题
 
-各部件细化文档放在 `docs/design/` 下，已落 [design/mcp_tool_surface.md](design/mcp_tool_surface.md)（MCP 工具面）、[design/task_ledger.md](design/task_ledger.md)（任务账本）与 [design/registry.md](design/registry.md)（注册表）；其余部件按同一格式补齐。
+各部件细化文档已全部落在 `docs/design/` 下：[mcp_tool_surface.md](design/mcp_tool_surface.md)、[scheduler.md](design/scheduler.md)、[registry.md](design/registry.md)、[acp_client.md](design/acp_client.md)、[process_manager.md](design/process_manager.md)、[task_ledger.md](design/task_ledger.md)、[event_entry.md](design/event_entry.md)、[audit_log.md](design/audit_log.md)、[dashboard_export.md](design/dashboard_export.md)；装配与 CLI 的接线契约见 6.10，单独组件设计按需再拆。
 
+仍未决、留给 low design 或后续迭代：
 
 - 每个数据类的序列化与反序列化放在哪一层：`domain/serde.py` 还是各包内部？
-- `on_permission` 回调的超时与取消：超时后由 ACP 客户端还是调度器发起 `cancel`？
-- 注册表的 `page` 是否需要分页游标（当前一次全量返回）。
-- `rebuild_from_audit` 的重放边界：只重建任务与事件，还是也重建审计自身索引。
-- 看板 `Snapshot` 的裁剪策略：任务超过 500 条时是否只导出最近 N 条。
-- MCP 工具面的 `unread_peer` / `unread_event` 是每次实时算，还是随收件箱维护计数。
+- ACP v2 的异步 `prompt` 取结果方式与超时归属；当前先锁 v1 + 回调。
+- elicitation 的线缆字段名与 `requestedSchema` 形状随 ACP SDK 版本不同，实现时按 SDK 核对。
+- `session/load` / `session/resume` 只在能力声明支持时使用，默认新建会话。
+- MCP 工具面启用 Streamable HTTP 后的 `mcpServers` 写法、令牌注入与能力降级。
+- 配置层补齐 `workdir` 与 `[process]` 段：当前示例与 `AgentSpec` 还未提供，装配层按 6.10 的契约实现时一并补。

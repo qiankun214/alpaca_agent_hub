@@ -31,7 +31,7 @@
 - **不监听端口**：不建 TCP、UDP 或 Unix socket；浏览器走 `file://`，桌面在本机读文件；
 - **不做业务重试**：取数失败不重放请求、不替调用方刷新注册表或账本；只按调度周期重试整次导出。
 
-本模块守住的硬约束：**读者永远只看到完整文件**（原子写），**看板只读**（不产生业务写入），**零端口**（不开任何监听），**状态目录不入库**（文件权限 `0600`，目录 `0700`，并需在 `.gitignore` 显式忽略 `.state/` 与 `state/`，见 12.4）。
+本模块守住的硬约束：**读者永远只看到完整文件**（原子写），**看板只读**（不产生业务写入），**零端口**（不开任何监听），**状态目录不入库**（文件权限 `0600`，目录 `0700`，并需在 `.gitignore` 显式忽略 `state/`，见 12.4）。
 
 ## 2. 依赖与调用方向
 
@@ -41,7 +41,7 @@
 | hub 生命周期 | `schedule(interval_s)`、`close(timeout_s)` | 同步调用 | 启动时拉起后台线程，关闭时停线程并做最后一次写 |
 | 注册表 | `page(AgentQuery)` | 同步读取 | 在 hub 事件循环上调用，只取 `agents`，忽略 `templates` |
 | 任务账本（SQLite） | 自开只读连接，读 `tasks` / `task_results` / `task_events` | 同步读取 | `mode=ro`，不占账本 `read_pool`、不经过 `page`；六态分列与时间线都从这三张表读 |
-| 进程管理 | `status(agent_id)` | 同步读取 | 逐个 Agent 取 `ProcessInfo`；单个失败只跳过该行 |
+| 进程管理 | `list_status()` | 同步读取 | 一次取全量 `ProcessInfo`，按 `agent_id` 映射；缺行跳过 |
 | 注册表 / 任务账本 / 进程管理（经 hub 装配层转发） | `mark_dirty(source)` | 单向通知 | 成功改变状态后置脏并唤醒导出线程；不等待、不失败 |
 | 审计日志 → `state/audit/status.json` | 读 `mode` / `backpressure` / `generated_at` | 只读消费 | 只做审计健康计数；不读卷、`spool/`、链，也不写审计 |
 | 看板导出 → 审计日志 | `emit(AuditRecord)` | 单向投递 | 只在失败与恢复时各一条；入队即返回，失败不回滚文件 |
@@ -61,7 +61,7 @@ flowchart TB
     REG["注册表<br/>page(AgentQuery)"]
     K["任务账本<br/>状态迁移与变更通知"]
     LEDGER["read_ledger()<br/>账本 SQLite mode=ro<br/>读 tasks / task_results / task_events"]
-    PM["进程管理<br/>status(agent_id)"]
+    PM["进程管理<br/>list_status()"]
     CLK["系统时钟<br/>now()"]
     HUB["hub 装配层<br/>snapshot_provider() 在事件循环取数"]
     AUDSTAT["read_audit_status()<br/>审计 status.json 健康摘要"]
@@ -200,7 +200,7 @@ flowchart TB
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `state_dir` | `str` | 状态目录，相对 hub 工作目录 | `".state/dashboard"` |
+| `state_dir` | `str` | 状态目录，相对 hub 工作目录 | `"state/dashboard"` |
 | `interval_s` | `int` | 周期导出的秒数，1..60 | `2` |
 | `coalesce_ms` | `int` | 变更通知的合并窗口 | `250` |
 | `max_tasks` | `int` | 快照内任务总数上限 | `500` |
@@ -310,7 +310,7 @@ flowchart TB
 
 ### 4.9 counters 保留键
 
-`Snapshot.counters` 的类型是 `dict[str, int]`，本文占用以下键；查看器只读这些键，不猜测别的含义。
+`Snapshot.counters` 的类型是 `dict[str, int]`。top_design 5.29 已把下列键正式写进 `Snapshot` 契约；本文只给每个键的含义，查看器只读这些键，不猜测别的含义。
 
 | 键 | 含义 | 取值 |
 | --- | --- | --- |
@@ -369,15 +369,15 @@ flowchart TB
 | `mode` | `str` | `ok` / `degraded` / `fatal` | `"ok"` |
 | `backpressure` | `bool` | 审计队列是否已满并阻塞生产者 | `False` |
 | `generated_at` | `Timestamp` | 审计发布该状态的时间 | 无 |
-| `last_ok_at` | `Timestamp \| None` | 最近一次读到 `mode = ok` 的发布时间；当前不是 `ok` 时为 `None` | `None` |
+| `last_ok_at` | `Timestamp \| None` | 审计发布的最近一次正常时间：`mode = ok` 时为本次 `generated_at`，否则为 `None` | `None` |
 
 ## 5. 契约
 
 ### 5.1 状态目录、文件与生命周期
 
-- 默认目录 `state_dir = .state/dashboard`，相对 hub 的工作目录解析；**不相对仓库根**，也不写进 `docs/`、`src/` 或配置文件所在目录。
-- 目录链 `.state/` 与 `.state/dashboard/` 权限 `0700`；四个文件权限 `0600`。目录不能设 `0600`（没有执行位就无法进入），所以结构文档里的「权限 0600」按文件理解，见 12.4。
-- 状态目录不入库：`.state/`（本模块）与 `state/`（账本、审计等）必须出现在 `.gitignore`；当前仓库的 `.gitignore` 还没有这两条，见 12.4。里面含 Agent 命令行与任务目标，按敏感数据处理；工作目录目前没有进快照，见 12.4。
+- 默认目录 `state_dir = state/dashboard`，相对 hub 的工作目录解析；**不相对仓库根**，也不写进 `docs/`、`src/` 或配置文件所在目录。它与账本 `state/hub.db`、审计 `state/audit/` 共用 `state/` 根。
+- 目录链 `state/` 与 `state/dashboard/` 权限 `0700`；四个文件权限 `0600`。目录不能设 `0600`（没有执行位就无法进入），所以结构文档里的「权限 0600」按文件理解，见 12.4。
+- 状态目录不入库：`state/`（看板、账本、审计等共用同一个根）已由 `.gitignore` 忽略，见 12.4。里面含 Agent 命令行与任务目标，按敏感数据处理；工作目录目前没有进快照，见 12.4。
 - 文件与职责：
 
 | 文件 | 内容 | 写入者 | 读者 | 原子性 |
@@ -428,9 +428,9 @@ window.__HUB_EVENTS__ = <事件尾部 JSON 数组>;
 - **Agent**：注册表 `page(AgentQuery(capability=None))` 一次取回全部在册 Agent；只取 `agents`，忽略 `templates`。按 `agent_id` 升序写入 `Snapshot.agents`；`offline` 的 Agent 也保留，隐藏会让看板误以为名字不存在。
 - **账本连接**：调度线程持有一条 `sqlite3` 只读连接，按 `mode=ro` 打开 `state/hub.db`；手动导出在调用线程临时开一条，用完关闭。连接不跨线程共享、不借账本 `read_pool`、不开写连接、不设长事务。每次 `read_ledger` 调用在自己的读事务里完成；`tasks` 与 `task_events` 是两次调用，不保证跨调用同一快照，允许事件与卡片差一个周期（事件可能比卡片新）。
 - **任务**：直接查 `tasks`：六个状态各一次 `WHERE state = ? ORDER BY updated_at DESC, task_id DESC LIMIT <每态上限> + 1`；`task_results` / `task_events` 的读取见 4.11 与 8.1。组装顺序固定为 `queued`、`running`、`blocked`、`done`、`failed`、`cancelled`，同状态内按 `updated_at` 降序、`task_id` 降序；裁剪见 5.5。
-- **进程**：对 `Snapshot.agents` 里的每个 `agent_id` 调进程管理 `status(agent_id)`，返回 `None` 时跳过；按 `agent_id` 升序写入。`ProcessInfo.command` 超过 512 B 时按 UTF-8 字节截断并加 `…`，环境变量值不进入 `ProcessInfo`，也不由导出补写。
+- **进程**：调进程管理 `list_status()` 一次取全量 `ProcessInfo`，按 `agent_id` 映射到 `Snapshot.agents`；没有对应行的 Agent 跳过。`ProcessInfo.command` 超过 512 B 时按 UTF-8 字节截断并加 `…`，环境变量值不进入 `ProcessInfo`，也不由导出补写。`ProcessInfo` 已含 `workdir` 与 `stdio_held`，进程表直接展示工作目录与 stdio 是否在握，导出不自行拼路径、不推断句柄状态。
 - **时间**：`generated_at` 取组装开始时的 UTC 时间；如果比上次快照的 `generated_at` 早（时钟回拨），取上次值加 1 毫秒，保证严格递增。`collected_at` 只用于日志，不写进 `Snapshot`。
-- **审计健康**：`read_audit_status` 读 `state/audit/status.json`；`mode = ok` 时 `audit_degraded = 0`，`degraded` / `fatal` 时为 `1`，`backpressure` 原样映射为 `audit_backpressure`，`audit_last_ok_at` 取 `mode = ok` 时的 `generated_at` epoch 秒，否则 `0`。文件缺失、JSON 损坏或字段缺失时置 `audit_degraded = 1`、`audit_last_ok_at = 0`，记一条日志，**不让整次导出失败**。
+- **审计健康**：`read_audit_status` 读 `state/audit/status.json`；`mode = ok` 时 `audit_degraded = 0`，`degraded` / `fatal` 时为 `1`，`backpressure` 原样映射为 `audit_backpressure`，`audit_last_ok_at` 直接取 `status.json` 的 `last_ok_at` 转 epoch 秒（审计在 `mode = ok` 时写入本次 `generated_at`，降级/致命时为 `null`），`null` 或字段缺失时记 `0`。文件缺失、JSON 损坏时置 `audit_degraded = 1`、`audit_last_ok_at = 0`，记一条日志，**不让整次导出失败**。
 - **计数**：`assemble_snapshot` 末尾调用 `build_counters`，从裁剪后的 `agents` / `tasks` / `processes`、当前 `ExportHealth` 与 `AuditHealth` 生成 4.9 的键；`export_ok` 在组装时先按健康状态给值，`export` 在序列化前把本次要写的快照置 `export_ok = 1`、`export_last_ok_at` 为当前时间，`export_failed_at` 保留最近失败时间；写盘失败时文件没有替换，旧文件里的 `export_ok` 仍是 `0`。
 - **排序稳定**：同一份状态每次组装出同样的顺序，便于查看器对比与测试断言；`Snapshot` 的元组不依赖字典遍历顺序。
 - **首轮与不补历史**：启动时把 `last_task_event_seq` 初始化为账本里的 `max(0, MAX(task_events.seq) - events_tail)`，首轮最多取最近 200 条，不补更早历史；之后按 `seq > last_task_event_seq` 增量取。更早的历史在账本与审计里。
@@ -478,8 +478,8 @@ window.__HUB_EVENTS__ = <事件尾部 JSON 数组>;
 | `serialize` | 快照字段异常、JSON 编码失败 | `record_failure`；**不写** `state.js` / `state.json`，保留旧文件；保持脏标记 | 旧文件不动 |
 | `write` | 磁盘满、只读文件系统、权限被改 | `record_failure`；重试 1 次；仍失败保留旧文件；保持脏标记 | 旧文件不动；临时文件清掉 |
 
-- **单个进程取数失败不拖垮整次导出**：`status(agent_id)` 抛错或返回 `None` 时只跳过该进程，`process_errors` 记原因，其余照常组装；注册表整页取数或账本 `tasks` 查询失败才进入 `assemble` 失败。
-- **审计状态不可读不拖垮导出**：`status.json` 缺失、JSON 损坏或字段缺失时，`audit_degraded = 1`、`audit_last_ok_at = 0`，记日志后继续写状态文件；审计故障只让查看器标红，不停止看板。
+- **进程取数失败不拖垮整次导出**：`list_status()` 抛错时把 `processes` 置空、`process_errors` 记原因，注册表与账本部分照常组装；单个 `ProcessInfo` 字段异常只跳过该行。
+- **审计状态不可读不拖垮导出**：`status.json` 缺失、JSON 损坏或 `last_ok_at` 缺失时，`audit_degraded = 1`、`audit_last_ok_at = 0`，记日志后继续写状态文件；审计故障只让查看器标红，不停止看板。
 - **降级发布**：`publish_degraded` 复制 `last_snapshot`（没有则用空快照），把 `counters.export_ok` 置 `0`、`export_failed_at` 置当前 epoch 秒，`export_last_ok_at` 沿用上次成功值；然后按正常序列化与原子写发布。降级发布**不更新 `last_snapshot`**，恢复后 Agent/进程仍按上次快照差分，任务事件按 `last_task_event_seq` 补，失败期间发生的变化会在恢复后的第一轮补进时间线。降级发布不追加 `events.jsonl`，避免在故障路径上再扩大写失败面；失败原因进应用日志与审计。
 - **限频**：降级快照最多每 `error_publish_interval_s = 10` 秒重写一次；同类失败最多每 `error_audit_interval_s = 60` 秒写一条审计。两者都不改变「每个失败都记日志」。
 - **恢复**：`record_success` 在连续失败后第一次成功时返回「恢复」，`export_ok` 回到 `1`，写一条恢复审计；`export_failed_at` 保留上次失败时间供查看器显示。恢复不追加 `events.jsonl` 行，时间线只记录业务变化与启动。
@@ -499,7 +499,7 @@ window.__HUB_EVENTS__ = <事件尾部 JSON 数组>;
 
 ### 5.9 启动、重启与关闭
 
-- **启动**：读配置 → 确保 `.state/` 与 `.state/dashboard/`（`0700`）→ 清理过期临时文件 → 确保 `index.html` → 打开账本只读连接，读 `MAX(task_events.seq)` 并回退 `events_tail` 初始化 `last_task_event_seq` → 从 `events.jsonl` 尾部读最大 `seq`（文件不存在或尾行损坏时从 1 开始）→ 首轮导出。**不把旧 `state.json` 当作差分基线**，避免重启后重复生成上次已经写过的事件；旧文件在首轮成功后被覆盖。
+- **启动**：读配置 → 确保 `state/` 与 `state/dashboard/`（`0700`）→ 清理过期临时文件 → 确保 `index.html` → 打开账本只读连接，读 `MAX(task_events.seq)` 并回退 `events_tail` 初始化 `last_task_event_seq` → 从 `events.jsonl` 尾部读最大 `seq`（文件不存在或尾行损坏时从 1 开始）→ 首轮导出。**不把旧 `state.json` 当作差分基线**，避免重启后重复生成上次已经写过的事件；旧文件在首轮成功后被覆盖。
 - **崩溃**：进程被杀时可能留下临时文件或半行事件；下次启动按 5.3 清理临时文件、修复尾行。旧 `state.json` / `state.js` 仍然是完整文件，查看器不会解析失败，只是 `generated_at` 较旧。
 - **重启后的时间线**：`events.jsonl` 的 `seq` 从尾部续号；`last_task_event_seq` 从账本尾部回退 200 条重新扫一遍，已写过的行按 `key` 去重，因此不会重复，但只回看最近 200 条，更早的不补。空档在审计与账本里。
 - **关闭**：`close` 先置停止标志，再让线程做最后一次导出；最后写失败只记日志，不阻塞 hub 退出。关闭后不再响应 `mark_dirty`，也不接受新的 `export` 调用（返回 `unavailable`）。
@@ -568,7 +568,7 @@ schedule(interval_s: int = 2) -> None
 - 返回：`None`；线程启动后立即返回，不等待首轮导出完成。
 - 错误：`invalid_argument`（`interval_s` 不在 1..60）、`unavailable`（hub 正在关闭、线程创建失败）。
 - 幂等：**是**。已启动时重复调用只更新周期，不新建线程；相同参数重复调用无副作用。
-- 备注：启动即置脏做首轮导出；之后按 5.6 的周期、`mark_dirty` 与 `full_refresh_s` 决定是否写盘。`mark_dirty(source)` 是本模块的内部入口，不是跨组件接口：装配层在注册表、账本、进程管理成功写入后调用它，参数只用于日志；建议上游在 6.9 补一个正式的通知接口，见 12.4。`close` 同属内部入口，见 5.6、5.9。
+- 备注：启动即置脏做首轮导出；之后按 5.6 的周期、`mark_dirty` 与 `full_refresh_s` 决定是否写盘。`mark_dirty(source)` 是本模块的内部入口，不是跨组件接口：装配层在注册表、账本、进程管理成功写入后调用它，参数只用于日志；top_design 6.9 已列该内部入口，见 12.4。`close` 同属内部入口，见 5.6、5.9。
 
 ## 8. 调用时序
 
@@ -997,12 +997,12 @@ flowchart TD
 
 | 上游接口 / 约定 | 本文 | 说明 |
 | --- | --- | --- |
-| `export(snapshot) -> str` | 7.1 | 增加可选 `meta`；返回绝对状态目录路径；失败按 5.8 映射 |
-| `schedule(interval_s=2) -> None` | 7.2 | 增加内部 `mark_dirty` / `close`；`interval_s` 限 1..60；幂等 |
-| `Snapshot`（5.29） | 4.9、5.4 | 字段不重复定义；`counters` 的保留键在 4.9 补齐 |
-| `ProcessInfo`（5.28） | 5.4 | `command` 超过 512 B 截断；不补环境变量 |
+| `export(snapshot, meta) -> str` | 7.1 | 与 6.9 一致（可选 `meta`）；返回绝对状态目录路径；失败按 5.8 映射 |
+| `schedule(interval_s=2) -> None` | 7.2 | 与 6.9 一致；内部 `mark_dirty` / `close` 也已在 6.9；`interval_s` 限 1..60；幂等 |
+| `Snapshot`（5.29） | 4.9、5.4 | 字段不重复定义；`counters` 的保留键已写进 5.29，4.9 只解释含义 |
+| `ProcessInfo`（5.28） | 5.4 | `command` 超过 512 B 截断；`workdir` / `stdio_held` 原样展示；不补环境变量 |
 | 账本只读连接（`task_ledger` 5.1） | 5.4、4.11 | 不走 `top_design` 6.4 的 `page`；按账本 5.2 的列直接读，schema 变更由本模块同步 |
-| 审计 `status.json`（`audit_log` 4.12） | 4.12、4.9 | 只读 `mode` / `backpressure` / `generated_at`，不读卷与 `spool` |
+| 审计 `status.json`（`audit_log` 4.12） | 4.12、4.9 | 只读 `mode` / `backpressure` / `generated_at` / `last_ok_at`，不读卷与 `spool` |
 | 12「`Snapshot` 的裁剪策略」 | 5.5、13.1 | 关闭该未决项：500 条上限与状态优先级 |
 
 ### 12.3 函数覆盖表
@@ -1033,21 +1033,21 @@ flowchart TD
 
 ### 12.4 与上游文档的差异
 
-以下条目需要后续 MR 同步；本文以看板导出的职责与文件契约优先。
+以下是本文与上游文档的差异；已同步的标「已同步」，仍需上游 MR 跟进的标「待同步」。
 
-- **看板读账本的方式（与 `task_ledger` 5.1 对齐）**：本文按既定口径执行——自己开 `mode=ro` 的只读连接读同一个库，不占账本 `read_pool`、不经过 `page`，直接按 5.2 的列读 `tasks` / `task_results` / `task_events`。这不是新例外，而是 5.1 的落点；代价是账本 schema 改列或改枚举时本模块必须同步改 5.4 的查询。建议在 5.1 补一句「看板只读连接读取这三张表」，避免后续实现再走回 `page`。
-- **时间线只覆盖状态事件**：本文从 `task_events` 取增量（首轮最近 200）并把 `cause` 写进摘要，能覆盖派活、状态迁移、交结果；但 `progress_events` 没有全局查询接口，**进度事件仍不入线**。建议账本补 `recent_progress(since_seq, limit)` 或一个只读的全局事件视图，否则看板看不到「执行到哪一步」。详见 13.2。
-- **`Snapshot` 缺裁剪与导出状态位**：`top_design` 5.29 只有五个字段。本文把 `tasks_truncated`、`export_ok`、`export_failed_at`、`export_last_ok_at`、`stale_after_s`、`audit_backpressure`、`audit_degraded`、`audit_last_ok_at` 放进 `counters`；这是类型内的约定键，不是正式字段。建议给 `Snapshot` 增加 `truncated: bool` 与 `export_status` / `audit_status`（或等价的正式字段），否则查看器只能靠约定键。
-- **`AuditStatus` 缺 `last_ok_at`**：`audit_log.md` 4.12 的 `status.json` 有 `generated_at`、`mode`、`backpressure` 等字段，但没有「最近一次正常」时间。本文只在 `mode = ok` 时把 `generated_at` 当 `audit_last_ok_at`，降级后填 `0`；建议审计补 `last_ok_at`（或由消费方保留上次 ok），否则看板只能显示「当前是否降级」，不能显示「已降级多久」。看板仍只读摘要，不读卷与 `spool`。
-- **`state.js` 需要第二个全局**：`structure.md` 写「`state.js` 同内容包成 `window.__HUB_STATE__`」，但 `file://` 下浏览器不能用 `fetch` 读 `events.jsonl`，时间线无法只靠 `state.json`。本文在 `state.js` 里追加 `window.__HUB_EVENTS__`；建议同步 structure 的文件说明，明确 `state.js` 不是「同内容」而是「快照 + 事件尾部」。
-- **`index.html` 的复制职责**：`structure.md` 只说「随仓库分发，复制进状态目录即可」。本文让导出在缺失时复制、存在时不覆盖（避免抹掉用户自定义），并允许包内资源缺失只告警；建议 structure 补一句「导出负责首次复制」。
-- **权限的表述**：`structure.md` 看板节写「权限 `0600`」，但目录没有执行位就无法进入。本文按目录 `0700`、文件 `0600` 设计；建议把该句改成「目录 `0700`、文件 `0600`」。
-- **`.gitignore` 缺口**：`structure.md` 要求状态目录「不落仓库」，但当前 `.gitignore` 没有 `.state/` 或 `state/`。默认目录 `.state/dashboard` 与审计的 `state/audit/status.json` 都在 hub 工作目录下，`git status` 会看到未跟踪文件；建议在 `.gitignore` 增加 `.state/` 与 `state/`（本文不改该文件）。
-- **`export` 的 `meta` 与 `schedule` 的通知入口**：`top_design` 6.9 的 `export(snapshot)` 没有 `meta`，`schedule` 没有变更通知与关闭入口。本文给 `export` 加可选 `meta`，并引入内部 `mark_dirty(source)` / `close()`；建议 6.9 补正式签名，或在 12 记录为设计扩展。
-- **`schedule` 的参数范围**：`top_design` 只写默认 2 秒，没有上下限。本文限 1..60；建议同步配额表（top_design 9）。
-- **进程管理缺批量查询**：`top_design` 6.6 只有 `status(agent_id)`，本文每个 Agent 调一次；Agent 上限 256 时每轮最多 256 次调用，仍在内存操作量级，但建议补 `list_status() -> tuple[ProcessInfo, ...]`，减少逐个调用。
-- **`ProcessInfo` 缺看板要的两列**：`structure.md` 的进程表要「命令行、工作目录、stdio 是否在握」，`top_design` 5.28 的 `ProcessInfo` 只有 `command`，没有 `workdir` 与 stdio 字段；本文按现有字段只写命令行，**状态目录里不会出现工作目录**，进程表也显示不了 stdio。建议给 `ProcessInfo` 补 `workdir: str` 与 `stdio_held: bool`，或把 structure 的这两列删掉；不要由导出私自拼接路径。
-- **序列化的落点**：`top_design` 12 问「每个数据类的序列化放在哪一层」。本文把序列化放在 `gui` 内部（5.2），不放进 `domain/serde.py`；理由是只有看板需要这套紧凑 JSON / JS 包裹，`domain` 保持纯数据。
+- **已同步：看板读账本的方式（与 `task_ledger` 5.1 对齐）**：5.1 已允许看板自己开 `mode=ro` 的只读连接读同一个库；本文按此执行，不占账本 `read_pool`、不经过 `page`，直接按 5.2 的列读 `tasks` / `task_results` / `task_events`，5.1 不需要再补句。代价是账本 schema 改列或改枚举时本模块必须同步改 5.4 的查询。
+- **已决策：时间线只覆盖状态事件**：本文从 `task_events` 取增量（首轮最近 200）并把 `cause` 写进摘要，能覆盖派活、状态迁移、交结果；`progress_events` 仍只有按任务的 `progress(task_id, since_seq)`，**本期不把进度事件入线**，lead 要看执行到哪一步用 `task.progress`。`recent_progress` 全局查询留作后续（见 13.2），不在本期扩账本接口。
+- **已同步：`Snapshot.counters` 的契约键**：top_design 5.29 已把 `tasks_truncated`、`export_ok`、`export_failed_at`、`export_last_ok_at`、`stale_after_s`、`audit_backpressure`、`audit_degraded`、`audit_last_ok_at` 写进跨组件契约；本文 4.9 解释这些键与其余计数键（`schema_version`、`agents_*`、`tasks_*`、`processes_*`、`events_tail`）的含义，不再建议加 `truncated` / `export_status` 之类的正式字段。
+- **已同步：`AuditStatus.last_ok_at`**：`audit_log` 4.12 已补 `last_ok_at`（`mode = ok` 时为本次 `generated_at`，否则为 `null`）。本文 4.12 / 5.4 直接读它并转 epoch 秒，不再用 `generated_at` 推断，也不需要在消费方保留上次 ok。
+- **已同步：`state.js` 的第二个全局**：structure 的文件说明已改成「快照 + 事件尾部」，与本文一致：`state.js` 同时定义 `window.__HUB_STATE__` 与 `window.__HUB_EVENTS__`，不再是「同内容」单全局。
+- **已同步：`index.html` 的复制职责**：structure 已补「导出负责首次复制」；本文按缺失时复制、存在时不覆盖、包内资源缺失只告警执行。
+- **已同步：权限的表述**：structure 看板节已改成「目录 `0700`、文件 `0600`」，与本文 5.1 / 5.3 一致。
+- **已同步：`.gitignore`**：`.gitignore` 已加 `state/`，默认目录 `state/dashboard` 与审计的 `state/audit/` 都在忽略范围内，`git status` 不会再看到未跟踪的运行期文件。
+- **已同步：`export` 的 `meta` 与内部通知入口**：top_design 6.9 已列 `export(snapshot, meta)`、`mark_dirty(source)` 与 `close()`；本文 7.1 / 7.2 与之一致，`mark_dirty` / `close` 仍只是内部入口，不写成 MCP 工具。
+- **已同步：`schedule` 的参数范围**：top_design 9 已补 `dashboard.schedule.interval_s` 的 1..60 配额；本文 7.2 与之一致。
+- **已同步：进程管理批量查询**：top_design 6.6 与进程管理 7.6 已补 `list_status() -> tuple[ProcessInfo, ...]`；本文 5.4 改为一次取全量进程表，不再逐个 `status`。
+- **已同步：`ProcessInfo` 的 `workdir` 与 `stdio_held`**：top_design 5.28 已补这两列；本文 5.4 的进程表直接用它们展示工作目录与 stdio 是否在握，不由导出拼接路径或推断句柄状态。
+- **保留的取舍：序列化的落点**：top_design 12 问「每个数据类的序列化放在哪一层」。本文把序列化放在 `gui` 内部（5.2），不放进 `domain/serde.py`；理由是只有看板需要这套紧凑 JSON / JS 包裹，`domain` 保持纯数据。这是本文的设计结论，不要求上游改接口。
 - **旧代码**：仓库里没有 `src/agent_hub/gui/` 目录，也没有 `index.html` 资源；`src/agent_hub/observability.py` 只提供日志。实现时需新建 `gui/` 包与静态页，并按本文重写，不沿用任何旧导出原型。`spec.md` 的房间、待办与 `waiting_reply` 状态模型已被 `structure.md` 的 `peer.*` 与六态状态机取代，本文只对齐后者。
 
 ## 13. 未决问题
@@ -1057,25 +1057,25 @@ flowchart TD
 - **快照组装来源与顺序（2026-12-13）**：Agent 取注册表 `page`，任务用自开的 `mode=ro` 连接直接读 `tasks` / `task_results` / `task_events`，进程取进程管理 `status`；输出按 `agent_id`、六态固定顺序、`updated_at` / `task_id` 排序。理由：三处事实各有权威，账本读取按 `task_ledger` 5.1 的既定口径不经过 `page`、不占 `read_pool`；固定排序让查看器与测试可对比。代价是每轮一次注册表调用、三表查询与 N 次进程查询，Agent 多时调用次数线性增长；账本 schema 变化必须同步改查询。
 - **任务裁剪（2026-12-13）**：超过 500 条时按 `running` → `blocked` → `queued` → `done` → `failed` → `cancelled` 的优先级填，活跃态每态最多 200 条、终态每态最多 100 条，总数封顶 500；丢弃时置 `tasks_truncated = 1`。理由：看板首先要在飞与待决策任务，终态只要最近若干；全量导出会让文件与浏览器渲染随运行时间无限增长。代价是老终态不上板，需要全量盘点时用 `task.list`；每态计数是「导出内计数」，不是全库计数。
 - **事件尾部与滚动（2026-12-13）**：`state.js` 只内嵌尾部 200 条；`events.jsonl` 追加写，超过 8 MiB 时滚动保留 2000 行。理由：浏览器只展示一屏时间线，200 条足够；文件必须有界，否则长期运行会撑爆状态目录。代价是滚动会丢掉更早的看板事件，完整历史只在审计日志与账本里。
-- **文件格式（2026-12-13）**：`state.json` 紧凑 JSON + 末尾换行；`state.js` 两个全局（`__HUB_STATE__`、`__HUB_EVENTS__`）；`events.jsonl` 一行一事件；UTF-8、`ensure_ascii = False`、键顺序固定。理由：查看器零构建、零依赖，JSON 与 JS 都能直接解析；末尾换行让 `diff` 与 `tail` 行为稳定。代价是 `state.js` 比结构文档多一个全局，需同步 12.4。
+- **文件格式（2026-12-13）**：`state.json` 紧凑 JSON + 末尾换行；`state.js` 两个全局（`__HUB_STATE__`、`__HUB_EVENTS__`）；`events.jsonl` 一行一事件；UTF-8、`ensure_ascii = False`、键顺序固定。理由：查看器零构建、零依赖，JSON 与 JS 都能直接解析；末尾换行让 `diff` 与 `tail` 行为稳定。`state.js` 的两个全局已在 structure 与 top_design 同步，见 12.4。
 - **原子写（2026-12-13）**：同目录临时文件 → `fsync` 文件 → `rename` → `fsync` 目录；文件 `0600`、目录 `0700`；失败重试 1 次，仍失败保留旧文件。理由：读者永远看到完整文件，崩溃最多丢一个临时文件。代价是每个文件多一次 `fsync`，2 秒一次的快照在慢盘上可能略增延迟；目录 `fsync` 在不支持的平台上只记一次告警。
 - **调度与脏标记（2026-12-13）**：后台线程每 2 秒检查，`mark_dirty` 立即唤醒，250 毫秒合并窗口，无变更跳过写盘，60 秒兜底强制导出一次；注册表/进程管理取数经 `snapshot_provider` 回事件循环，账本与审计在后台线程读，写盘也在后台线程。理由：立即补写让看板接近实时，跳过写盘避免空转，线程与事件循环分工避免阻塞工具面。代价是实现比「每 2 秒无条件写」复杂，且 60 秒兜底会产生少量冗余写。
-- **审计健康只读摘要（2026-12-13）**：只读 `state/audit/status.json` 的 `mode` / `backpressure` / `generated_at`，映射成 `audit_degraded` / `audit_backpressure` / `audit_last_ok_at` 三个计数；不读审计卷、`spool/`、链，也不写审计。理由：structure 要求背压或写盘失败时看板标红，`status.json` 就是审计对外发布的摘要；把内部字段搬进看板会让两边耦合。代价是审计 `status.json` 缺 `last_ok_at` 时只能填 0（见 12.4），文件缺失时按降级标红。
+- **审计健康只读摘要（2026-12-13）**：只读 `state/audit/status.json` 的 `mode` / `backpressure` / `generated_at` / `last_ok_at`，映射成 `audit_degraded` / `audit_backpressure` / `audit_last_ok_at` 三个计数；不读审计卷、`spool/`、链，也不写审计。`audit_last_ok_at` 直接取审计发布的 `last_ok_at`（`mode = ok` 时为本次 `generated_at`，否则为 `null` 并记 0），不再由消费方推断。理由：structure 要求背压或写盘失败时看板标红，`status.json` 就是审计对外发布的摘要；把内部字段搬进看板会让两边耦合。代价是审计故障时 `last_ok_at` 为 `null`，看板只能显示「未知」。
 - **零端口与查看器消费（2026-12-13）**：导出不建任何 socket；浏览器用 `file://` + `state.js?_=时间戳`，桌面每秒读 `state.json`，无图形环境退 `--text`。查看器是消费方，本文只约定文件格式、`export_ok` / `audit_backpressure` / `audit_degraded` 与 `generated_at` 的语义，不设计其内部。理由：公共跳板机不能假设有端口；文件是唯一跨进程界面。代价是浏览器拿不到 HTTP 推送，刷新粒度由 2 秒轮询决定。
-- **状态目录（2026-12-13）**：默认 `.state/dashboard`，相对 hub 工作目录；目录 `0700`、文件 `0600`；启动清理过期临时文件；`.gitignore` 需补 `.state/` 与审计的 `state/`。理由：默认路径与 structure 一致，权限与敏感内容匹配；不写仓库跟踪文件。代价是默认仍物理位于工作目录内，需要 `.gitignore` 兜底，否则会被 `git status` 看到。
+- **状态目录（2026-12-13）**：默认 `state/dashboard`，相对 hub 工作目录，与账本 `state/hub.db`、审计 `state/audit/` 共用 `state/` 根；目录 `0700`、文件 `0600`；启动清理过期临时文件；`.gitignore` 已忽略 `state/`。理由：默认路径与 structure 一致，权限与敏感内容匹配；不写仓库跟踪文件。代价是默认仍物理位于工作目录内，需要 `.gitignore` 兜底，否则会被 `git status` 看到。
 - **失败语义（2026-12-13）**：取数失败发布降级快照（数据保留、`export_ok = 0`），写盘失败保留旧文件；失败不改变业务状态、不崩 hub；降级发布每 10 秒最多一次，失败日志每次都写。理由：查看器需要知道「数据是旧的还是导出坏了」，降级状态位能表达；写失败时磁盘可能已不可用，再写只会扩大故障。代价是取数失败时 `state.js` 会被重写为降级版，虽然数据相同但多一次写盘。
 - **只读边界（2026-12-13）**：看板不发指令；暂停、重派、重启与审计检索都推迟。理由与 structure 的「推迟项」一致：先让读视图稳定，再讨论控制面；控制面会引入权限、确认与审计的新链路，不能顺带做。代价是看板只能看不能操作。
 - **审计口径（2026-12-13）**：成功与跳过都不写；失败首次与每 60 秒一条 `dashboard.export_failed`，恢复时一条 `dashboard.export_recovered`；`args` 不含正文。理由：每 2 秒一条会把审计撑大且没有信息增量；失败与恢复成对出现才可追溯。代价是连续失败期间审计只保留窗口首条，详细排障要看应用日志。
+- **`counters` 保留键（2026-12-13）**：`tasks_truncated`、`export_ok`、`export_failed_at`、`export_last_ok_at`、`stale_after_s`、`audit_backpressure`、`audit_degraded`、`audit_last_ok_at` 已在 top_design 5.29 正式化，不再给 `Snapshot` 加 `truncated` / `export_status` / `audit_status` 字段。理由：保留键已经能表达查看器需要的状态，另加字段会让同一信息出现两套写法，还要改 `Snapshot` 的 wire 形态；代价是查看器必须按 4.9 的键名读。
 - **`index.html` 复制（2026-12-13）**：缺失时从包内复制，已存在时不覆盖，包内缺失只告警。理由：静态页是随仓库分发的资源，用户可能自定义；导出不应抹掉用户改动。代价是升级后旧页可能不认识新字段，需要查看器忽略未知字段或用户手动替换。
 - **`schedule` 幂等与范围（2026-12-13）**：重复调用只更新周期，不新建线程；`interval_s` 限 1..60，越界 `invalid_argument`。理由：装配层可能在测试或重启路径重复调用，幂等让调用方不必判断；上下限防止 0 秒忙等与超长周期让看板失真。
 
 ### 13.2 仍未决
 
-- **进度事件是否入线**：`task_events` 已提供带 `cause` 的状态时间线与最近 200 条起点；`progress_events` 仍只有按任务的 `progress(task_id, since_seq)`，没有全局增量。是让账本补 `recent_progress(since_seq, limit)`，还是让看板只展示状态变化、把进度留给 `task.progress`？当前倾向前者，但需要先定与状态事件的排序、去重与 200 条上限的分配。
-- **`Snapshot` 是否加正式字段**：`tasks_truncated`、`export_ok`、`audit_backpressure`、`audit_degraded` 等现在藏在 `counters` 的约定键里。加字段会改 top_design 的类型，但能让查看器不依赖约定；当前倾向加 `truncated: bool`、`export_status` 与 `audit_status`，等查看器实现稳定后再定。
+- **进度事件是否入线**：`task_events` 已提供带 `cause` 的状态时间线与最近 200 条起点；`progress_events` 仍只有按任务的 `progress(task_id, since_seq)`，没有全局增量。本期不扩账本接口、不把进度事件入线，lead 要看执行到哪一步用 `task.progress`；`recent_progress(since_seq, limit)` 作为后续选项保留。
 - **查看器的陈旧判定**：无变更时 `generated_at` 本来就不更新，黄色「数据未更新」可能被误读为导出停滞。要不要单独写一个心跳文件，或让 `events.jsonl` 的空周期写心跳行？当前不加文件，靠 `export_ok` 与 `generated_at` 组合解释。
 - **事件滚动阈值**：8 MiB / 2000 行是估值，取决于任务变更频率。要不要改成按天数（如保留 7 天）而不是按大小？按大小实现简单，按天数更符合人的预期；当前倾向前者。
-- **多 hub / 多状态目录**：同一台机器跑两个 hub 时，各自 `.state/dashboard` 会互相覆盖。要不要在目录名里带 hub 实例标识？当前假设一个工作目录一个 hub。
+- **多 hub / 多状态目录**：同一台机器跑两个 hub 时，各自 `state/dashboard` 会互相覆盖。要不要在目录名里带 hub 实例标识？当前假设一个工作目录一个 hub。
 - **降级快照的重写频率**：每 10 秒重写一次降级 `state.js` / `state.json`，在长时间故障时会持续写盘。是否改成只在状态位变化时写一次，其余周期只写日志？当前保留 10 秒，让查看器的 `export_failed_at` 能更新。
 - **`ProcessInfo.command` 的脱敏**：命令行可能内联 `TOKEN=...`，目录 `0600` 只能保护文件本身。要不要在导出时按正则打码？当前原样截断，理由是进程表要能排障；若发现真实泄露再补。
 - **浏览器页的 `state.js` 内嵌事件**：`__HUB_EVENTS__` 让 `state.js` 变大（200 条事件），是否改成单独的 `events.js`？当前合在一个文件，减少一次请求；事件变大后再拆。

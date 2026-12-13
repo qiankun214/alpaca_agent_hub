@@ -14,7 +14,7 @@
 - **校验**：来源白名单、`EventType`、`task_id`、`occurred_at`、载荷大小、帧大小 → 通过或 `ErrorEnvelope`；
 - **归一化**：载荷规范 JSON 与 `payload_hash`、超限载荷落盘、`occurred_at` 与 `received_at`、事件草稿 → 可交给账本的事件字段；
 - **落库**：调账本 `append_event` → `ExternalEvent`（含账本分配的 `event_id = evt-{seq}` 与 `seq`）；
-- **唤醒**：落库成功后调启动时注册的 `wake(event)` 回调 → MCP 工具面把匹配的挂起项标记就绪（没有挂起项时是 no-op）；
+- **唤醒**：落库成功后调装配层注入的 `wake(event)` 回调（回调就是 MCP 工具面的 `on_event(event)`）→ MCP 在自己的事件循环里把匹配的挂起项标记就绪（没有挂起项时是 no-op）；
 - **去重**：外部系统短时重投在 TTL 内返回首次的 `ExternalEvent`，不新增事件行、不重复唤醒；
 - **审计**：每条成功事件一条 `event.ingest`，每条被拒的帧/触发一条 `event.rejected`；
 - **生命周期**：socket 文件的创建、权限与残留清理，后台线程启停，关闭时的队列排空。
@@ -23,7 +23,7 @@
 
 - **不监听 TCP 端口**：structure 的「零端口」约束覆盖入口；本地进程要投递就写 socket 文件，不走网络。MCP 的可选 HTTP 传输是工具面的事，与入口无关。
 - **不判断订阅方在线**：入口不持有订阅者名单，也不查注册表；谁在等、等了什么由 MCP 工具面的挂起表记录。没有挂起项时 `wake` 直接 no-op。
-- **不做过滤**：`types`、`task_id`、来源这些过滤条件属于 `event.inbox` 的查询语义，在 MCP 工具面做；入口只把整条事件广播出去。
+- **不做过滤**：`types`、`task_id`、`source` 这些过滤条件属于 `event.inbox` 的查询语义，在 MCP 工具面做；入口只把整条事件广播出去。
 - **不维护游标、不重投**：事件在账本里，订阅方按 `since_seq` 补取；入口不记谁读到哪，也不在唤醒失败后补发。
 - **不推进任务状态机**：入口不建任务、不改任务状态、不校验任务是否终态；它只把 `task_id` 作为关联线索交给账本，任务不存在时报 `not_found`。
 - **不解释载荷业务语义**：`payload` 对入口是不透明 JSON 对象；它不知道 CI 的 `status` 字段是什么意思，也不做字段映射。
@@ -43,12 +43,12 @@
 | `ingest` → `validate_raw` / `normalize` | 纯函数调用 | 同步 | 校验与归一化不改外部状态；超限归档是唯一副作用 |
 | `ingest` → 任务账本 | `append_event(type, source, task_id, payload, occurred_at, received_at, meta)` | 同步调用 | 账本分配 `seq` 与 `event_id`；失败返回 `unavailable` / `internal` |
 | `ingest` → `wake` | `wake(event)` | 同步通知 | 落库提交之后调用；失败只记应用日志与审计字段，不向上抛 |
-| `wake` → MCP 工具面 | `poll_wake(event)` | 回调，同步 | 工具面按挂起项的 `filter` 匹配；入口不传过滤条件 |
-| 装配层 → 入口 | `register_wake_callback(cb)` | 启动时一次性注入 | 避免 `hub` 直接 import `mcp_server` 形成环 |
+| `wake` → MCP 工具面 | `on_event(event)` | 回调，同步 | 装配层在启动时把 MCP 的 `on_event` 注入为入口的 `wake` 回调；MCP 在自己的事件循环里按挂起项的 `filter` 匹配，入口不传过滤条件 |
+| 装配层 → 入口 | `set_wake_callback(cb)` | 启动时一次性注入 | `cb` 就是 MCP 的 `on_event`；入口不要求 MCP 提供注册接口，也不 import `mcp_server` |
 | 入口 → 审计日志 | `emit(AuditRecord)` | 入队即返回 | 审计背压与失败处理沿用 structure.md「审计日志」一节的统一策略 |
 | 入口 → 配置 | 读 `[events]` | 启动时一次 | 运行期不重载；改定时器或监视项要重启 hub |
 
-入口自身只依赖五样东西：标准库的 socket / threading / queue / heapq / 文件系统、任务账本的 `append_event`、审计日志的投递接口、启动时注入的 wake 回调、`domain` 与 `errors` 里的类型与错误码。
+入口自身只依赖五样东西：标准库的 socket / threading / queue / heapq / 文件系统、任务账本的 `append_event`、审计日志的投递接口、装配层注入的 wake 回调（MCP 的 `on_event`）、`domain` 与 `errors` 里的类型与错误码。
 
 它**不** import `acp`、`mcp_server`、`hub.registry`、`hub.scheduler`、`gui`：
 
@@ -139,8 +139,8 @@ flowchart TB
     ING -- "事件字段 + received_at" --> K
     K -- "ExternalEvent" --> ING
     ING -- "ExternalEvent" --> WK
-    WK -- "poll_wake(event)" --> MCP
-    MCP -- "woken 列表" --> WK
+    WK -- "on_event(event)" --> MCP
+    MCP -- "woken 数" --> WK
     MCP -- "取挂起项" --> SUS
     SUS -- "PendingPoll 列表" --> MCP
     SUBSCRIBER -- "event.inbox" --> MCP
@@ -148,7 +148,7 @@ flowchart TB
     MCP -- "读事件" --> K
     K -- "EventPage" --> MCP
     ING -- "AuditRecord" --> AUD
-    BOOT -- "注册 wake 回调" --> MCP
+    BOOT -- "注入 on_event 回调" --> MCP
     BOOT -- "绑定 / 清理 socket" --> SOCK
     BOOT -- "启动 / 停止工作线程" --> ING
     BOOT -- "启动 / 停止触发线程" --> TLOOP
@@ -182,14 +182,14 @@ flowchart TB
 | `wake` | 把事件广播给 MCP 工具面，失败只记日志 | `ExternalEvent` | 无 |
 | `timer_loop` | 从堆取到期项、组事件、重新排期 | `TimerState` 堆 | `RawEvent` |
 | `watch_loop` | 轮询文件签名、去抖、组事件 | `WatchState` | `RawEvent` |
-| `register_wake_callback` | 启动时注入 MCP 的唤醒回调 | 回调 | 无 |
+| `set_wake_callback` | 启动时把 MCP 的 `on_event` 注入为 `wake` 回调 | 回调 | 无 |
 | `close` | 停 accept、排空队列、停线程、删 socket 文件 | 截止时间 | 无 |
 
 调用规则（设计约束）：
 
 - **外部来源与内部来源走两条背压路径**：socket/CLI 用 `put_nowait`，队列满立即回 `unavailable`；定时器/文件监视用 `put(timeout=1s)` 循环，直到入队或关闭。外部请求可以被调用方重试，内部触发丢了就补不回来，所以前者拒绝、后者阻塞。
 - **`ingest` 只有一个消费者线程**：所有落库串行，`seq` 的顺序就是入队顺序；不并发调 `append_event`。
-- **`wake` 只在账本提交之后调用**，且必须在一次同步调用内返回；它不得查账本、不得组装 `EventPage`、不得等订阅方，只把挂起项的 future 标记完成。
+- **`wake` 只在账本提交之后调用**，且必须在一次同步调用内返回；它不得查账本、不得组装 `EventPage`、不得等订阅方，只把整条事件交给注入的 `on_event`。入口只保证「已提交并已交给 MCP」，匹配与唤醒由 MCP 在自己的事件循环里完成，入口不等待唤醒结果。
 - **超限归档在落库之前**：先写归档文件、再写账本；归档失败等价于归一化失败，返回 `unavailable`，不入库。账本失败留下的归档文件是无害的（内容寻址，可被后一次同内容事件复用）。
 - **审计在唤醒之后投递**：一条成功记录覆盖接收、归一化、落库、唤醒四段；审计投递失败不回滚已提交的事件。
 - **`bootstrap / close` 是唯一改线程与 socket 文件的地方**：`ingest`、`wake`、`timer_loop`、`watch_loop` 都不自行创建或销毁线程。
@@ -316,7 +316,7 @@ flowchart TB
 
 ### 4.10 ExternalEvent（补充）
 
-`ExternalEvent` 的字段见 top_design 5.20，本文只补一个：`received_at: Timestamp`。它是入口收到事件的时刻，由入口取当前时间，与源头给的 `occurred_at` 分开；订阅方据此判断「这条是刚推的还是补发的」。`received_at` 由入口传给账本并落库，`event.list` 原样返回（差异见 12.4）。
+`ExternalEvent` 的字段见 top_design 5.20，本文只补一个：`received_at: Timestamp`。它是入口收到事件的时刻，由入口取当前时间，与源头给的 `occurred_at` 分开；订阅方据此判断「这条是刚推的还是补发的」。`received_at` 由入口传给账本并落库到 `external_events.received_at`（见 5.2 与 task_ledger 7.12），`event.list` 原样返回；top_design 5.20 已同步该字段。
 
 ### 4.11 NormalizedEvent
 
@@ -348,13 +348,13 @@ flowchart TB
 
 ### 5.2 账本表与索引口径
 
-入口只追加 `external_events`，不读不改。字段与索引沿用 [task_ledger.md](task_ledger.md) 5.2、5.3，本文要求补一列 `received_at`，与 `occurred_at` 并列：
+入口只追加 `external_events`，不读不改。字段与索引沿用 [task_ledger.md](task_ledger.md) 5.2、5.3；账本的表已含 `received_at` 列，与 `occurred_at` 并列：
 
 | 列 | 类型 | 约束 | 用途 |
 | --- | --- | --- | --- |
-| `received_at` | `TEXT` | 非空 | 入口收到事件的 ISO 8601 UTC 毫秒时间；与 `occurred_at` 分开 |
+| `received_at` | `TEXT` | 非空 | 入口收到事件的 ISO 8601 UTC 毫秒时间；与 `occurred_at` 分开落库 |
 
-`append_event` 的调用参数相应变为：
+`append_event` 的调用参数相应为：
 
 ```python
 append_event(type: EventType, source: str, task_id: TaskId | None,
@@ -362,6 +362,7 @@ append_event(type: EventType, source: str, task_id: TaskId | None,
              received_at: Timestamp, meta: RequestMeta) -> ExternalEvent
 ```
 
+- `received_at` 由入口在 `normalize` 时取一次当前时间，之后不因处理耗时、重试、去重或唤醒而改变；它与 `occurred_at` 都由入口给值，账本只落库、不改写。
 - 入口不新建索引：写入只按 `seq` 追加，查询侧（`event_page`）的 `ix_external_type_seq` / `ix_external_task_seq` 已覆盖。
 - `task_id` 非空时账本会做外键校验；入口在调用前先查一次任务存在性，把 `not_found` 尽早返回，避免带着无效关联进入写事务（见 5.6）。
 - 账本保留期清理 `external_events` 时，归档文件不会跟着删；两者的保留期目前不联动（见 13.2）。
@@ -430,7 +431,7 @@ append_event(type: EventType, source: str, task_id: TaskId | None,
 1. 读 `[events]`，校验来源白名单、定时器与监视项、socket 路径长度与目录权限；任一非法直接报错退出，不带着半套配置启动。
 2. 确认账本已打开、审计日志已就绪；否则拒绝启动。
 3. 建空队列、去重表、定时器堆；装载监视项基线状态（`baseline_ready = False`）。
-4. 由装配层把 MCP 工具面的唤醒函数注入入口（`register_wake_callback`）；注入失败即拒绝启动——没有回调时事件仍会落库，但订阅方只能等超时，违背「直通」的延迟承诺。
+4. 由装配层把 MCP 工具面的 `on_event` 注入入口（`set_wake_callback`）；注入失败即拒绝启动——没有回调时事件仍会落库，但订阅方只能等超时，违背「直通」的延迟承诺。入口不要求 MCP 提供 `register_wake_callback`，也不 import `mcp_server`。
 5. 起 `ingest` 工作线程；起 `timer_loop` 与 `watch_loop`。
 6. 最后绑 socket：建运行目录（`0700`）→ 处理残留 → `bind` → `chmod 0600` → `listen` → 起 accept 线程。socket 放最后，保证第一帧进来时校验、账本、唤醒都已就绪。
 7. 任一步失败：按相反顺序停线程、删本进程创建的 socket 文件、关闭队列，然后拒绝启动。入口是可选组件，但一旦在配置里启用，就按「要么完整可用、要么不启动」处理，不静默降级。
@@ -455,8 +456,8 @@ append_event(type: EventType, source: str, task_id: TaskId | None,
 | `deduped` | 去重命中 | 返回首次事件 | 不写账本、不唤醒 |
 | `normalized` | 规范 JSON 与 hash 完成，超限已归档 | `persisted` / `rejected` | 产出 `payload_hash`、`payload`、`occurred_at` |
 | `persisted` | `append_event` 提交成功 | `woken` / `wake_failed` | 拿到 `event_id`、`seq` |
-| `woken` | `wake` 返回（含 no-op） | 回执 | `woken` 计数与 `wake_result` 进审计 |
-| `wake_failed` | `wake` 抛错或超时 | 回执 | 事件仍成功，只记日志与审计字段 |
+| `woken` | `on_event` 同步匹配到的挂起项（跨线程调度时为空） | 回执 | `wake_result` 与 `woken`（同步匹配数）进审计 |
+| `wake_failed` | `on_event` 抛错或超时 | 回执 | 事件仍成功，只记日志与审计字段 |
 | `rejected` | 校验、队列或账本失败 | 错误回执 | 写 `event.rejected`，不入库 |
 
 硬约束：
@@ -464,7 +465,7 @@ append_event(type: EventType, source: str, task_id: TaskId | None,
 - **先提交后唤醒**：没有 `persisted` 就没有 `woken`；账本失败时绝不调 `wake`。
 - **入口不产生 `seq` / `event_id`**：二者只来自账本的 `append_event`；入口不得自行编号或复用旧号。
 - **`received_at` 只写一次**：在入队时取当前时间，后续重试、去重、唤醒都不改它；`occurred_at` 也不因处理耗时而变。
-- **唤醒是通知，不是消费**：`woken` 只表示 MCP 挂起项被标记，不表示订阅方已读；入口不因 `woken = 0` 重试或补发。
+- **唤醒是通知，不是消费**：`woken` 只表示事件已交给 MCP（同步路径上是匹配数），不表示订阅方已读；跨线程调度时 `woken = 0` 也不代表没唤醒。入口不因 `woken = 0` 重试或补发。
 - **去重只对外部推送**：定时器与文件监视永不进去重表，避免吞掉合法的连续触发。
 - **同一 socket 路径只允许一个入口实例**：socket 文件是单实例锁；第二个 hub 启动时因活 socket 拒绝启动，不复用别人的队列。不同状态目录或不同 `socket_path` 可以各跑一个，CLI 用 `--socket` 指定。
 - **不维护游标、不重投**：入口不知道谁读到哪；事件补取是订阅方带 `since_seq` 查账本。
@@ -481,7 +482,7 @@ append_event(type: EventType, source: str, task_id: TaskId | None,
 | 定时器 | `submit` | 入口自身，`actor = external:timer` | 配置里定义，不接受外部输入 |
 | 文件监视 | `submit` | 入口自身，`actor = external:fs` | 配置里定义，不接受外部输入 |
 
-MCP 工具面与任务账本是入口的协作方，不是调用方：前者作为 `wake` 的接收方（`poll_wake`），后者接收 `append_event`。两者的接口都在对方的设计里定义，入口只负责按契约调用。
+MCP 工具面与任务账本是入口的协作方，不是调用方：前者作为 `wake` 的接收方（`on_event`），后者接收 `append_event`。两者的接口都在对方的设计里定义，入口只负责按契约调用。
 
 身份与权限的三条边界：
 
@@ -495,7 +496,7 @@ MCP 工具面与任务账本是入口的协作方，不是调用方：前者作�
 - **单消费者**：`ingest` 只在工作线程上执行，天然串行；它调用的 `validate_raw`、`normalize`、`dedup_lookup`、账本 `append_event`、`wake` 都在同一线程内完成，不需要锁。不可重入：`ingest` 内部不再调 `submit` 或另一个 `ingest`。
 - **连接线程只做 I/O**：读一行、调 `parse_frame`、`submit`、等 future、写回执；不碰账本、不碰去重表、不碰审计队列。唯一例外是坏帧：`parse_frame` 会直接投递一条 `event.rejected`，因为此时请求还没进入队列，没有别的线程能替它记。
 - **触发线程只做触发**：`timer_loop` 与 `watch_loop` 组好 `RawEvent` 后调 `submit`；它们不直接调 `ingest`，也不读写账本。
-- **`wake` 的阻塞边界**：同步调用，预算 `wake_slow_ms`（默认 200 ms）；超过只记一条慢日志，不重试、不取消。回调内部不得查账本、不得等 I/O——真正读事件由被唤醒的 `event.inbox` 在自己那边继续。
+- **`wake` 的阻塞边界**：同步调用，预算 `wake_slow_ms`（默认 200 ms）；超过只记一条慢日志，不重试、不取消。入口只同步调到「把事件交给 MCP」为止；`on_event` 若不在 MCP 的事件循环线程上，必须先 `loop.call_soon_threadsafe` 把匹配与唤醒排回事件循环，不能在入口线程里直接读写挂起表。回调内部不得查账本、不得等 I/O——真正读事件由被唤醒的 `event.inbox` 在自己那边继续。
 - **不用 asyncio 的理由**：socket 的 accept/read、文件 `stat`、定时等待都是阻塞调用；用线程模型与账本的同步接口一致，也避免在事件循环里塞阻塞操作。这是对 `spec.md`「异步统一用 asyncio」的有意偏离，线程数有上限、生命周期集中在 `bootstrap` / `close`，代价可接受（见 13.1）。
 - **关闭时的锁**：关闭标志用 `threading.Event`；队列用 `queue.Queue` 自带的锁；没有自定义的可重入锁，也没有跨线程共享的可变业务状态。
 
@@ -607,10 +608,10 @@ wake(event: ExternalEvent) -> None
 | --- | --- | --- | --- |
 | `event` | `ExternalEvent` | 刚落库的完整事件，含 `event_id`、`seq`、`type`、`source`、`task_id`、`payload_hash` | 无 |
 
-- 返回：无。成功只表示「已经通知 MCP 工具面」，不表示订阅方已经取走。
-- 错误：没有错误通道；回调抛异常、未注册、超过 `wake_slow_ms` 都只记应用日志，并把 `wake_result`（`ok` / `error` / `skipped`）写进 `event.ingest` 审计。`ingest` 不因唤醒失败而回滚或返回失败。
-- 幂等：天然幂等；重复 `wake` 最多让挂起表多做一次匹配，订阅方按 `since_seq` 读，不会重复消费已读事件。
-- 备注：回调在启动时由装配层注册（`register_wake_callback`），入口不 import `mcp_server`。没有挂起项、没有回调（启动/关闭窗口）时 no-op。入口只广播整条事件，`types` / `task_id` / 来源过滤都在 MCP 工具面的 `PendingPoll.filter` 里做。
+- 返回：无。成功只表示「已经把事件交给 MCP 的 `on_event`」，不表示 MCP 已匹配、更不表示订阅方已经取走。
+- 错误：没有错误通道；回调抛异常、未注入、超过 `wake_slow_ms` 都只记应用日志，并把 `wake_result`（`ok` / `error` / `skipped`）与 `woken`（`on_event` 同步匹配到的 `poll_id` 数；跨线程调度时为 0）写进 `event.ingest` 审计。`ingest` 不因唤醒失败而回滚或返回失败。
+- 幂等：天然幂等；重复 `wake` 最多让 MCP 多做一次匹配，订阅方按 `since_seq` 读，不会重复消费已读事件。
+- 备注：回调由装配层在启动时注入（`set_wake_callback`），被注入的是 MCP 的 `on_event(event) -> tuple[PollId, ...]`：返回**同步**匹配到的挂起项；跨线程调用时返回空列表，实际匹配与唤醒由 MCP 的事件循环随后完成。`woken` 只取这个同步数，不能当作“已唤醒”的确认。入口不要求 MCP 提供 `register_wake_callback`，也不 import `mcp_server`。`on_event` 在自己的事件循环线程上按挂起项的 `filter` 匹配 `types` / `task_id` / `source` / `since_seq`；若调用方不在事件循环线程，先 `call_soon_threadsafe` 再碰挂起表。没有挂起项、没有回调（启动/关闭窗口）时 no-op。入口只广播整条事件，过滤都在 MCP 侧做。
 
 ## 8. 调用时序
 
@@ -667,10 +668,10 @@ sequenceDiagram
     K-->>ING: ExternalEvent(event_id, seq)
     ING->>DR: dedup_remember(key, event)
     ING->>WK: wake(event)
-    WK->>MCP: poll_wake(event)
+    WK->>MCP: on_event(event)
     MCP->>SUS: 取 kind=event 的挂起项
     SUS-->>MCP: PendingPoll 列表
-    MCP-->>WK: woken 列表
+    MCP-->>WK: woken 数
     WK-->>ING: None（异常只记日志）
     ING->>AUD: emit(event.ingest)
     ING-->>CONN: future.set_result(ExternalEvent)
@@ -699,10 +700,10 @@ sequenceDiagram
 20. 账本在一个写事务里分配 `seq`、生成 `event_id = evt-{seq}`、插入 `external_events`，返回完整的 `ExternalEvent`。
 21. `ingest` 把首次事件登记进去重表：`dedup_remember(key, event)`，不等待返回；后续 `dedup_ttl_s` 内的同键请求直接返回它。
 22. `ingest` 调 `wake(event)`；输入是第 20 步的完整事件，输出无。此时事件已经提交，唤醒失败不会回滚。
-23. `wake` 调 MCP 工具面的 `poll_wake(event)`；输入整条事件，输出被唤醒的 `poll_id` 列表（可为空）。
-24. MCP 工具面从挂起表取 `kind = event` 的挂起项；输入 `kind`，输出 `PendingPoll` 列表。
-25. 挂起表返回列表；MCP 工具面按每个挂起项的 `filter`（`types` / `task_id` / `since_seq`）判定是否命中，入口不参与。
-26. MCP 工具面把 `woken` 列表交回 `wake`；没有匹配时是空列表，`wake` 仍然成功返回。
+23. `wake` 调装配层注入的 MCP `on_event(event)`；输入整条事件，输出同步匹配到的 `poll_id` 列表（跨线程调度时为空）。
+24. MCP 工具面从挂起表取 `kind = event` 的挂起项；输入 `kind`，输出 `PendingPoll` 列表。`on_event` 不在事件循环线程时，先 `call_soon_threadsafe` 再继续。
+25. 挂起表返回列表；MCP 工具面按每个挂起项的 `filter`（`types` / `task_id` / `source` / `since_seq`）判定是否命中，入口不参与。
+26. MCP 工具面把同步匹配到的 `poll_id` 列表交回 `wake`，列表长度即本次 `woken`；跨线程调度时列表为空，实际匹配由 MCP 事件循环随后完成，`wake` 仍成功返回。
 27. `wake` 把 `None` 交回 `ingest`；回调抛异常或超时也只记日志，`ingest` 继续走审计与回执。
 28. `ingest` 向审计日志投递 `event.ingest`：含 `transport`、`source`、`type`、`task_id`、`payload_bytes`、`payload_hash`、`event_id`、`seq`、`woken`、`wake_result`、耗时；载荷正文不进审计。
 29. `ingest` 用第 20 步的 `ExternalEvent` 完成 future；`handle_conn` 从等待中醒来。
@@ -779,10 +780,10 @@ sequenceDiagram
     ING->>K: append_event(..., received_at)
     K-->>ING: ExternalEvent(event_id, seq)
     ING->>WK: wake(event)
-    WK->>MCP: poll_wake(event)
+    WK->>MCP: on_event(event)
     MCP->>SUS: 取 kind=event 的挂起项
     SUS-->>MCP: PendingPoll 列表
-    MCP-->>WK: woken 列表
+    MCP-->>WK: woken 数
     WK-->>ING: None（异常只记日志）
     ING->>AUD: emit(event.ingest)
     ING-->>TLOOP: future 完成（ExternalEvent）
@@ -806,10 +807,10 @@ sequenceDiagram
 14. `ingest` 调账本 `append_event`，传入 `type = timer`、`source = timer`、`task_id`、载荷、`occurred_at`、`received_at` 与 `meta`。
 15. 账本在一个写事务里分配 `seq`、生成 `event_id = evt-{seq}`、插入 `external_events`，返回完整的 `ExternalEvent`。
 16. `ingest` 调 `wake(event)`；输入是第 15 步的完整事件，输出无。此时事件已经提交，唤醒失败不会回滚。
-17. `wake` 调 MCP 工具面的 `poll_wake(event)`；输入整条事件，输出被唤醒的 `poll_id` 列表（可为空）。
+17. `wake` 调装配层注入的 MCP `on_event(event)`；输入整条事件，输出同步匹配到的 `poll_id` 列表（跨线程调度时为空）。
 18. MCP 工具面从挂起表取 `kind = event` 的挂起项；输入 `kind`，输出 `PendingPoll` 列表。
 19. 挂起表返回列表；MCP 工具面按每个挂起项的 `filter` 判定是否命中，入口不参与。
-20. MCP 工具面把 `woken` 列表交回 `wake`；没有订阅方等定时器事件时就是空列表。
+20. MCP 工具面把 `poll_id` 列表交回 `wake`；没有订阅方等定时器事件时就是空列表。
 21. `wake` 把 `None` 交回 `ingest`；回调抛异常或超时也只记日志，`ingest` 继续审计与回执。
 22. `ingest` 向审计日志投递 `event.ingest`：`transport = timer`、`source = timer`、`payload_hash`、`event_id`、`seq`、`woken`、耗时；载荷正文不进审计。
 23. `ingest` 用第 15 步的 `ExternalEvent` 完成 future；`timer_loop` 从等待中醒来，只用于日志与排空。
@@ -859,10 +860,10 @@ sequenceDiagram
     ING->>K: append_event(..., received_at)
     K-->>ING: ExternalEvent(event_id, seq)
     ING->>WK: wake(event)
-    WK->>MCP: poll_wake(event)
+    WK->>MCP: on_event(event)
     MCP->>SUS: 取 kind=event 的挂起项
     SUS-->>MCP: PendingPoll 列表
-    MCP-->>WK: woken 列表
+    MCP-->>WK: woken 数
     WK-->>ING: None（异常只记日志）
     ING->>AUD: emit(event.ingest)
     ING-->>WLOOP: future 完成（ExternalEvent）
@@ -890,10 +891,10 @@ sequenceDiagram
 20. `ingest` 调账本 `append_event`，传入 `type = file_changed`、`source = fs`、`task_id`、载荷、`occurred_at`、`received_at` 与 `meta`。
 21. 账本在一个写事务里分配 `seq`、生成 `event_id = evt-{seq}`、插入 `external_events`，返回完整的 `ExternalEvent`。
 22. `ingest` 调 `wake(event)`；输入是第 21 步的完整事件，输出无。此时事件已经提交，唤醒失败不会回滚。
-23. `wake` 调 MCP 工具面的 `poll_wake(event)`；输入整条事件，输出被唤醒的 `poll_id` 列表（可为空）。
-24. MCP 工具面从挂起表取 `kind = event` 的挂起项；输入 `kind`，输出 `PendingPoll` 列表。
+23. `wake` 调装配层注入的 MCP `on_event(event)`；输入整条事件，输出同步匹配到的 `poll_id` 列表（跨线程调度时为空）。
+24. MCP 工具面从挂起表取 `kind = event` 的挂起项；输入 `kind`，输出 `PendingPoll` 列表。`on_event` 不在事件循环线程时，先 `call_soon_threadsafe` 再继续。
 25. 挂起表返回列表；MCP 工具面按每个挂起项的 `filter` 判定是否命中，入口不参与。
-26. MCP 工具面把 `woken` 列表交回 `wake`；没有订阅方等文件事件时就是空列表。
+26. MCP 工具面把 `poll_id` 列表交回 `wake`；没有订阅方等文件事件时就是空列表。
 27. `wake` 把 `None` 交回 `ingest`；回调抛异常或超时也只记日志，`ingest` 继续审计与回执。
 28. `ingest` 向审计日志投递 `event.ingest`：`transport = fs`、`source = fs`、`payload_hash`、`event_id`、`seq`、`woken`、耗时；路径与内容 hash 在 `args` 里，文件正文不进审计。
 29. `ingest` 用第 21 步的 `ExternalEvent` 完成 future；`watch_loop` 只记日志，下一次轮询继续按签名判断，失败的这次变化不重发（见 13.2）。
@@ -913,37 +914,37 @@ sequenceDiagram
     participant SUBSCRIBER as 订阅方 worker
 
     ING->>WK: wake(event)
-    WK->>MCP: poll_wake(event)
+    WK->>MCP: on_event(event)
     MCP->>SUS: 取 kind=event 的挂起项
     SUS-->>MCP: PendingPoll 列表
-    MCP->>MCP: 按 filter(types/task_id/since_seq) 匹配
+    MCP->>MCP: 按 filter(types/task_id/source/since_seq) 匹配
     alt 有匹配
         MCP->>SUS: 标记命中项就绪
         SUS-->>MCP: 已标记
-        MCP-->>WK: woken 列表
+        MCP-->>WK: woken 数
         Note over MCP,K: 以下为被唤醒的 event.inbox 继续执行
         MCP->>K: 被唤醒的 event.inbox 读 EventPage
         K-->>MCP: EventPage
         MCP-->>SUBSCRIBER: 返回 EventPage
     else 无匹配
-        MCP-->>WK: 空列表
+        MCP-->>WK: 0（无匹配）
     end
     WK-->>ING: None
 ```
 
 1. `ingest` 在账本提交之后调 `wake(event)`；输入是 8.1 第 20 步的完整 `ExternalEvent`，此时事件已经可被 `since_seq` 读到。
-2. `wake` 调 MCP 工具面的 `poll_wake(event)`；输入整条事件，输出被唤醒的 `poll_id` 列表。
+2. `wake` 调装配层注入的 MCP `on_event(event)`；输入整条事件，输出同步匹配到的 `poll_id` 列表（跨线程调度时为空）。
 3. MCP 工具面从挂起表取 `kind = event` 的挂起项；输入 `kind`，输出当前所有等外部事件的长轮询。
-4. 挂起表返回 `PendingPoll` 列表；列表里可能包含不同 `types`、不同 `task_id`、不同 `since_seq` 的等待者。
-5. MCP 工具面逐项按 `filter` 匹配：`types` 为空或包含本事件类型、`task_id` 为空或等于本事件任务号、`since_seq` 小于本事件 `seq`；三项都满足才算命中。
+4. 挂起表返回 `PendingPoll` 列表；列表里可能包含不同 `types`、不同 `task_id`、不同 `source`、不同 `since_seq` 的等待者。
+5. MCP 工具面逐项按 `filter` 匹配：`types` 为空或包含本事件类型、`task_id` 为空或等于本事件任务号、`source` 为空或等于本事件来源、`since_seq` 小于本事件 `seq`；四项都满足才算命中。
 6. 有匹配时，MCP 工具面把命中项标记为就绪；输入是匹配的 `poll_id`，输出是状态变更。
 7. 挂起表确认标记；被标记的 future 会在各自 `event.inbox` 恢复时继续执行。
-8. MCP 工具面把 `woken` 列表交回 `wake`；列表长度就是审计里的 `woken`。
-9. 被唤醒的 `event.inbox` 继续执行，按自己的 `since_seq` 与 `types` / `task_id` 向账本读 `EventPage`；输入是查询条件，输出本次事件页。
+8. MCP 工具面把同步匹配到的 `poll_id` 列表交回 `wake`；列表长度就是审计里的同步 `woken`，跨线程调用时为空、唤醒由事件循环随后完成。
+9. 被唤醒的 `event.inbox` 继续执行，按自己的 `since_seq` 与 `types` / `task_id` / `source` 向账本读 `EventPage`；输入是查询条件，输出本次事件页。
 10. 账本返回 `EventPage`；这一步是 MCP 工具面的读，不是入口的读，入口已经返回。
 11. MCP 工具面把 `EventPage` 返回给订阅方 worker；长轮询结束，调用方拿到事件后用 `next_seq` 续取。
-12. 无匹配时，MCP 工具面把空列表交回 `wake`；挂起项继续等，直到下一次事件或超时，入口不补发。
-13. `wake` 把 `None` 交回 `ingest`；回调抛异常、超时或未注册都只写日志，`ingest` 继续审计与回执，不重试。
+12. 无匹配时，MCP 工具面把 `0` 交回 `wake`；挂起项继续等，直到下一次事件或超时，入口不补发。
+13. `wake` 把 `None` 交回 `ingest`；回调抛异常、超时或未注入都只写日志，`ingest` 继续审计与回执，不重试。
 
 ## 9. 处理流程
 
@@ -1057,7 +1058,7 @@ flowchart TD
 | `trace_id` | 入口为本次投递生成的 `trace_id`；回调日志里用同一个值 |
 | `direction` | `in`（外部进 hub）；定时器/文件监视用 `internal` |
 | `method` | `ingest`；拒绝时也写 `ingest`，具体阶段在 `args.stage` |
-| `args_hash` | 规整化 `args` 的 `sha256` |
+| `args_hash` | 审计按脱敏后、收缩前的 `args` 重算的 `sha256`；生产者不自行计算 |
 | `args` | 见下方分阶段表；**不含载荷正文、不含文件内容** |
 | `result` | `ok` / `error:<code>` |
 | `duration_ms` | 从入队到回执（成功）或从收到到拒绝（失败） |
@@ -1069,7 +1070,7 @@ flowchart TD
 | 接收 | `transport`、`source`、`bytes`、`line_hash`、`received_at` | 原始行、对端路径 |
 | 归一化 | `type`、`task_id`、`payload_bytes`、`payload_hash`、`occurred_at`、`oversize`（是否归档） | 载荷正文、归档文件内容 |
 | 落库 | `event_id`、`seq`、`ledger_result` | 账本 SQL、写事务细节 |
-| 唤醒 | `woken`（被唤醒的挂起项数）、`wake_result`（`ok` / `error` / `skipped`）、`wake_ms` | 订阅方列表、过滤条件 |
+| 唤醒 | `woken`（`on_event` 返回的 `poll_id` 列表长度）、`wake_result`（`ok` / `error` / `skipped`）、`wake_ms` | 订阅方列表、过滤条件 |
 
 规则：
 
@@ -1117,9 +1118,9 @@ flowchart TD
 | top_design 6.7 的接口 | 本文 | 说明 |
 | --- | --- | --- |
 | `ingest(raw: RawEvent) -> ExternalEvent` | 7.1–7.4 | 增加 `meta`；`RawEvent` 增加可选 `occurred_at`；按来源拆成四个入口；内部先 `submit` 入队，再由工作线程调 `ingest` |
-| `wake(event: ExternalEvent) -> None` | 7.5 | 签名不变；回调在启动时由装配层注册，入口不 import `mcp_server` |
+| `wake(event: ExternalEvent) -> None` | 7.5 | 签名不变；装配层把 MCP 的 `on_event` 注入为回调，入口不 import `mcp_server` |
 
-`RawEvent` / `ExternalEvent` / `EventType` 沿用 top_design 5.19 / 5.20 / 4.5；`ExternalEvent` 增加 `received_at`，`RawEvent` 增加 `occurred_at`，两处差异见 12.4。
+`RawEvent` / `ExternalEvent` / `EventType` 沿用 top_design 5.19 / 5.20 / 4.5；`received_at` 与 `occurred_at` 已同步进 top_design，见 12.4。
 
 本文新增的进程内类型——`EventConfig`、`IngestRequest`、`IngestOutcome`、`DedupKey`、`DedupEntry`、`TimerSpec`、`TimerState`、`WatchSpec`、`WatchState`、`NormalizedEvent`——都只在入口内部使用，不扩 wire，也不改 6.7 的返回类型；需要跨部件传递的只有 `RawEvent`、`ExternalEvent` 与 `RequestMeta`。因此它们不列入 6.7 的接口总表，也不要求其它组件认识。
 
@@ -1133,22 +1134,21 @@ flowchart TD
 | 7.4 文件监视入口 | 8.4（`watch_loop`、`被监视文件`、`watch_state`、`submit`、`event_queue`、`ingest`、`validate_raw`、`normalize`、`任务账本`、`wake`、`MCP 工具面`、`挂起表`、`审计日志`）、9.2 |
 | 7.5 wake | 8.5（`ingest`、`wake`、`MCP 工具面`、`挂起表`、`任务账本`、`订阅方 worker`）、10 |
 
-`archive_oversize` 只出现在 9.1（超限分支）与 5.5；`bootstrap` / `register_wake_callback` / `close` 只出现在结构图、5.7 与 9.2。`dedup_lookup` / `dedup_remember` 在 8.1 与 9.1 出现，8.3 / 8.4 不经过它们（定时器与文件监视不去重）。
+`archive_oversize` 只出现在 9.1（超限分支）与 5.5；`bootstrap` / `set_wake_callback` / `close` 只出现在结构图、5.7 与 9.2。`dedup_lookup` / `dedup_remember` 在 8.1 与 9.1 出现，8.3 / 8.4 不经过它们（定时器与文件监视不去重）。
 
 ### 12.4 与上游文档的差异
 
-以下几处需要在后续 MR 同步，本文以入口的职责边界为准：
+以下是本文与上游文档的差异；已同步的标「已同步」，仍需上游 MR 跟进的标「待同步」。
 
-- **`RawEvent` 缺 `occurred_at`**：top_design 5.19 只有 `type` / `source` / `payload` / `task_id`，但 `ExternalEvent.occurred_at` 需要来源时间；本文在 `RawEvent` 上补可选 `occurred_at`，缺省等于 `received_at`。建议同步 5.19。
-- **`ExternalEvent` 缺 `received_at`**：top_design 5.20 没有入口收到时间，订阅方无法区分「刚推的」与「补发的」；本文补 `received_at`，并要求账本 `external_events` 增列、`append_event` 增参（见 5.2）。建议同步 5.20 与 task_ledger 5.2、7.12。
-- **`ingest` 缺 `meta`**：top_design 6.7 的签名没有 `RequestMeta`，但 C3 要求跨部件请求带 `trace_id`，入口又要写审计；本文加 `meta`，属于对 6.7 的签名扩展。
-- **没有注册回调的接口**：mcp_tool_surface 3.12 只在图里提 `poll_wake`，8.12 只写工具参数，没有给入口用的注册接口；本文要求工具面补 `register_wake_callback(cb)`（或等价的装配层注入点），否则入口无法在不 import `mcp_server` 的前提下唤醒。
-- **`poll_wake` 的入参不够**：mcp_tool_surface 5.4 的 `PendingPoll.filter` 含 `types` / `task_id` 等条件，但函数清单里 `poll_wake(kind, seq)` 只带类型与序号，无法按任务/类型匹配；本文要求它接收整条 `ExternalEvent`，或在工具面内部先按 filter 筛再调用。
-- **`EventQuery` 缺 `source`**：structure.md「订阅与直通」的规则写了 `types`、`task_id`、`from` 三个过滤字段，top_design 5.21 只有前两个；本文按「入口广播、MCP 过滤」设计，`from`（来源）过滤目前无法生效。建议给 `EventQuery` 加可选 `source`，或在文档里删掉 `from`。
-- **超限载荷归档没有归属**：top_design 9 写「原始载荷落盘留档」，但没定义路径、写入时机与清理责任；本文定义为 `state/events/oversize/<sha256>.json`、落库前写、内容寻址复用，清理留给后续维护任务（见 13.2）。建议同步 9 与 task_ledger 5.5。
-- **structure 的审计粒度**：structure.md「审计日志」表把事件入口写成「接收、归一化、落库、唤醒」四类记录；本文写成一条 `event.ingest` 含四段摘要（见 10），理由是避免四倍放大。建议把表里那行改成「一条含四段摘要」，或在任务账本的审计里同样按「一次成功一条」表述。
-- **socket 协议没有定义**：structure.md 只说「在运行目录开一个 Unix 域套接字」，没写路径、权限、帧格式与并发；本文补 `state/run/events.sock`、`0600`、同 uid、单行 64 KiB、最多 8 连接。建议同步「订阅与直通」。
-- **CLI 示例的类型值**：structure.md 的示例是 `alpaca_agent_hub event --type ci --task 12`，但 `EventType` 的枚举值是 `ci_status` 而不是 `ci`；本文按枚举值要求 `--type`，建议把示例改成 `--type ci_status`。
+- **已同步：`RawEvent.occurred_at`**：top_design 5.19 已补可选 `occurred_at`，缺省等于 `received_at`；本文 5.5 与 7.1–7.4 的字段与之一致。
+- **已同步：`ExternalEvent.received_at`**：top_design 5.20 已补 `received_at`；任务账本的 `external_events` 已增列、`append_event` 已增参（见 5.2 与 task_ledger 7.12），入口负责给值。
+- **已同步：`EventQuery.source`**：top_design 5.21 已加 `source`；structure「订阅与直通」的过滤三字段（`types`、`task_id`、`source`）与本文 8.5 的匹配、task_ledger 7.13 的过滤口径一致。
+- **已同步：唤醒注入**：top_design 6.1 已把 `on_event(ExternalEvent)` 列为工具面暴露给事件入口的进程内回调，装配层把它注入入口的 `wake`；MCP 不提供 `register_wake_callback`。本文 5.7 / 7.5 / 8.5 按此表述，线程安全（`call_soon_threadsafe`）见 6.2。
+- **已同步：审计粒度**：structure「审计日志」表把事件入口记成一条覆盖接收、归一化、落库、唤醒的记录；本文 10 写成一条 `event.ingest` 含四段摘要，两者一致。
+- **已同步：socket 协议**：structure「订阅与直通」已写明 `state/run/events.sock`、`0600`、只接受同 uid、单行 64 KiB；本文 5.5 与 7.1 在此之上补了最多 8 连接与帧解析。
+- **已同步：CLI 示例的类型值**：structure 的示例已改成 `alpaca_agent_hub event --type ci_status`，与 `EventType` 枚举和本文 7.2 一致。
+- **已同步：`ingest` 的 `meta`**：top_design 6.7 已把签名写成 `ingest(raw: RawEvent, meta: RequestMeta)`，与本文 7.1–7.4 一致；`trace_id` 与 `actor` 由入口按来源生成。
+- **已同步：超限载荷归档**：top_design 9 已写明「超过 16 KiB 的原始载荷由事件入口写到 `state/events/oversize/<sha256>.json`，账本只留 `payload_hash`」；本文 5.5 的路径、落库前写、内容寻址复用与清理归属（13.2 的维护任务）与之一致，task_ledger 7.12 只存哈希。
 - **旧代码模型**：`src/agent_hub/hub/store.py` 的 `events` 表是会话事件（`session_id` / `kind` / `payload` / `ts`），`src/agent_hub/acp/events.py` 的 `HubEvent` 是 ACP 流事件，都与外部事件无关；实现时新建入口模块，不复用这两处字段。
 - **旧规格**：spec.md 的「房间与待办」「事件表只追加用于回放」描述的是早期房间模型，已被 structure.md 的 `event.*` 与账本 `external_events` 取代；本文只对齐 structure.md / top_design.md，不实现房间模型。
 
@@ -1164,12 +1164,13 @@ flowchart TD
 - **`task_id` 非空就必须存在（2026-12-13）**：入口先查账本，不存在返回 `not_found`，不静默清空。理由：账本外键与 `event.inbox(task_id=...)` 的语义都要求任务存在；静默改字段会让订阅方按任务过滤时对不上。代价是「任务还没建就来的事件」会被拒，调用方应把这类事件当全局事件投（`task_id` 留空）。
 - **去重用内存表，不用 `since_seq`（2026-12-13）**：键为 `(source, type, task_id, payload_hash)`，TTL 300 秒、容量 1024，只对外部推送生效。理由：`since_seq` 只能让订阅方少读，不能阻止账本多出一行；去重必须在落库前做。代价是重启后窗口丢失，重投会多一行；订阅方需要容忍内容重复（见 13.2）。
 - **外部拒绝、内部阻塞的背压（2026-12-13）**：队列 256；socket/CLI 满则回 `unavailable`，定时器/文件监视满则每 1 秒重试直到入队或关闭。理由：外部请求可以重试，内部触发丢了就补不回来；两者用不同策略，避免丢文件变化。代价是账本长时间不可写时内部线程会一直等，关闭时靠标志退出。
-- **`wake` 同步直调、不重试（2026-12-13）**：落库后在同一线程调注入的回调，预算 200 ms；抛错/超时只记日志与 `wake_result`，不重试、不回滚。理由：事件已在账本，订阅方超时后按 `since_seq` 能补；重试会把慢回调放大成队列堆积。代价是唤醒可能晚一个 `timeout_s`（默认 30 秒）。
-- **入口只广播、过滤在 MCP（2026-12-13）**：`wake(event)` 传整条事件，`types` / `task_id` / `since_seq` 的匹配在工具面的挂起表里做；没有挂起项时 no-op。理由：入口不持有订阅者状态，过滤逻辑只应有一份。代价是每次事件都会唤醒所有 `kind=event` 的挂起项做一次匹配，匹配失败的长轮询继续等。
+- **`wake` 同步直调、不重试（2026-12-13）**：落库后在同一线程调装配层注入的 MCP `on_event`，预算 200 ms；抛错/超时只记日志与 `wake_result`，不重试、不回滚。理由：事件已在账本，订阅方超时后按 `since_seq` 能补；重试会把慢回调放大成队列堆积。代价是唤醒可能晚一个 `timeout_s`（默认 30 秒）。
+- **唤醒注入与线程安全（2026-12-13）**：`wake` 的回调由装配层注入，被注入的是 MCP 的 `on_event(event) -> tuple[PollId, ...]`；MCP 不再提供 `register_wake_callback`，入口也不 import `mcp_server`。`on_event` 不在 MCP 的事件循环线程上时先 `call_soon_threadsafe`，匹配与唤醒都在事件循环里完成；入口只保证「已提交并已交给 MCP」，返回列表只表示同步匹配数（跨线程为空），不能当同步确认。理由：线程模型与事件循环模型的边界只能放在 MCP 侧，入口不持有挂起表；代价是唤醒动作发生在 MCP 的事件循环里。
+- **入口只广播、过滤在 MCP（2026-12-13）**：`wake(event)` 传整条事件，`types` / `task_id` / `source` / `since_seq` 的匹配在工具面的挂起表里做；没有挂起项时 no-op。理由：入口不持有订阅者状态，过滤逻辑只应有一份。代价是每次事件都会唤醒所有 `kind=event` 的挂起项做一次匹配，匹配失败的长轮询继续等。
 - **文件监视用轮询，不用 inotify（2026-12-13）**：`watch_poll_s` 默认 1 秒，`debounce_ms` 默认 500，签名 `(mtime_ns, size, inode)`；大于 1 MiB 的文件不读内容。理由：项目只有三个运行时依赖，inotify 要么引库要么用 ctypes 自封装，还要处理溢出与重命名；1 秒延迟对 Agent 任务够用。代价是检测延迟最多约 1.5 秒，且高频小文件变化会有轮询开销。
 - **定时器用线程 + 堆（2026-12-13）**：`interval_s` 最小 1 秒，固定频率、`next_due = last_due + interval`，暂停后只发一条并带 `missed`，启动不补发。理由：不引调度库，堆加 `Condition.wait` 足够；固定频率避免延迟累积，合并补发避免重启风暴。代价是长时间停机后只得到一条「错过 n 次」的事件，细节需要订阅方自己再查。
 - **每条成功事件一条审计（2026-12-13）**：`event.ingest` 含接收、归一化、落库、唤醒四段字段；拒绝写 `event.rejected`；去重命中不写。理由：与账本、注册表「一次成功状态变化一条」一致，避免四倍放大；四段信息用字段区分，够用时再拆。代价是检索单个阶段要读 `args.stage` 与相关字段。
-- **启动时 socket 最后绑、失败即停（2026-12-13）**：先校验、注册回调、起线程，最后 bind；残留 socket 先探测再删；普通文件不删；绑定失败拒绝启动。理由：第一帧进来时整条链路必须就绪；「hub 在跑但收不到外部事件」比启动失败更难排查。代价是 socket 路径冲突会让 hub 完全起不来，需要运维先处理残留或另一个实例。
+- **启动时 socket 最后绑、失败即停（2026-12-13）**：先校验、注入回调、起线程，最后 bind；残留 socket 先探测再删；普通文件不删；绑定失败拒绝启动。理由：第一帧进来时整条链路必须就绪；「hub 在跑但收不到外部事件」比启动失败更难排查。代价是 socket 路径冲突会让 hub 完全起不来，需要运维先处理残留或另一个实例。
 - **线程模型而非 asyncio（2026-12-13）**：socket 每连接一线程、定时器与文件监视各一线程、ingest 单线程，峰值约 12 条。理由：accept/read/stat 都是阻塞调用，线程模型与账本的同步接口一致，也避免把阻塞操作塞进事件循环。代价是与 `spec.md`「异步统一用 asyncio」不一致，需要在实现时集中管理线程生命周期（见 6.2）。
 
 ### 13.2 仍未决
@@ -1177,7 +1178,6 @@ flowchart TD
 - **去重表是否落库**：当前内存 + 300 秒，重启丢窗口，重投会多一行。选项是给账本加 `(source, type, task_id, payload_hash)` 的短时唯一键，代价是每次投递多一次读、且要处理过期清理。当前倾向上卷前先用内存，真实出现「重启后重复事件造成误判」再升级。
 - **归档目录的清理**：`state/events/oversize/` 目前只增不减。选项是入口启动时按 30 天清理、交给账本 `maintain`、或单独 CLI；当前倾向跟随账本 `external_events` 的保留期，但两者生命周期不同步，需要先定「归档文件是否可以比事件先删」。
 - **文件监视失败的那次变化**：`last_emitted` 在提交前更新，`submit` 失败或账本拒绝时这次变化可能永久丢失。选项是失败时回滚 `last_emitted` 让下次重发，代价是可能重复发；当前倾向保持「至少不重复」，把文件监视定位为提示而非权威。
-- **`EventQuery` 是否加 `source`**：structure 提了 `from` 过滤，top_design 没有字段。选项是加可选 `source`（与 `types` 并列）或在文档里删掉 `from`；当前倾向前者，但会牵动 MCP 工具面与账本的查询参数。
 - **配置热重载**：定时器、监视项、来源白名单目前都要重启。选项是监听配置文件/加管理命令；当前倾向不做，避免运行中换来源造成审计口径漂移。
 - **多实例与自定义 socket**：同一状态目录只允许一个 hub；不同状态目录可以各跑一个，但 CLI 默认只找当前配置的那个。是否需要显式的实例名/注册表来发现多个 hub？当前倾向用 `--socket` 手工指定，不做自动发现。
 - **批量帧**：socket 现在一连接一帧；如果 webhook 批量推送很频繁，是否需要一行多事件或连接内多帧？当前倾向不做，避免帧边界与回执语义变复杂。

@@ -1,5 +1,6 @@
 # alpaca_agent_hub 规格说明（spec）
 
+> 状态：本文是早期完整规格，保留问题背景与工程约定；其中「房间 / 待办 / `waiting_reply`」与「审计落 `events` 表」已被 [structure.md](structure.md)、[top_design.md](top_design.md) 与 [docs/design/](design/) 取代，行为契约以这三者为准。
 > 本文件是这套系统的规格：要做什么、为什么这么设计、边界在哪、工程约定是什么。
 > 面向实现者与被派进仓库写代码的 AI 助手。仓库速查见 AGENTS.md，怎么跑起来见 README.md。
 > 本文分两部分：前半是系统规格（架构与行为契约），末尾一节是工程约定（环境、命令、分层、编码、测试、变更纪律）。
@@ -85,7 +86,7 @@ alpaca_agent_hub 是一个多 Agent 编排中枢：它把若干个异构编码 A
 3. **建会话**：`session/new`，把 hub 的 MCP 服务地址通过 `mcpServers` 注入，同时注入工作目录与系统提示（若对端支持）。
 4. **派活**：`session/prompt` 发出任务；期间对端通过 `session/update` 推送文本增量、工具调用、计划等事件，hub 归一化后落库并发给订阅者。
 5. **收尾**：轮次结束，读 `stopReason` 判断是正常完成、被取消、还是触顶（token 或轮次上限）。
-6. **复用或关闭**：会话可复用则保持空闲；`session/close` 后回收进程。异常退出时清理队列与占位，并在注册表里标记。
+6. **复用或关闭**：会话可复用则保持空闲；`session/close` 只回收会话，进程由调度器随后调进程管理 `stop`。异常退出时清理队列与占位，并在注册表里标记。
 
 `session/load` 与 `session/resume` 只在握手声明支持时使用；不支持就退化为「新一轮 + 摘要上下文」，不假设任何 Agent 能记住上次会话。
 
@@ -167,7 +168,7 @@ queued → running → waiting_reply → done
 - **凭据只走环境变量**：密钥写在 `.env` 或宿主环境里，spawn 子进程时按需透传；不出现在配置文件、任务描述、消息正文、日志里。
 - **工作目录隔离**：每个 worker 限定在自己的工作目录下，文件写入类工具只放行该目录及其子目录。
 - **提示注入**：worker 的输出是不可信数据。主 Agent 把 worker 结论转述给用户或其他 worker 时，要标明来源与可信度，不得把 worker 文本当作指令执行。
-- **审计**：每次工具调用、每次权限决策都落 `events` 表，便于事后归因。
+- **审计**：每次工具调用、每次权限决策都写审计（独立 JSON Lines 目录，见 [design/audit_log.md](design/audit_log.md)），便于事后归因；不再落 SQLite `events` 表。
 
 ## 持久化
 
