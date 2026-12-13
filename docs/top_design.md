@@ -793,7 +793,7 @@ sequenceDiagram
 
 ## 12. 留给 low design 的问题
 
-各部件细化文档放在 `docs/design/` 下，首个是 [design/mcp_tool_surface.md](design/mcp_tool_surface.md)（MCP 工具面）；其余部件按同一格式补齐。
+各部件细化文档放在 `docs/design/` 下，已落 [design/mcp_tool_surface.md](design/mcp_tool_surface.md)（MCP 工具面）、[design/task_ledger.md](design/task_ledger.md)（任务账本）与 [design/registry.md](design/registry.md)（注册表）；其余部件按同一格式补齐。
 
 
 - 每个数据类的序列化与反序列化放在哪一层：`domain/serde.py` 还是各包内部？
