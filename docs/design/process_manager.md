@@ -1159,7 +1159,7 @@ flowchart TD
 - **`spawn` 的入参（已同步）**：`top_design` 6.6 与 `mcp_tool_surface` 3.2 均已改为 `spawn(template, reason, meta)`，并写明「内部 `register` 完成后返回 `ready`、没有等注册轮询」；任务号由调度器写进原因或 `trace_id`，进程管理不解析。
 - **`meta` 扩展（已同步）**：`top_design` 6.6 的 `spawn` / `stop` 已补 `meta`；理由与注册表、账本一致——C3 要求跨部件请求带 `trace_id`，进程管理成功变更要写审计。`on_exit` 是内部回调，不加 `meta`，沿用 `spawn_trace`。
 - **`ProcessState.READY` 的含义（已同步）**：`top_design` 4.3 已改为「已拉起并登记，可建会话；不表示 ACP 握手完成」，与本文的 `ready` 定义一致；握手由 ACP 客户端的 `ensure_session` 完成。
-- **缺少 `STOPPING` 状态**：`ProcessState` 只有四个状态，没有「正在停止」。本文用内部 `stop_requested` 表示，`status` 在停止期间仍返回 `ready` / `starting`；看板无法直接看出「正在被停」。要么给枚举加一个状态，要么接受这个盲区（见 13.2）。
+- **已决策：不增加 `STOPPING` 状态**：`ProcessState` 保持四态。`stop` 同步阻塞到进程组回收，期间不会给该 worker 派新任务，状态仍是 `ready` / `starting` 不影响正确性；看板看不出「正在停」是接受的盲区。理由与代价见 13.1。
 - **`agent_id` 的派生规则（已同步）**：top_design 5.4 已补「`agent_id` 由 `template.name` 派生，一个模板同时只有一个存活进程」；本文按同一规则设计，需要并行实例时配多个模板。
 - **已对齐：配置形态**：`configs/agents.example.toml` 的 `env` 键值对直接映射为 `AgentTemplate.env_keys`（只取键名，`${VAR}` 从宿主环境取值，字面值按字面值注入，审计只记键名）；`AgentSpec` 没有 `workdir` 时 `AgentTemplate.workdir` 默认 `.`（hub 工作目录），必须已存在；`[process]` 段缺失时用 `ManagerConfig` 默认值。以上与现有配置/领域模型一致，实现时不需要再扩字段。
 - **孤儿清理（已同步）**：`structure.md` 的失败模式已补「hub 崩溃时子进程随 stdio 关闭退出，启动时再按 pid 文件做五重校验的孤儿清理兜底」；本文的 5.9 与 9.3 与它一致，清理限制在五重校验内，不碰没有 pid 文件的进程。
@@ -1172,6 +1172,8 @@ flowchart TD
 
 ### 13.1 已决策
 
+- **lead 退出按普通 Agent 重启（2026-12-13）**：不在 lead 退出时停 hub；进程管理按普通 Agent 的退避策略重启 lead，重启后是新会话，用户对话上下文丢失，由用户重述需求。理由：进程管理不区分角色，停 hub 会同时中断所有 worker 与在飞任务；把「要不要停」交给运维比藏在进程管理里更可控。代价：用户会面对一个不记得前文的 lead；需要恢复上下文时，走 ACP `session/load` 或任务摘要的后续方案（见 ACP 客户端 13.2）。
+- **不加 `STOPPING` 状态（2026-12-13）**：`ProcessState` 保持 `starting` / `ready` / `exited` / `failed` 四态；`stop` 期间只置内部 `stop_requested`，`status` 仍返回 `ready` / `starting`。理由：`stop` 同步阻塞到进程组回收，调度器不会在此期间给该 worker 派新任务，状态不影响正确性；加枚举或布尔只会为看板多一个展示字段，却带来 wire 类型与状态机改动。代价：看板在最长约 7 秒的停止窗口里显示 `ready`，只能靠 `stop` 返回、审计 `proc.stop` 或最近事件判断「正在停」。
 - **模板展开（2026-12-13）**：`argv = (command, *args)` 不经 shell；环境只透传基础键与 `env_keys`；`${VAR}` 从宿主环境取，缺键即 `invalid_argument`，字面值按字面值注入且只记键名；工作目录必须已存在；凭据只存在于内存，不写记录、日志、审计与 pid 文件。理由：最小权限、失败早、可复核；代价是新增环境依赖时要显式加键或改基础列表，且模板不能用 shell 语法拼命令。
 - **进程组与管道（2026-12-13）**：`start_new_session=True` 让子进程自成会话与进程组，回收一律 `killpg`；stdout 经 `AgentChannel` 只对 ACP 客户端可见并保持原始二进制管道，stderr 只由监督线程写入 `state/logs/<agent_id>.log` 并按 10 MiB × 2 份轮转。理由：整组回收解决孤儿进程，stdout 不被日志污染，stderr 不污染 ACP 帧；代价是 stdout 的消费速度成为背压，且日志占磁盘需要保留策略。
 - **监督与回收（2026-12-13）**：每个进程一个监督线程（`waitpid` + stderr 排空），不用全局 `waitpid(-1)` reaper；退出码按 `128 + signal` 归一化；`on_exit` 是唯一退出写入口，顺序为 `cleanup` → `mark_offline` → `scheduler.release_agent` → 重启判定，`mark_offline` 由进程管理直接调，`release_agent` 经线程安全网关在事件循环执行、失败只记日志；清理、离线、释放、审计、重启判定都在这里。理由：`waitpid(-1)` 会抢别的子进程，每线程状态自洽，进程数上限 32 可控；`release_agent` 先于 `register` 才能清掉旧占用。代价是每进程一个线程与一个 stderr 管道，退出路径多一次跨线程调用。
@@ -1184,9 +1186,7 @@ flowchart TD
 
 ### 13.2 仍未决
 
-- **lead 进程崩溃怎么处理**：`lead` 也是按模板拉起的进程，退出后会走自动重启。重启 lead 会丢掉用户对话上下文，是否应在 `lead` 退出时直接停 hub、而不是拉起新进程？当前按普通 Agent 处理；等 lead 的会话恢复策略定下来再补特例。
 - **同模板多实例**：现在 `agent_id = template.name`，一个模板只能有一个存活进程。要不要允许 `claude-worker-1` / `claude-worker-2`，由 `spawn` 在模板名后加序号？这需要注册表、看板与 lead 选人一起改，当前不做。
-- **`ProcessState` 加 `stopping`**：停止期间 `status` 看不出「正在被停」，看板只能靠最近事件推断。加状态是 wire 类型变更，也影响 `AgentDescriptor`；先记着。
 - **重启与任务回队列的衔接**：进程退出时 `release_agent` 会让调度器释放占用并按账本状态处置任务；但重启成功后调度器如何知道「可以把任务再派给同一个 `agent_id`」？现在靠调度器在 `release_agent` 后的重排与注册表 `ready` 状态自然重试，重启完成没有单独通知。要不要由进程管理在 `register` 成功后发一条事件（或让调度器轮询 `status`）？当前倾向不新增事件，靠调度器在 `release` 后重新入队时自然重试。
 - **退避是否加抖动**：固定 1/2/4 秒便于测试，但多个进程同时崩溃会同时重启；要不要加 ±20% 抖动？当前固定。
 - **手动 `spawn` 是否轮转日志**：现在每次 `spawn` / 重启都把当前日志挪到 `.1`，保留了现场但会让「上次运行」与「这次运行」分开；如果调用方希望连续追加，需要改成按日或按大小，而不按代。当前按代。

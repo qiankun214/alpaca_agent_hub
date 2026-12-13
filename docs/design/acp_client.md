@@ -301,6 +301,7 @@ flowchart TB
 | `progress_summary_max` | `int` | 单条进度摘要字节上限 | `2048` |
 | `progress_queue_max` | `int` | 进度队列长度 | `4096` |
 | `permission_timeout_s` | `int` | 从升级起算的默认超时 | `180` |
+| `notice_autonomy` | `tuple[str, ...]` | 通知轮次（`task_id = None`）允许自动放行的类别 | `("read_paths",)` |
 | `pending_max` | `int` | 每会话挂起问题上限 | `8` |
 | `allow_always_max` | `int` | 会话白名单条目上限 | `32` |
 | `session_tombstone_s` | `int` | `close` 后保留墓碑的秒数 | `300` |
@@ -642,7 +643,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 | 其它未知变体 | —（忽略） | — | 计数，同类只 WARN 一次 |
 
 - **批量与去向**：客户端每 250 ms 或累计 2 KiB 调一次 `append_progress`；账本再按 200 ms / 1000 条批量提交（task_ledger 8.6）。进度只落账本并唤醒 `task.progress`，**不进 lead 收件箱**；需要时由 lead 主动拉。两层都只保证「已受理」，不保证立刻可读。
-- **任务绑定**：`prompt` 的 `task_id` 决定进度落到哪个任务；为空时客户端仍提交轮次，但不写进度（记一条 WARN），`PromptTicket.task_id` 为 `None`；此轮若出现权限请求，按 `deny` 处理并记 WARN，因为问题无法归因到任务。调度器派活时必须传。lead 的通知轮次也走 `task_id = None` 的口径（见 5.9），因此通知轮次里的权限请求同样按拒绝处理并记 WARN；lead 依赖 MCP 工具（`task.*` / `agent.list`）而不是本地工具来响应通知。
+- **任务绑定**：`prompt` 的 `task_id` 决定进度落到哪个任务；为空时客户端仍提交轮次，但不写进度（记一条 WARN），`PromptTicket.task_id` 为 `None`；此轮若出现权限请求，按 5.5 的 `notice_autonomy` 处理：硬性拒绝优先，命中类别的 `allow_once`，其余 `reject_once`；不再升级给 lead/用户，因为 lead 就是请求方。调度器派活时必须传 `task_id`。lead 的通知轮次也走 `task_id = None` 的口径（见 5.9），因此同样适用 `notice_autonomy`。
 - **系统提示**：能力声明 `_meta.system_prompt` 时，在 `session/new` 的 `_meta` 里传一次；否则在首轮 prompt 前置一段 `<hub_system>…</hub_system>` 文本。两种方式都只做一次，`system_prompt_sent` 置真。
 
 ### 5.5 权限与 elicitation 四档
@@ -658,6 +659,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 
 - **硬性拒绝清单写死在 `acp/permissions.py`**：仓库外路径写入、`sudo` / `doas`、凭证文件（`.env`、`~/.ssh`、`~/.aws`）、递归删除（`rm -rf /`、`git clean -fdx`）、`git push --force`、`chmod 777`、`curl | sh`。配置文件只能追加拒绝项、不能删除或放宽；放行清单也不能覆盖硬性拒绝。
 - **自治类别**：`read_paths`（读工作目录内路径）、`workspace_write`（工作目录内写）、`run_tests`（`pytest` / `npm test` / `make test` 等测试命令）、`network`、`git_write`、`process_spawn`。默认只开前三类；判不出类别的一律进第四档，不做猜测。
+- **通知轮次（`task_id = None`）**：先查硬性拒绝清单；类别在 `notice_autonomy` 且 `escalation = "lead_first"` 时直接 `allow_once`，审计 `decision_source = rule`、`args.policy = notice_autonomy`；其余 `reject_once`，审计 `reason = notice_turn_denied`。`user_direct` 下不放开，避免把请求甩给不在场的用户；lead 需要更多本地能力时，由运维显式加类别或改回任务内处理。
 - **`question_id`**：`q-{n}`，`n` 是进程内单调计数，从 1 开始不复用；会话号、任务号与工具名放在记录与审计里，不拼进编号，避免长度与转义问题。hub 重启后计数归零，待决策表也清空，不会与旧问题冲突。
 - **先登记镜像**：升级时 `handle_permission` 先调调度器 `track_question(ask, task_id, agent_id, session_id, trace_id)`，再调 `on_permission`；调度器据此在超时回调里按 `question_id` 找回任务，客户端不替调度器维护镜像。
 - **登记与超时**：登记时写 `expires_at = now + permission_timeout_s`（从升级起算，含 lead 思考时间）；每个问题一个 `asyncio.Task`。任务用 `await asyncio.wait_for(resolve_future, timeout_s)` 等答复，到点按 `reject_once` 回应（对端没有拒绝选项时回 `cancelled` outcome），发 `session/cancel`，调调度器 `on_permission_timeout(question_id)`，审计 `decision_source = timeout`、`remaining_s = 0`；任务置 `blocked` 由调度器写。超时只触发一次，已答复的问题不再触发。
@@ -720,7 +722,7 @@ worker 索取信息时客户端生成的问题；`PermissionAsk` 沿用 top_desi
 - **先查去重，再判路径**：键是 `(task_id, kind, sha256(summary))`，内存保留 24 小时；命中就把首次 `LeadDelivery` 原样返回（`LeadRoute.DEDUP`），不再判忙闲、不再投递。去重表按条数上限与过期时间淘汰，hub 重启即清空，这是已知的「跨重启可能重复投递一次」。
 - **恰好一次**：一次调用只选 push 或 inbox 之一。选了 push 但 `session/prompt` 帧写出失败（`conflict` 来自抢锁失败或对端忙、`unavailable` 来自写锁或断连）时，回退到 inbox；此时还没有落过账，所以仍然只投一次。回退后写收件箱也失败（`unavailable`）才抛 `unavailable`，本次不产生 `LeadDelivery`；调度器记日志，任务状态不回滚。
 - **不排队**：通知轮次与普通轮次共用 `turn_lock`，不等待、不排队；lead 忙就是落收件箱，一次都不重试。理由与 5.4 的「第二个 prompt 返回 conflict」一致：排队会把「lead 正忙着」藏起来，而收件箱本来就是为忙时准备的。
-- **通知轮次**：推送复用 `prompt` 的抢锁与 `TurnRecord` 流程，但 `task_id = None`、`round_id = ln-{task_id}-{n}`、`TurnRecord.notice = True`；帧写出即 `delivered`，不等轮次结束。该轮次的响应照常由 reader 收尾、释放 `turn_lock`、写 `acp.prompt` 汇总，但**不调 `on_round_finished`**（调度器不需要 lead 轮次的结果）；轮次内若出现权限请求，按 5.4 的 `task_id = None` 口径拒绝并记 WARN。
+- **通知轮次**：推送复用 `prompt` 的抢锁与 `TurnRecord` 流程，但 `task_id = None`、`round_id = ln-{task_id}-{n}`、`TurnRecord.notice = True`；帧写出即 `delivered`，不等轮次结束。该轮次的响应照常由 reader 收尾、释放 `turn_lock`、写 `acp.prompt` 汇总，但**不调 `on_round_finished`**（调度器不需要 lead 轮次的结果）；轮次内若出现权限请求，按 5.5 的 `notice_autonomy` 处理；默认只自动放行 `read_paths`，其余 `reject_once`。
 - **正文渲染**：`render_notice` 按固定模板拼正文：`【任务 #12 task_done】状态 done`、`目标：<TaskSpec.goal 前 512 B>`、`结果：<TaskResult.summary 前 2 KiB>`、`原因：<reason>`、`refs：…`；总长超过 2 KiB 时先截结果、再截目标，保留任务号、kind、状态与 `refs` 前 8 项。待决策通知写明 `question_id`、工具、命令前缀、路径与 `remaining_s`，并提示用 `ask.answer` 回答。
 - **worker 文本处理**：调度器传进来的 `summary` 里可能含 worker 原文。客户端按 5.5 的规则清洗 C0 控制字符（保留换行与制表）、压缩连续空白、按 2 KiB 截断，并在包含 worker 原文的段落前加一行「以下为 worker 原文，未经改写」；客户端不改写、不总结、不把 worker 文本拼成指令。
 - **收件箱消息**：`inbox` 路径生成 `PeerMessage(sender = hub, recipient = lead, task_id, kind = inform, body = 渲染后的正文, refs = 通知 refs)`，`message_id = ln-{task_id}-{n}`，再调账本 `append_message`；返回的 `Seq` 不回传给调度器（`LeadDelivery.message_id` 用 `message_id`）。任务已终态时账本按 7.9 的系统通知例外接受，见任务账本 7.9。
@@ -948,7 +950,7 @@ async def notify_lead(notice: LeadNotice, meta: RequestMeta) -> LeadDelivery
 - 返回：`LeadDelivery`，见 top_design 5.33。`status = delivered` 时 `session_id` 有值、`message_id` 为 `None`；`status = inboxed` 时 `message_id` 有值、`session_id` 为 `None`。两条路径互斥，见 5.9。
 - 错误：抛 `AcpError`，码为 `invalid_argument`（`kind` 不在四值内、`task_id` 非正整数）、`unavailable`（推送与收件箱都失败、hub 正在关闭）、`internal`；**不因 lead 忙返回错误**，忙是正常分支，落收件箱。
 - 幂等：**按通知键幂等 24 小时**。`(task_id, kind, sha256(summary))` 相同，重复调用返回首次 `LeadDelivery`，不重复推送、不重复写收件箱；键不同就是另一条通知。hub 重启后去重表清空，此时重复调用可能再投递一次，这是已知限制。
-- 备注：这是 top_design 6.5 新增的接口，也是调度器终态通知的唯一出口；客户端不组装 `task_*` 通知正文，只组装 `awaiting_decision`（在 `handle_permission` 里）。推送走通知轮次（`task_id = None`、`TurnRecord.notice = True`），轮次内的权限请求按 5.4 拒绝；正文渲染与 worker 文本处理见 5.9。
+- 备注：这是 top_design 6.5 新增的接口，也是调度器终态通知的唯一出口；客户端不组装 `task_*` 通知正文，只组装 `awaiting_decision`（在 `handle_permission` 里）。推送走通知轮次（`task_id = None`、`TurnRecord.notice = True`），轮次内的权限请求按 `notice_autonomy` 处理；正文渲染与 worker 文本处理见 5.9。
 
 ## 8. 调用时序
 
@@ -1508,7 +1510,11 @@ flowchart TD
     C -- 是 --> D["allow_once，审计 rule"]
     C -- 否 --> E{"命中硬性拒绝？"}
     E -- 是 --> F["reject_once，审计 rule"]
-    E -- 否 --> G{"escalation 与类别允许 lead 自治？"}
+    E -- 否 --> R{"task_id 为空（通知轮次）？"}
+    R -- 是 --> S{"类别在 notice_autonomy 且 escalation = lead_first？"}
+    S -- 是 --> T["allow_once，审计 rule（policy=notice_autonomy）"]
+    S -- 否 --> U["reject_once，审计 rule（notice_turn_denied）"]
+    R -- 否 --> G{"escalation 与类别允许 lead 自治？"}
     G -- 是 --> H["track_question + 登记待决策，route=lead"]
     G -- 否 --> I["track_question + 登记待决策，route=user"]
     H --> J["on_permission 回调"]
@@ -1525,9 +1531,11 @@ flowchart TD
     F --> Q
     L --> Q
     P --> Q
+    T --> Q
+    U --> Q
 ```
 
-`escalation = "deny"` 时，`G` 直接走 `F`；`user_direct` 时跳过 `H` 直接到 `I`。权限与 elicitation 共用这条流程，区别只在答案形态与 `AskRecord.kind`。
+`task_id` 为空的通知轮次先走 `notice_autonomy` 分支：命中类别直接 `allow_once`，否则 `reject_once`；不再进 `G`（lead 就是请求方，无法升级）。`escalation = "deny"` 时，`G` 直接走 `F`；`user_direct` 时跳过 `H` 直接到 `I`。权限与 elicitation 共用这条流程，区别只在答案形态与 `AskRecord.kind`。
 
 ### 9.3 断连与清理
 
@@ -1611,7 +1619,7 @@ flowchart TD
 | 通知投递 | lead 空闲时 `delivered` 并带 `session_id`、收件箱无新消息；lead `BUSY`、无会话、推送 `conflict` / `unavailable` 时 `inboxed` 并带 `message_id`；同一条通知不会双发 |
 | 通知去重 | 同一 `(task_id, kind, sha256(summary))` 24 小时内重复调用返回首次 `LeadDelivery`，不重复推送、不重复写收件箱；`summary` 变化即视为新通知 |
 | 通知正文 | 渲染保留任务号、kind、状态与 `refs` 前 8 项；超过 2 KiB 先截结果再截目标；worker 原文标注来源、清洗控制字符、不改写 |
-| 通知轮次 | 推送开 `notice` 轮次且 `task_id=None`；帧写出即返回；该轮不调 `on_round_finished`；轮次内权限请求按拒绝处理并记 WARN |
+| 通知轮次 | 推送开 `notice` 轮次且 `task_id=None`；帧写出即返回；该轮不调 `on_round_finished`；轮次内权限请求按 `notice_autonomy` 处理 |
 | 通知审计 | 每次实际投递一条 `acp.lead_notice`；去重命中不写；`args` 无正文，只有 `summary_hash`、长度、`route`、`status` |
 | 镜像 | 升级时先 `track_question` 再 `on_permission`；超时回调能按 `question_id` 找回任务；重复登记不覆盖任务号 |
 | 白名单 | `allow_always` 只在本会话生效；32 条上限；`close` / `DEAD` 清空；对端没提供 `allow_always` 时降级为 `allow_once` |
@@ -1691,7 +1699,7 @@ flowchart TD
 - **系统提示的注入位置（已同步）**：structure.md「ACP 调用面」已改为「系统提示优先 `_meta.system_prompt`，对端不支持时放首轮 prompt 前缀」，与本文 5.3 / 5.4 一致。
 - **进度不进 lead 收件箱，结果与待决策才进**：structure.md 一次派活的时序图原来写「进度摘要进收件箱（lead 空闲时 ACP 推送）」，与 top_design 5.30 及 MCP 工具面的 `task.progress` 拉取模型冲突。本文只把进度落账本并唤醒 `task.progress`；终态结果与待决策走 `notify_lead` 投递（见 5.9）。本次已同步 structure.md 的时序图，把「进度」与「结果/待决策」分开描述，理由见 13.1。
 - **忙闲与去重口径**：structure.md 只写「lead 空闲时 ACP 推送、忙则收件箱」，没有定义什么叫空闲、也没有去重。本文在 5.9 定义空闲 = `READY` 且 `turn_lock` 未锁，`HANDSHAKING` 也算忙；同一条通知按 `(task_id, kind, sha256(summary))` 去重 24 小时；推送失败回退收件箱但只投一次。本次已在 structure.md 的投递规则与 top_design 5.32 / 5.33、C7 中同步。
-- **通知轮次的权限归属**：top_design 没有规定「无任务轮次」的权限怎么处理。本文按 5.4 既有的 `task_id = None` 口径，拒绝通知轮次里的权限请求并记 WARN；代价是 lead 在通知轮次里不能用本地工具，只能调 MCP 工具。建议后续在 top_design 定「无任务轮次」的权限归属，或给 lead 会话单独一条规则。
+- **通知轮次的权限归属（已决策）**：新增 `notice_autonomy`，默认 `("read_paths",)`；通知轮次（`task_id = None`）按它判档，命中类别 `allow_once`，其余 `reject_once`，不再升级给 lead/用户。理由与代价见 13.1。
 - **终态任务上的收件箱消息**：忙时落收件箱要求账本允许 `hub → lead` 的 `inform` 通知挂到终态任务上；本文按任务账本 7.9 的例外设计，本次已在 top_design 6.4 的接口说明里补上这一条。
 - **`close` 与进程回收（已同步）**：structure.md 与 spec.md 都已改为「进程由调度器随后调进程管理 `stop`，不由 ACP 杀」；本文 7.4 / 8.4 与之一致。
 - **审计粒度（已同步）**：structure.md 的审计表已改为「进度每轮汇总一条，不逐条记增量」；本文 10 的 `acp.prompt` 汇总加每个工具调用一条与之一致。
@@ -1702,6 +1710,7 @@ flowchart TD
 
 ### 13.1 已决策
 
+- **通知轮次权限（2026-12-13）**：新增 `notice_autonomy` 配置，默认 `("read_paths",)`。通知轮次（`task_id = None`）先查硬性拒绝清单；类别在 `notice_autonomy` 且 `escalation = "lead_first"` 时直接 `allow_once`（`decision_source = rule`、`args.policy = notice_autonomy`），其余 `reject_once`（`reason = notice_turn_denied`）；`user_direct` 下不放开。理由：lead 就是请求方，通知轮次无法再升级给 lead/用户；默认只读路径既让 lead 能核验结果，又不扩大写权限。代价：写/命令仍需用户确认或改在任务内执行。
 - **asyncio 传输（2026-12-13）**：进程管理保持 `Popen` + 原始 `stdin` / `stdout` 管道，客户端在事件循环里用 `loop.connect_read_pipe` / `loop.connect_write_pipe` 包装 `AgentChannel.stdout` / `stdin`，每会话一个 reader 协程、`id → asyncio.Future` 表、写侧 `StreamWriter + write_lock`；协议 I/O 全在事件循环，不另起协议线程。理由：调度器与 MCP 工具面都跑在事件循环上，线程模型会让 `await` 与回调跨线程；`connect_*` 包装能把读写、超时与取消统一到同一时钟，同时保留进程管理对子进程与 fd 的所有权。代价是客户端多一层管道包装，包装出的流不拥有 fd，`close` 不能关闭原始管道（由进程管理的 `cleanup` 负责）。
 - **`prompt` 提交即返回（2026-12-13）**：`prompt` 只抢 `turn_lock`、写 `session/prompt`、建 `TurnRecord`，返回 `PromptTicket(round_id, task_id, session_id, started_at, deadline_at)`；轮次结束由 reader 触发 `on_round_finished(task_id, RoundOutcome)`。理由：调度器 7.2 / 8.2 已按这个模型实现，阻塞式 `prompt` 会占住事件循环；回调模型还能让调度器按 `round_id` 去重。代价是调度器必须处理异步回调与迟到轮次。
 - **轮次超时归调度器（2026-12-13）**：客户端不自行判轮次超时；`ROUND_TIMEOUT` / `ROUND_GRACE` 由调度器 arm，超时后调 `cancel`。客户端只负责 `session_open_timeout_s`、`prompt_submit_timeout_s` 与 `cancel_wait_s` 三个 `asyncio.wait_for`。理由：任务状态与超时后果归调度器，客户端只做协议动作；代价是调度器要同时维护轮次定时器与回调。
@@ -1717,7 +1726,7 @@ flowchart TD
 - **审计粒度（2026-12-13）**：`layer = acp`，握手/建会话/提交轮次/轮次收尾/取消/关闭/断连各一条，每个工具调用一条，每个权限决定一条；prompt 只留哈希与长度，进度每轮一条 `acp.prompt` 汇总。理由：逐条 update 审计成本不可控，工具与决策才是事后归因的关键；代价是文本级回放要靠任务结果。
 - **事件循环并发模型（2026-12-13）**：reader 只解码分发，写侧 `StreamWriter + write_lock`，`pending_futures` 按 `id` 配对，`turn_lock` 每会话一把；回调在事件循环线程，reader 不直接调回调、不写账本；`close` 先置 closing、再取消任务、再失败挂起、最后等 reader 退出。理由：单事件循环避免线程间状态共享与死锁，回调出 reader 避免卡流；代价是所有回调都必须短小，不能 `await`。
 - **lead 通知的唯一投递口（2026-12-13）**：新增 `notify_lead(notice, meta) -> LeadDelivery`；调度器是终态通知的唯一触发者，ACP 在 `handle_permission` 里发 `awaiting_decision`。lead 会话空闲（`READY` 且 `turn_lock` 未锁）时在同一会话开通知轮次推送，忙、无会话或推送失败时写账本 lead 收件箱；同一条通知只走一条路，按 `(task_id, kind, sha256(summary))` 去重 24 小时。理由：结果与待决策必须有推送口，但 lead 忙时不能打断它，收件箱是现成的补充通道；去重保证调度器重试与任务完成竞态下不刷屏。代价：hub 重启后去重表清空，可能重复投递一次；lead 忙时只能下次调工具才看到。
-- **通知轮次复用轮次机制、不排队（2026-12-13）**：`notify_lead` 的推送走 `prompt` 的抢锁与 `TurnRecord` 流程，`task_id = None`、`round_id = ln-{task_id}-{n}`、`TurnRecord.notice = True`；帧写出即 `delivered`，不等轮次结束；该轮不调 `on_round_finished`，轮次内权限请求按 `task_id = None` 口径拒绝。理由：协议上「同会话开新 turn」只有这一条路，复用能保证写锁、编号、审计与收尾不出现第二套实现；不排队是因为通知不是派活，不该把 lead 的忙藏起来。代价：通知轮次内 lead 不能用本地工具；若将来需要，得单独设计无任务轮次的权限归属（见 13.2）。
+- **通知轮次复用轮次机制、不排队（2026-12-13）**：`notify_lead` 的推送走 `prompt` 的抢锁与 `TurnRecord` 流程，`task_id = None`、`round_id = ln-{task_id}-{n}`、`TurnRecord.notice = True`；帧写出即 `delivered`，不等轮次结束；该轮不调 `on_round_finished`，轮次内权限请求按 `notice_autonomy` 处理。理由：协议上「同会话开新 turn」只有这一条路，复用能保证写锁、编号、审计与收尾不出现第二套实现；不排队是因为通知不是派活，不该把 lead 的忙藏起来。代价是通知轮次默认只能读路径，写/命令仍拒绝。
 
 ### 13.2 仍未决
 
@@ -1728,4 +1737,3 @@ flowchart TD
 - **`PromptTicket.deadline_at` 的用途**：调度器已有自己的 `ROUND_TIMEOUT`，票据里的 `deadline_at` 目前只是建议值。是让调度器完全忽略它，还是用它做二次校验？当前倾向忽略，等出现「票据截止与调度器定时器不一致」的真实案例再定。
 - **进度摘要的截断策略**：文本增量当前取合并后的前 2 KiB；如果读者更关心结尾（最新输出），改成保留尾部会更有用，但会让「一行摘要」失去开头语境。当前保留开头，等实际看板反馈再定。
 - **HTTP 形态的 MCP 工具面**：能力矩阵里 Claude 支持 stdio / HTTP，本项目默认 stdio；若将来为了远程 worker 切 HTTP，`mcpServers` 的写法、令牌注入与能力降级都要另定，本文只覆盖 stdio。
-- **通知轮次里的 ACP 权限**：当前按 `task_id = None` 拒绝。若 lead 需要在自己的通知轮次里执行本地工具（读文件、跑命令），就要给「无任务轮次」设计权限归属与 `ask.pending` 的展示方式；当前倾向让 lead 只调 MCP 工具响应通知，先不放开。

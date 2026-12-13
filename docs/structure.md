@@ -349,12 +349,14 @@ askuser 与权限走同一条通道：worker 用 elicitation 要信息时，同�
 [permissions]
 escalation = "lead_first"                              # lead_first | user_direct | deny
 lead_autonomy = ["read_paths", "workspace_write", "run_tests"]  # 允许 lead 自行放行的类别
+notice_autonomy = ["read_paths"]                       # 通知轮次（无 task_id）允许自动放行的类别
 timeout_s = 180                                        # 从升级起算，含 lead 思考时间
 ```
 
 - `user_direct`：跳过第三档，一步到用户，适合多人共用、lead 不可信的场合。
 - `deny`：不升级，判不了直接拒绝，适合无人值守跑批。
 - 自治类别取值：`read_paths`（读仓库内路径）、`workspace_write`（任务工作目录内写）、`run_tests`（跑仓库内的测试命令）、`network`、`git_write`（含 push）、`process_spawn`（起新进程）。默认只开前三类。
+- **通知轮次**：lead 收到结果/待决策通知时开的轮次没有 `task_id`，不能用 `lead_autonomy` 升级给 lead（lead 就是请求方），改用 `notice_autonomy` 判档：硬性拒绝优先；类别在名单内且 `escalation = "lead_first"` 时直接 `allow_once`；其余 `reject_once`。默认只开 `read_paths`。
 
 规则：
 

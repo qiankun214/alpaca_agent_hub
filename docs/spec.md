@@ -130,6 +130,7 @@ queued → running → blocked → queued
 
 - **默认拒绝**：`session/request_permission` 未配置的一律拒绝；放行规则是「工具名 + 路径前缀」白名单。
 - **四档处理**：规则放行、硬性拒绝、lead 自治、用户拍板；配置项 `[permissions] escalation` 与 `lead_autonomy` 决定档位。硬性危险清单写死在 `acp/permissions.py`，配置只能加严。
+- **通知轮次**：lead 收到结果/待决策通知时开的轮次没有 `task_id`，不能用 `lead_autonomy`；改用 `notice_autonomy`（默认只开 `read_paths`）判档，其余直接拒绝。
 - **升级给人**：判不了的请求先给 lead；lead 能判就 `ask.answer` 并带一句理由，判不了转用户。超时（默认 180 秒，从升级起算）按拒绝处理，任务置 `blocked`。
 - **决策留痕**：每次权限决定记 `decision_source`（规则 / lead / 用户 / 超时）。
 - **worker 不直接问用户**：elicitation 与权限同通道；worker 自由文本不原样呈现给用户。
