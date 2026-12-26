@@ -1,8 +1,8 @@
 # proposal：暂缓与后续提案
 
 > 用途：收纳按奥卡姆剃刀从 [structure.md](structure.md) 移出的能力。本期结构不依赖这里的任何一项；恢复其中一项时，先改 [structure.md](structure.md)，再同步对应的 `docs/design/` 文档。
-> 这里不重复本期必需内容：审计日志、任务账本、注册表、调度核心、lead 通知、lead 接入与 MCP 传输仍在 structure.md。
-> worker 之间的通信已整体移出本项目，后续由独立的信息模块处理；本项目只保留 hub → lead 的轻量通知。
+> 这里不重复本期必需内容：审计日志、用户任务、任务账本、注册表、调度核心、ACP lead session 注入与 MCP 传输仍在 structure.md。
+> worker 之间的通信已整体移出本项目，后续由独立的信息模块处理；本项目只保留 hub 通过 ACP 对 lead session 的状态变化注入。
 
 ## 1. 外部事件输入
 
@@ -14,8 +14,8 @@
 ## 2. 任务进度
 
 - **包含**：ACP `session/update` 的进度归一化、进度缓冲与批量写入、`progress_events` 表、`task.progress` 工具、看板上的进度时间线。
-- **为什么先不做**：进度是观察数据，不参与任务状态、结果或 worker 占用；重启后没有恢复价值。本期保留 `task.status`、`task.wait` 与最终结果摘要，已经能完成派活与验收。
-- **当前替代**：worker 在 `task.complete` 里交 `summary` 与 `refs`；lead 用 `task.wait` 等终态、用 `task.status` 看当前状态。ACP 的 `session/update` 仍按协议接收，但不落进度表、不提供查询。
+- **为什么先不做**：进度是观察数据，不参与任务状态、结果或 worker 占用；重启后没有恢复价值。本期保留 `task.status`、lead 触发与最终结果摘要，已经能完成派活与验收。
+- **当前替代**：worker 在 `task.complete` 里交 `summary` 与 `refs`；hub 在子任务终态时触发 lead 评审，lead 用 `task.status` 看当前状态。ACP 的 `session/update` 仍按协议接收，但不落进度表、不提供查询。
 - **以后从哪里接**：[task_ledger.md](design/task_ledger.md) 的进度与缓冲部分、[mcp_tool_surface.md](design/mcp_tool_surface.md) 的 `task.progress`；如果恢复持久化，再在 [datatype.md](datatype.md) 中加回 `progress_events`。
 
 ## 3. 专用看板与查看器
@@ -36,18 +36,17 @@
 
 ## 5. 容灾与自动恢复
 
-- **包含**：worker 进程异常退出后的自动重启与退避、启动时 pid 文件扫描与孤儿进程清理、调度核心重启后从账本重建队列并恢复未完成任务、MCP shim 断线重连、ACP 断连后的会话收敛、审计跨重启补写、看板崩溃续号。
+- **包含**：worker 进程异常退出后的自动重启与退避、ACP lead session 注入的失败重试与断线补投、启动时 pid 文件扫描与孤儿进程清理、调度核心重启后从账本重建队列、恢复未完成任务与未投递 lead 触发、MCP shim 断线重连、ACP 断连后的会话收敛、审计跨重启补写、看板崩溃续号。
 - **为什么先不做**：当前失败后由 lead 取消、改派或重新建任务即可；本期不自动恢复在飞任务，也不引入后台巡检和复杂重试状态。
-- **当前替代**：worker 异常退出时任务置 `failed`，由 lead 决定改派；hub 重启后旧任务和 worker 记录仍在 SQLite 中，但不自动重派；进程随 stdio 断开退出，同名重登记时覆盖旧 worker 状态。
+- **当前替代**：worker 异常退出时任务置 `failed`，写入 lead 触发，由 lead 决定改派；ACP prompt 失败或冲突时触发留在 `lead_triggers` 等宿主恢复；hub 重启后旧任务、用户任务和 worker 记录仍在 SQLite 中，但不自动重派；进程随 stdio 断开退出，同名重登记时覆盖旧 worker 状态。
 - **以后从哪里接**：[scheduler.md](design/scheduler.md) 的 `reconcile` / `unfinished`、[process_manager.md](design/process_manager.md) 的重启与孤儿清理、[assembly.md](design/assembly.md) 的 shim 重连与启动顺序。
 
 ## 6. 可选传输与部署形态
 
 - **MCP HTTP 传输**：`Streamable HTTP`、令牌鉴权、多连接与部署配置。
-- **hub 托管 lead**：`spawn = true` 的 lead、用户对话入口、ACP 推送与通知轮次。
 - **ACP 可选能力**：`session/load`、`session/resume`、图片输入与其它能力降级。
-- **为什么先不做**：当前足够用「外部 lead + `mcp --stdio` + 本机 Unix socket」；这些形态增加鉴权、会话恢复和部署配置，不影响正常派活闭环。
-- **当前替代**：lead 在自己所在环境运行，通过 stdio shim 连本机 socket；worker 也经同一个 shim；同 uid + socket 权限就是信任边界。
+- **为什么先不做**：当前已用「外部 lead session + ACP `session/prompt` 注入 + `mcp --stdio` + 本机 Unix socket」跑通；这些形态增加鉴权、会话恢复和部署配置，不影响任务闭环。
+- **当前替代**：lead session 在用户所在宿主中运行；hub 只通过 ACP 对宿主提供的已有 lead session 发 `session/prompt` 写状态变化并触发 lead；worker 由 hub 拉起并经同一个 shim 接入；同 uid + socket 权限就是信任边界。
 - **以后从哪里接**：[assembly.md](design/assembly.md)、[acp_client.md](design/acp_client.md)、[mcp_tool_surface.md](design/mcp_tool_surface.md)。
 
 ## 7. AI 聊天室与群聊
