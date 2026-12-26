@@ -3,11 +3,12 @@
 > 范围：本期 hub 通过 MCP 暴露的 11 个工具。每个工具列出能力、输入参数、返回参数与错误处理；`event.*`、`task.progress`、worker 间通信工具不在本期。
 > 口径以 [structure.md](structure.md) 和 [datatype.md](datatype.md) 为准；领域类型沿用 [top_design.md](top_design.md) 与 [datatype.md](datatype.md)，任务与用户任务的字段以 datatype 为准。
 > 用户面对的接口仍是外部 lead session，MCP 不提供用户入口。lead 先用 `user_task.open` 保存用户原始任务，再通过 `task.assign` 拆子任务；worker 的终态与待决策由 hub 经 ACP `session/prompt` 注入 lead session，不依赖 MCP 工具返回的未读计数。
+> worker 是同一 runtime 宿主中的 session，不是 hub 启动的进程；worker profile 由 runtime 宿主预定义，hub 只读取、展示和传递。lead 点名 profile 时，hub 复用同 profile 的空闲 worker session，没有才请求 runtime 宿主创建；不传 `command` / `args` / `cwd` / `env`。
 
 ## 通用约定
 
 - MCP 方法只使用 `initialize`、`tools/list`、`tools/call`、`notifications/cancelled`。
-- hub 在 `state/run/mcp.sock` 监听本机 Unix 域套接字，不开 TCP 端口。lead session 在 hub 外，经自己的 `alpaca_agent_hub mcp --stdio` 配置接入；worker 由 hub 拉起，在 `session/new` 时注入同一 shim。
+- hub 在 `state/run/mcp.sock` 监听本机 Unix 域套接字，不开 TCP 端口。lead session 在 hub 外，经自己的 `alpaca_agent_hub mcp --stdio` 配置接入；worker session 由 hub 按 profile 请求 runtime 宿主创建或复用，在宿主 `session/new` 时注入同一 shim。
 - 连接先发 `hub/hello`（`agent_id` + `role`）绑定身份；工具参数里的 `actor` / `role` 不作为身份来源。
 - 所有 `tools/call` 可另带请求元信息 `client_request_id`（幂等键）与 `trace_id`。
 - 成功返回 `ok = true`；失败返回 `ok = false` 与 `error`（`ErrorEnvelope`）。受理类工具没有业务 `data`。
@@ -27,9 +28,9 @@
 
 | 工具 | 调用方 | 能力 |
 | --- | --- | --- |
-| `agent.list` | lead / worker | 查看在册 worker 与可拉起模板，供 lead 选人、worker 协调查看 |
+| `agent.list` | lead / worker | 查看在册 worker session 与 runtime 宿主 worker profile，供 lead 选人、worker 协调查看 |
 | `user_task.open` | lead | 保存一次完整用户任务，返回 `user_task_id`；不触发 lead |
-| `task.assign` | lead | 在指定用户任务下点名 worker / 模板建子任务并入队 |
+| `task.assign` | lead | 在指定用户任务下点名 worker session / runtime 宿主 worker profile 建子任务并入队 |
 | `task.status` | lead / worker | 查询任务当前状态、占用者与最近状态变化 |
 | `task.list` | lead | 按状态、worker、用户任务盘点任务 |
 | `task.complete` | worker | 交付任务结果并释放占用，进入 `done` |
@@ -41,21 +42,21 @@
 
 ## 1. `agent.list`
 
-**能力**：lead 或 worker 列出在册 worker 的能力、忙闲与当前任务，以及可拉起 worker 模板；lead 用来选人，worker 用来协调查看。
+**能力**：lead 或 worker 列出在册 worker session 的能力、忙闲与当前任务，以及 runtime 宿主提供的 worker profile；lead 用来选人，worker 用来协调查看。
 
 **输入参数**
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `capability` | `Capability \| None` | 只返回具备该能力标签的 worker | `None` |
+| `capability` | `Capability \| None` | 只返回具备该能力标签的 worker session；profile 目录不按此过滤 | `None` |
 
 **返回参数**
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `ok` | `bool` | 调用是否成功 | 无 |
-| `data.agents` | `tuple[AgentDescriptor, ...]` | 在册 worker 快照，含能力、忙闲、当前任务与进程信息 | `()` |
-| `data.templates` | `tuple[AgentTemplate, ...]` | 可拉起的 worker 模板 | `()` |
+| `data.agents` | `tuple[AgentDescriptor, ...]` | 在册 worker session 快照，含能力、profile、忙闲、当前任务与会话号 | `()` |
+| `data.profiles` | `tuple[WorkerProfile, ...]` | runtime 宿主提供的 worker profile；hub 只读取与传递 | `()` |
 | `error` | `ErrorEnvelope \| None` | 失败原因 | `None` |
 
 **错误处理**
@@ -93,7 +94,7 @@
 
 ## 3. `task.assign`
 
-**能力**：lead 点名一个在册 worker 或模板，在指定用户任务下建子任务并入队，立即返回任务号与 `queued`；派发异步进行。目标不在册或正忙不在这里同步报错，由调度核心按退避重试，重试耗尽或不可重试时才通知 lead。
+**能力**：lead 点名一个在册 worker session 或 runtime 宿主 worker profile，在指定用户任务下建子任务并入队，立即返回任务号与 `queued`；派发异步进行。点名 profile 时，hub 先复用同 profile 的空闲 worker session，没有才请求 runtime 宿主创建。目标不在册、profile 无法创建或正忙不在这里同步报错，由调度核心按退避重试，重试耗尽或不可重试时才通知 lead。
 
 **输入参数**
 
@@ -103,7 +104,7 @@
 | `goal` | `str` | 任务目标，UTF-8 不超过 8 KiB | 无 |
 | `acceptance` | `str` | 验收标准，UTF-8 不超过 2 KiB | 无 |
 | `deadline` | `Timestamp` | 截止时间，必须晚于当前时间 | 无 |
-| `worker` | `str` | lead 点名的在册实例名或模板名 | 无 |
+| `worker` | `str` | lead 点名的在册 worker session 名或 runtime 宿主 worker profile 名 | 无 |
 | `capabilities` | `tuple[Capability, ...]` | 要求的能力标签，供调度校验覆盖 | `()` |
 
 **返回参数**

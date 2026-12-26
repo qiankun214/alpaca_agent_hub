@@ -29,38 +29,46 @@
 
 - **账本数据生命周期**：备份与恢复（`VACUUM INTO`）、schema 迁移（`user_version`）、保留期清理（进度、已读消息、外部事件）、完整性检查、WAL 检查点与运维配额。
 - **审计运维**：保留期、按日/按大小轮转、`tombstone`、完整性校验、只读查询 CLI 的过滤与格式化、`audit.payload = "full"`、跨重启补写与失败兜底。
-- **进程与日志**：stderr 日志轮转、进程 pid 文件、进程 / 日志配额、模板热重载。
+- **独立 ACP 子进程 worker 的进程与日志**：stderr 日志轮转、进程 pid 文件、进程 / 日志配额、启动模板热重载（见第 6 节）。
 - **为什么先不做**：正常派活与交结果不依赖这些能力；它们主要为长期运行、磁盘增长和升级服务。本期可以停机手工复制 `state/hub.db` 做备份，审计文件按文件系统方式查看。
 - **当前替代**：备份 = 停 hub 后复制库文件；迁移 = 本期只认当前 schema，不自动迁移；保留期 = 人工清理或接受文件增长；审计校验 = 不做自动校验，靠文件读取。
 - **以后从哪里接**：[task_ledger.md](design/task_ledger.md) 的备份、恢复、迁移与维护，[audit_log.md](design/audit_log.md) 的轮转、保留与校验，[process_manager.md](design/process_manager.md) 的日志与 pid 约定。
 
 ## 5. 容灾与自动恢复
 
-- **包含**：worker 进程异常退出后的自动重启与退避、ACP lead session 注入的失败重试与断线补投、启动时 pid 文件扫描与孤儿进程清理、调度核心重启后从账本重建队列、恢复未完成任务与未投递 lead 触发、MCP shim 断线重连、ACP 断连后的会话收敛、审计跨重启补写、看板崩溃续号。
+- **包含**：worker session 丢失后的自动重建与退避、ACP lead session 注入的失败重试与断线补投、调度核心重启后从账本重建队列、恢复未完成任务与未投递 lead 触发、MCP shim 断线重连、ACP 断连后的会话收敛、审计跨重启补写、看板崩溃续号；独立 ACP 子进程模式下的进程重启、pid 文件扫描与孤儿清理见第 6 节。
 - **为什么先不做**：当前失败后由 lead 取消、改派或重新建任务即可；本期不自动恢复在飞任务，也不引入后台巡检和复杂重试状态。
-- **当前替代**：worker 异常退出时任务置 `failed`，写入 lead 触发，由 lead 决定改派；ACP prompt 失败或冲突时触发留在 `lead_triggers` 等宿主恢复；hub 重启后旧任务、用户任务和 worker 记录仍在 SQLite 中，但不自动重派；进程随 stdio 断开退出，同名重登记时覆盖旧 worker 状态。
-- **以后从哪里接**：[scheduler.md](design/scheduler.md) 的 `reconcile` / `unfinished`、[process_manager.md](design/process_manager.md) 的重启与孤儿清理、[assembly.md](design/assembly.md) 的 shim 重连与启动顺序。
+- **当前替代**：worker session 丢失或关闭时任务置 `failed`，写入 lead 触发，由 lead 决定改派；ACP prompt 失败或冲突时触发留在 `lead_triggers` 等宿主恢复；hub 重启后旧任务、用户任务和 worker session 记录仍在 SQLite 中，但不自动重派，也不自动重建 runtime 宿主中的 session；hub 不启动、不回收 worker 进程。
+- **以后从哪里接**：[scheduler.md](design/scheduler.md) 的 `reconcile` / `unfinished`、[acp_client.md](design/acp_client.md) 的会话收敛、[assembly.md](design/assembly.md) 的 shim 重连与启动顺序；独立 ACP 子进程模式见下一节。
 
-## 6. 可选传输与部署形态
+## 6. 独立 ACP 子进程 worker
+
+- **包含**：hub 为每类 worker 保存启动模板，按模板的 `command` / `args` / `cwd` / `env` 启动独立 ACP 子进程；每进程独立 stdio 通道与生命周期，按模板生成实例名（`模板名#n`，模板名不得含 `#`）；`AgentTemplate` 的 `role` / `spawn` 规则——`role=worker` 必须 `spawn=true`，lead 模板 `spawn=false` 不可拉起；全局 worker 进程上限（原 `max_processes=32`）、进程异常退出与回收、启动时 pid 文件扫描与孤儿清理、进程级日志与资源配额。
+- **为什么先不做**：当前暂定 worker 是 runtime 宿主中的 session，hub 不拥有 runtime 进程；worker 的 profile（权限 / 工具 / 能力）由宿主预定义，运行环境由宿主决定。独立 ACP 子进程会把这些重新变成 hub 的进程管理职责，并增加启动配置与进程隔离成本。
+- **当前替代**：worker 是 runtime 宿主中的 session；hub 通过 ACP `session/new(profile)` 请求创建或复用，并传 profile 名与 MCP 连接配置；不传 `command` / `args` / `cwd` / `env`。worker 逻辑名由 hub 分配，不使用模板名实例规则。
+- **以后从哪里接**：[process_manager.md](design/process_manager.md)、[acp_client.md](design/acp_client.md)、[scheduler.md](design/scheduler.md)、[assembly.md](design/assembly.md)；恢复时把进程管理、启动模板与对应字段补回 structure / top_design / datatype。
+
+## 7. 可选传输与部署形态
 
 - **MCP HTTP 传输**：`Streamable HTTP`、令牌鉴权、多连接与部署配置。
 - **ACP 可选能力**：`session/load`、`session/resume`、图片输入与其它能力降级。
 - **为什么先不做**：当前已用「外部 lead session + ACP `session/prompt` 注入 + `mcp --stdio` + 本机 Unix socket」跑通；这些形态增加鉴权、会话恢复和部署配置，不影响任务闭环。
-- **当前替代**：lead session 在用户所在宿主中运行；hub 只通过 ACP 对宿主提供的已有 lead session 发 `session/prompt` 写状态变化并触发 lead；worker 由 hub 拉起并经同一个 shim 接入；同 uid + socket 权限就是信任边界。
+- **当前替代**：lead session 在用户所在宿主中运行；hub 只通过 ACP 对宿主提供的已有 lead session 发 `session/prompt` 写状态变化并触发 lead；worker 是同一 runtime 宿主中的 session，由宿主按 hub 传入的 profile 创建或复用，并经同一个 shim 接入；同 uid + socket 权限就是信任边界。
 - **以后从哪里接**：[assembly.md](design/assembly.md)、[acp_client.md](design/acp_client.md)、[mcp_tool_surface.md](design/mcp_tool_surface.md)。
 
-## 7. AI 聊天室与群聊
+## 8. AI 聊天室与群聊
 
 - **包含**：房间、群聊、广播、@ 待办与超时提醒、历史消息拼装上下文、`room.*` 工具。
 - **为什么先不做**：worker 之间的通信已移出本项目，后续由其他信息模块承担；本项目不承担多 Agent 房间的调度与上下文预算。
 - **当前替代**：跨任务沟通通过 `task.assign` 交给调度核心；worker 间沟通由其他信息模块负责。
 - **以后从哪里接**：单独设计，不沿用旧的 room 模型。
 
-## 8. 建议推进顺序
+## 9. 建议推进顺序
 
-1. **容灾与运维**：先补备份、恢复、迁移、孤儿清理和重启恢复，让系统能长期运行。
+1. **容灾与运维**：先补备份、恢复、迁移和重启恢复，让系统能长期运行；独立 ACP 子进程模式的孤儿清理随第 6 节推进。
 2. **进度与看板**：再补进度采集和只读查看器，增强可观测性。
 3. **外部事件输入**：在任务闭环稳定后接入外部事件源。
 4. **可选传输与聊天室**：最后再扩展部署形态和群聊能力。
+5. **独立 ACP 子进程 worker**：如果同一 runtime 会话的异构启动、进程隔离或环境控制不够，再引入由 hub 管理的独立 ACP 子进程模式。
 
 这个顺序只是建议；每项都必须先改 [structure.md](structure.md) 和对应的 `docs/design/` 文档，再进入实现。

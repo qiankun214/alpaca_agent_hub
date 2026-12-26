@@ -5,9 +5,9 @@
 
 ## 1. 范围与设计约束
 
-- 覆盖范围：structure.md 中的用户、外部 lead session、lead session 宿主、worker，以及 hub 内的 MCP 工具面、调度核心、注册表、ACP 客户端、任务账本、审计日志；另含装配与 CLI（进程内组合层，不是独立运行部件）。
+- 覆盖范围：structure.md 中的用户、外部 runtime 宿主、lead session、worker session，以及 hub 内的 MCP 工具面、调度核心、注册表、ACP 客户端、任务账本、审计日志；另含装配与 CLI（进程内组合层，不是独立运行部件）。
 - 不在本文：函数内部逻辑、SQL 语句、性能优化。
-- lead session 在 hub 外，由外部宿主承载，是用户直接对话的界面；hub 不拉起、不登记、不托管 lead session，也不提供用户入口。worker 的进程拉起、停止与通道管理在调度核心内部完成，不单列「进程管理」部件。
+- lead session 在 hub 外，由 runtime 宿主承载，是用户直接对话的界面；hub 不拉起、不登记、不托管 lead session，也不提供用户入口。worker 是同一 runtime 宿主中的 session；hub 不启动 worker 进程，worker 的创建、复用与关闭通过 ACP 向 runtime 宿主请求。
 
 | 编号 | 设计约束 |
 | --- | --- |
@@ -20,6 +20,7 @@
 | C7 | worker 子任务进入终态（`done` / `failed` / `cancelled`）或出现待决策时，调度核心至多写一条 `lead_triggers`；lead 触发只经宿主提供的已有 lead session 的 ACP `session/prompt` 注入，不在 MCP 工具返回中分发；ACP prompt 被接受后才写 `delivered_at`。 |
 | C8 | 用户任务以 lead 的 `user_task.finish` 为终态；仍有 `queued` / `running` / `blocked` 子任务时不允许结束，结束后不再接受新的 `task.assign`，该用户任务未投递的 lead 触发不再投递。 |
 | C9 | 每个 worker 子任务归属一个用户任务；用户任务的 `request` 保存完整原文，不摘要、不截断。 |
+| C10 | worker 是 runtime 宿主中的 session；worker profile 由 runtime 宿主预定义，hub 只读取与传递。hub 不启动、停止或回收 worker 进程，不接收或决定 `command` / `args` / `cwd` / `env`。 |
 
 ## 2. 类型约定
 
@@ -36,8 +37,8 @@
 | --- | --- | --- | --- |
 | `UserTaskId` | `int` | 用户任务编号，由 `user_tasks.user_task_id` 自增分配 | 无 |
 | `TaskId` | `int` | 任务编号，由 `tasks.task_id` 自增分配 | 无 |
-| `AgentId` | `str` | 在册 Agent 名，如 `worker-A`；区分大小写 | 无 |
-| `TemplateName` | `str` | 可拉起 worker 模板名，如 `claude-worker`；不含 `#` | 无 |
+| `AgentId` | `str` | 在册 worker session 的逻辑名，如 `worker-A`；hub 分配，区分大小写 | 无 |
+| `ProfileName` | `str` | runtime 宿主预定义的 worker profile 名，如 `claude-worker` | 无 |
 | `SessionId` | `str` | ACP 会话句柄；可以是 worker 会话或宿主提供的已有 lead session | 无 |
 | `QuestionId` | `str` | 待决策编号 | 无 |
 | `TraceId` | `str` | 一次请求或轮次的追踪号 | 无 |
@@ -70,7 +71,7 @@ worker 忙闲。
 | --- | --- | --- | --- |
 | `IDLE` | `str` | 在线且空闲，可接活 | `"idle"` |
 | `BUSY` | `str` | 在线但正持有一个任务 | `"busy"` |
-| `OFFLINE` | `str` | 进程不在或会话失效 | `"offline"` |
+| `OFFLINE` | `str` | runtime 宿主中不存在该 session 或会话失效 | `"offline"` |
 
 ### 4.3 UserTaskState
 
@@ -112,7 +113,7 @@ worker 忙闲。
 | `INVALID_ARGUMENT` | `str` | 参数缺失、超长、`deadline` 已过等 | `"invalid_argument"` |
 | `NOT_FOUND` | `str` | 用户任务、任务、Agent 或待决策不存在 | `"not_found"` |
 | `CONFLICT` | `str` | worker 忙、任务已终态、用户任务仍有活动子任务、问题已答 | `"conflict"` |
-| `UNAVAILABLE` | `str` | 进程不在、会话失效、lead ACP 入口不可用或 hub 正在关闭 | `"unavailable"` |
+| `UNAVAILABLE` | `str` | runtime 宿主 ACP 入口不可用、worker session 不可用、lead ACP 入口不可用或 hub 正在关闭 | `"unavailable"` |
 | `TIMEOUT` | `str` | 轮次超时或等待到点 | `"timeout"` |
 | `DENIED` | `str` | 调用方角色不被允许，或权限被规则 / 决策拒绝 | `"denied"` |
 | `INTERNAL` | `str` | 未预期异常 | `"internal"` |
@@ -182,57 +183,51 @@ worker 状态变化触发的种类。
 | `actor` | `str` | 已绑定身份的发起方：`lead`、`worker-A` 或 `hub` | 无 |
 | `client_request_id` | `str \| None` | 幂等键，重复提交返回同一结果 | `None` |
 
-### 5.4 AgentTemplate
+### 5.4 WorkerProfile
 
-可拉起的 worker 模板；lead 仅保留身份声明。
+runtime 宿主预定义、只读提供给 hub 的 worker 画像；hub 只读取、展示和传递，不写 profile，也不在 hub 内执行其工具 / 权限语义。lead 是已存在的 session，不再由模板声明身份。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `name` | `TemplateName` | 模板名，lead 点名时用 | 无 |
-| `role` | `str` | `lead` / `worker`；配置中恰好一个 lead | `"worker"` |
-| `spawn` | `bool` | hub 是否拉起；lead 为 `false`，worker 为 `true` | `true` |
-| `adapter` | `str` | 适配器：`claude` / `codex` / `dsh` / `gemini` | 无 |
-| `command` | `str` | 启动命令；worker 必填 | 无 |
-| `args` | `tuple[str, ...]` | 命令参数 | `()` |
-| `workdir` | `str` | 工作目录；缺省为 hub 工作目录 `.` | `"."` |
-| `env_keys` | `tuple[str, ...]` | 需要注入的环境变量键名，只存键不存值 | `()` |
-| `capabilities` | `tuple[Capability, ...]` | 能力标签；拉起后写进 `AgentDescriptor.capabilities` | `()` |
+| `name` | `ProfileName` | profile 名；lead 点名、hub 传给 runtime 宿主时用 | 无 |
+| `capabilities` | `tuple[Capability, ...]` | 能力标签；供 lead 选人与调度校验 | `()` |
+| `tools` | `tuple[str, ...]` | 该 profile 在宿主侧可用的工具名；hub 只读取 / 传递 | `()` |
+| `permissions` | `tuple[str, ...]` | 该 profile 在宿主侧的权限标签；hub 只读取 / 传递 | `()` |
 
-lead 模板（`role = "lead"`、`spawn = false`）只供身份校验，hub 不拉起它、不登记它，也不把它列入 `agent.list` 的 `templates`；worker 模板必须 `spawn = true`。同一 worker 模板可以拉起多个实例，`agent_id` 由调度核心分配为 `模板名#n`，跳过仍存活的实例；模板名不得包含 `#`，避免与实例名冲突。
+同一个 profile 可以被 runtime 宿主创建多个 worker session；hub 为每个 session 分配独立的 `agent_id` 并登记。hub 不按 profile 名生成实例名，也不读取或决定启动命令 / 参数 / 工作目录 / 环境变量。
 
 ### 5.5 AgentDescriptor
 
-在册 worker 的当前快照。
+在册 worker session 的当前快照。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `agent_id` | `AgentId` | 在册名 | 无 |
-| `template` | `TemplateName` | 由哪个模板拉起 | 无 |
+| `profile` | `ProfileName` | 所属 worker profile | 无 |
 | `role` | `str` | 恒为 `worker`；lead 不登记 | `"worker"` |
 | `capabilities` | `tuple[Capability, ...]` | 能力标签，lead 选人与调度校验用 | `()` |
 | `state` | `AgentState` | 忙闲状态 | `AgentState.IDLE` |
 | `current_task` | `TaskId \| None` | 当前持有的任务号 | `None` |
-| `pid` | `int \| None` | 进程号，进程不在时为 `None` | `None` |
-| `started_at` | `Timestamp \| None` | 进程启动时间 | `None` |
+| `session_id` | `SessionId \| None` | runtime 宿主中的 worker ACP 会话号；离线可空 | `None` |
 | `updated_at` | `Timestamp` | 最近一次状态变化时间 | 无 |
 
 ### 5.6 AgentQuery
 
-查询 worker 的条件；`agent.list` 只暴露 `capability`，调度核心内部可用 `template` 找同模板的空闲实例。
+查询 worker session 的条件；`agent.list` 只暴露 `capability`，调度核心内部可用 `profile` 找同 profile 的空闲 session。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `capability` | `Capability \| None` | 只看具备该能力标签的 worker | `None` |
-| `template` | `TemplateName \| None` | 只看某个模板的 worker | `None` |
+| `profile` | `ProfileName \| None` | 只看某个 profile 的 worker session | `None` |
 
 ### 5.7 AgentPage
 
-`agent.list` 的返回：候选 worker 与可拉起 worker 模板。
+`agent.list` 的返回：在册 worker session 与 runtime 宿主提供的 worker profile。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `agents` | `tuple[AgentDescriptor, ...]` | 在册 worker 快照 | `()` |
-| `templates` | `tuple[AgentTemplate, ...]` | 可拉起 worker 模板，供 lead 决定是否新建 | `()` |
+| `profiles` | `tuple[WorkerProfile, ...]` | runtime 宿主提供的 worker profile，供 lead 决定是否新建 | `()` |
 
 ### 5.8 UserTask
 
@@ -264,7 +259,7 @@ lead 派活时的任务描述，`task.assign` 的请求体；`user_task_id` 由�
 | `goal` | `str` | 任务目标，上限 8 KiB | 无 |
 | `acceptance` | `str` | 验收标准，上限 2 KiB | 无 |
 | `deadline` | `Timestamp` | 截止时间，必须晚于当前时间 | 无 |
-| `worker` | `str` | lead 点名的在册实例名或模板名 | 无 |
+| `worker` | `str` | lead 点名的在册 worker session 名或 runtime 宿主 worker profile 名 | 无 |
 | `capabilities` | `tuple[Capability, ...]` | 要求的能力标签，供调度校验覆盖 | `()` |
 
 ### 5.11 Task
@@ -520,22 +515,9 @@ ACP 客户端注入一条 lead 触发时携带的结构化消息。它由调度�
 | `started_at` | `Timestamp` | 提交时间 | 无 |
 | `deadline_at` | `Timestamp` | 建议的轮次截止时间 | 无 |
 
-### 5.31 AgentChannel
+### 5.31 SessionHandle
 
-调度核心交给 ACP 客户端的原始 stdio 通道；ACP 在事件循环里包装成 StreamReader/StreamWriter，`close` 不关闭原始 fd。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `agent_id` | `AgentId` | 通道属于哪个 worker | 无 |
-| `stdin` | `BinaryIO` | 子进程标准输入的原始管道 | 无 |
-| `stdout` | `BinaryIO` | 子进程标准输出的原始管道 | 无 |
-| `generation` | `str` | 代际标识，建议 `{pid}-{started_at}` | 无 |
-| `workdir` | `str` | 该 worker 的工作目录，进 `session/new` 的 `cwd` | 无 |
-| `started_at` | `Timestamp` | 进程启动时间 | 无 |
-
-### 5.32 SessionHandle
-
-一类 ACP 会话的句柄；worker 会话由 hub 建，外部 lead session 由宿主提供。
+一类 ACP 会话的句柄；worker session 由 hub 通过 ACP 向 runtime 宿主请求创建，外部 lead session 由宿主提供。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -572,12 +554,13 @@ wake_task(task_id: TaskId, view: TaskView) -> None
 
 ### 6.2 调度核心
 
-调度核心合并任务调度与 worker 进程管理。worker 进程的拉起、停止、超时 / 退出回收和 `AgentChannel` 建立都在本组件内部；对其他部件只暴露下列接口，不单列进程管理组件。
+调度核心负责任务调度与 worker session 池，不启动、不停止 worker 进程。点名在册 worker session 时直接占用；点名 worker profile 时先用注册表找同 profile 的空闲 session，没有才通过 ACP 客户端向 runtime 宿主请求创建。worker session 丢失时由 ACP 客户端回调 `on_session_closed`；调度核心只处理任务与 session 状态，不管理 runtime 进程。
 
 ```python
 async submit(task: Task, meta: RequestMeta) -> TaskReceipt
 async dispatch(task_id: TaskId, meta: RequestMeta) -> DispatchOutcome
 def on_round_finished(task_id: TaskId, outcome: RoundOutcome) -> None
+def on_session_closed(agent_id: AgentId, session_id: SessionId, reason: str) -> None
 def track_question(ask: PermissionAsk | ElicitationAsk, task_id: TaskId,
                    agent_id: AgentId, session_id: SessionId, trace_id: TraceId) -> None
 def on_permission_timeout(question_id: QuestionId) -> None
@@ -585,7 +568,7 @@ async cancel(task_id: TaskId, reason: str, meta: RequestMeta) -> Ack
 def release_agent(agent_id: AgentId, meta: RequestMeta | None = None) -> None
 ```
 
-`track_question` 由 ACP 客户端在升级权限 / elicitation 时调用，调度核心据此写入 `awaiting_decision` 触发；`on_round_finished` 与 `on_permission_timeout` 是 ACP 客户端回调。调度核心负责按 `lead_triggers` 顺序构造 `LeadNotice` 并调用 ACP 客户端 `notify_lead`；只有用户任务仍为 `open` 时才投递，用户任务结束后未投递的触发不再投递。
+`track_question` 由 ACP 客户端在升级权限 / elicitation 时调用，调度核心据此写入 `awaiting_decision` 触发；`on_round_finished`、`on_session_closed` 与 `on_permission_timeout` 是 ACP 客户端回调。`on_session_closed` 将对应 worker 置为 `offline`；若它仍持有活动任务，任务置 `failed` 并写入 lead 触发。调度核心负责按 `lead_triggers` 顺序构造 `LeadNotice` 并调用 ACP 客户端 `notify_lead`；只有用户任务仍为 `open` 时才投递，用户任务结束后未投递的触发不再投递。调度核心可通过 ACP 客户端读取 runtime 宿主的 worker profile 目录，用于校验 profile 目标与能力覆盖。
 
 ### 6.3 注册表
 
@@ -627,8 +610,9 @@ mark_lead_trigger_delivered(seq: Seq, at: Timestamp, meta: RequestMeta) -> Ack
 ### 6.5 ACP 客户端
 
 ```python
-async ensure_session(agent: AgentDescriptor, channel: AgentChannel,
-                     meta: RequestMeta) -> SessionHandle
+def worker_profiles() -> tuple[WorkerProfile, ...]
+async new_worker_session(agent_id: AgentId, profile: ProfileName,
+                         meta: RequestMeta) -> SessionHandle
 async prompt(session: SessionId, text: str, meta: RequestMeta,
              task_id: TaskId | None = None, timeout_s: int | None = None) -> PromptTicket
 async cancel(session: SessionId, reason: str, meta: RequestMeta) -> Ack
@@ -640,9 +624,10 @@ async notify_lead(notice: LeadNotice, meta: RequestMeta) -> LeadDelivery
 # 反向回调
 def on_permission(session: SessionId, ask: PermissionAsk) -> PermissionDecision | None
 def on_round_finished(task_id: TaskId, outcome: RoundOutcome) -> None
+def on_session_closed(agent_id: AgentId, session_id: SessionId, reason: str) -> None
 ```
 
-`ensure_session` / `prompt` / `cancel` / `close` 只用于 worker 会话。外部 lead session 由宿主提供已有 ACP 入口和 `SessionHandle`，`notify_lead` 只对那个已有 session 发 `session/prompt`，不调用 `session/new` / `session/close`；用户界面与 lead 的权限由宿主负责。`notify_lead` 返回 `delivered` / `conflict` / `unavailable`，`conflict` / `unavailable` 时调度核心保留触发。`session/update` 与 elicitation 按 ACP 接收；本期不做进度查询或持久化，也不提供 `on_update` 回调。
+`worker_profiles()` 读取 runtime 宿主预定义的只读 worker profile 目录；`new_worker_session` 通过宿主的多会话 ACP 入口按 profile 请求创建 worker session，并携带 hub 分配的 `agent_id`。`prompt` / `cancel` / `close` 只用于 worker session；`close` 关闭 worker session，不停止 runtime 进程，也不关闭 lead session。外部 lead session 由宿主提供已有 ACP 入口和 `SessionHandle`，`notify_lead` 只对那个已有 session 发 `session/prompt`，不调用 `session/new` / `session/close`；用户界面与 lead 的权限由宿主负责。`notify_lead` 返回 `delivered` / `conflict` / `unavailable`，`conflict` / `unavailable` 时调度核心保留触发。`session/update` 与 elicitation 按 ACP 接收；本期不做进度查询或持久化，也不提供 `on_update` 回调。`on_session_closed` 在 runtime 宿主报告 worker session 关闭或丢失时通知调度核心。
 
 ### 6.6 审计日志
 
@@ -667,10 +652,10 @@ def main(argv: list[str]) -> int
 
 配置与启动：
 
-- `configs/agents.toml` 给出 worker 模板、权限与可接受的 lead 身份。lead 条目必须 `role = "lead"`、`spawn = false`，只用于 MCP 身份校验；worker 模板必须 `role = "worker"`、`spawn = true`。`capabilities` 每模板至多 16 个。校验失败直接报错退出。
-- 宿主提供已有 lead session 的 ACP 入口与 `SessionHandle`，装配时交给 ACP 客户端；hub 不启动 lead、不调用 `session/new` lead、不接管用户界面。lead session 的 MCP 配置由它自己的宿主注入，使用同一个 `alpaca_agent_hub mcp --stdio` shim。
-- MCP 传输只开本机 Unix socket `state/run/mcp.sock`（目录 0700、socket 0600），不开 TCP 端口。lead session 以自己的 MCP 连接接入；worker 的 shim 由 `session/new` 注入。连接先发 `hub/hello`（`agent_id` + `role`），lead 必须匹配配置，worker 必须在注册表中。
-- 启动顺序：审计 → 任务账本 → 注册表 → ACP 客户端 → 调度核心 → MCP 工具面；关闭反向。worker 进程由调度核心在 dispatch 时按需拉起，重试与回收在调度核心内部，不另注册进程退出回调。装配层把 MCP 的 `wake_task` 与 ACP 的 `on_round_finished` / `on_permission_timeout` / `track_question` 接到对应部件。
+- hub 配置给出可接受的 lead 身份、权限规则、runtime host ACP 入口与 hub 自身设置；worker profile 由 runtime 宿主预定义，hub 只读取和传递，不在 hub 配置中保存 `command` / `args` / `cwd` / `env` 或 worker 启动模板。校验失败直接报错退出。
+- 宿主提供已有 lead session 的 ACP 入口与 `SessionHandle`，以及 worker profile 目录，装配时交给 ACP 客户端；hub 不启动 lead、不调用 `session/new` 创建 lead session、不接管用户界面。lead session 的 MCP 配置由它自己的宿主注入，使用同一个 `alpaca_agent_hub mcp --stdio` shim。
+- MCP 传输只开本机 Unix socket `state/run/mcp.sock`（目录 0700、socket 0600），不开 TCP 端口。lead session 以自己的 MCP 连接接入；worker session 的 shim 由 runtime 宿主在 `session/new` 时注入。连接先发 `hub/hello`（`agent_id` + `role`），lead 必须匹配配置，worker 必须在注册表中。
+- 启动顺序：审计 → 任务账本 → 注册表 → ACP 客户端（连接 runtime 宿主多会话入口、读取 worker profile 目录）→ 调度核心 → MCP 工具面；关闭反向。worker session 由调度核心在 dispatch 时通过 ACP 客户端按 profile 请求 runtime 宿主创建或复用，hub 不启动、不回收 worker 进程。装配层把 MCP 的 `wake_task` 与 ACP 的 `on_round_finished` / `on_permission_timeout` / `track_question` / `on_session_closed` 接到对应部件。
 - CLI 保留 `run`（启动前台 hub）与 `mcp --stdio`（Agent 接入桥）。lead session 不由 hub 启动，本期不提供用户入口或额外的查询命令。
 
 ## 7. 接口总表
@@ -678,21 +663,22 @@ def main(argv: list[str]) -> int
 | 从 | 到 | 通道 | 接口（请求 → 响应） | 同步性 |
 | --- | --- | --- | --- | --- |
 | lead session | MCP 工具面 | `mcp --stdio` shim → Unix socket | `agent.list` / `user_task.open` / `task.assign` / `task.status` / `task.list` / `task.wait` / `task.cancel` / `user_task.finish` / `ask.pending` / `ask.answer` | 同步（`task.wait` 长轮询） |
-| worker | MCP 工具面 | `mcp --stdio` shim → Unix socket | `agent.list` / `task.status` / `task.complete` | 同步 |
-| lead session / worker | MCP 传输层 | stdio shim → Unix socket | `hub/hello`（`agent_id` + `role`）→ 绑定身份，随后 `initialize` / `tools/*` | 同步 |
+| worker session | MCP 工具面 | `mcp --stdio` shim → Unix socket | `agent.list` / `task.status` / `task.complete` | 同步 |
+| lead session / worker session | MCP 传输层 | stdio shim → Unix socket | `hub/hello`（`agent_id` + `role`）→ 绑定身份，随后 `initialize` / `tools/*` | 同步 |
 | MCP 工具面 | 注册表 | 函数调用 | `page(AgentQuery) → AgentPage` | 同步 |
 | MCP 工具面 | 任务账本 | 函数调用 | `open_user_task` / `finish_user_task` / `user_task` / `create_task` / `task` / `events` / `result` / `attach_result` / `page` | 同步 |
 | MCP 工具面 | 调度核心 | 函数调用 | `submit(Task, meta) → TaskReceipt` / `cancel` / `release_agent` | 异步 / 通知 |
-| MCP 工具面 | ACP 客户端 | 函数调用 | `pending(TaskId?) → PendingPage` / `resolve(DecisionAnswer) → Ack` | 同步 / 异步 |
+| MCP 工具面 | ACP 客户端 | 函数调用 | `worker_profiles() → tuple[WorkerProfile, ...]` / `pending(TaskId?) → PendingPage` / `resolve(DecisionAnswer) → Ack` | 同步 / 异步 |
 | 调度核心 | 注册表 | 函数调用 | `get(AgentId) → AgentDescriptor?` / `page(AgentQuery) → AgentPage` / `occupy` / `release` | 同步 |
 | 调度核心 | 任务账本 | 函数调用 | `task` / `events` / `transition` / `result` / `append_lead_trigger` / `pending_lead_triggers` / `mark_lead_trigger_delivered` / `user_task` | 同步 |
-| 调度核心 | ACP 客户端 | 函数调用 | `ensure_session` / `prompt` / `cancel` / `close` / `notify_lead(LeadNotice) → LeadDelivery` | 异步（开轮次即返回）/ 提交即返回 |
+| 调度核心 | ACP 客户端 | 函数调用 | `worker_profiles()` / `new_worker_session` / `prompt` / `cancel` / `close` / `notify_lead(LeadNotice) → LeadDelivery` | 异步（开轮次即返回）/ 提交即返回 |
 | 调度核心 | MCP 工具面 | 回调 | `wake_task(TaskId, TaskView)` | 通知 |
-| ACP 客户端 | worker | ACP | `session/prompt(text) → PromptTicket`；结果走 `on_round_finished` | 轮次级异步 |
-| ACP 客户端 | lead session 宿主 | ACP | 已有 lead session `session/prompt(LeadNotice) → LeadDelivery` | 提交即返回 |
-| ACP 客户端 | 调度核心 | 回调 | `on_round_finished` / `on_permission_timeout` / `track_question` | 通知 |
-| worker | ACP 客户端 | ACP 通知 / 请求 | `session/update`、`request_permission`、`elicitation` | 流式 |
-| 装配层 | 全部部件 | 进程内调用 | `build` / `start` / `stop`；注册回调与网关，注入宿主提供的 lead session ACP 入口 | 启动 / 关闭 |
+| ACP 客户端 | runtime 宿主（worker session） | ACP | `session/new(profile)` / `session/prompt(text) → PromptTicket` / `session/cancel` / `session/close`；结果走 `on_round_finished` | 轮次级异步 |
+| ACP 客户端 | runtime 宿主（lead session） | ACP | 已有 lead session `session/prompt(LeadNotice) → LeadDelivery` | 提交即返回 |
+| ACP 客户端 | runtime 宿主（profile 目录） | ACP / 宿主适配器 | `worker_profiles() → tuple[WorkerProfile, ...]` | 同步读取 |
+| ACP 客户端 | 调度核心 | 回调 | `on_round_finished` / `on_session_closed` / `on_permission_timeout` / `track_question` | 通知 |
+| worker session | ACP 客户端 | ACP 通知 / 请求 | `session/update`、`request_permission`、`elicitation` | 流式 |
+| 装配层 | 全部部件 | 进程内调用 | `build` / `start` / `stop`；注册回调与网关，注入宿主提供的 lead session ACP 入口与 worker profile 目录 | 启动 / 关闭 |
 | 所有部件 | 审计日志 | 函数调用 | `emit(AuditRecord)` | 入队即返回 |
 
 ## 8. 错误码语义
@@ -702,7 +688,7 @@ def main(argv: list[str]) -> int
 | `invalid_argument` | 参数缺失、字段超长、`deadline` 已过、`outcome` 非法 | 修参数重试，不重试同参数 |
 | `not_found` | `user_task_id` / `task_id` / `agent_id` / `question_id` 不存在，或任务不属于该 worker | 用 `task.list` / `agent.list` / `ask.pending` 刷新后再试 |
 | `conflict` | worker 忙、任务已终态、用户任务仍有活动子任务、问题已答、同一幂等键的参数不同 | 换目标 / 先处理活动子任务 / 不重复回答 |
-| `unavailable` | worker 进程不在、会话失效、lead session ACP 入口不可用、hub 正在关闭 | 退避重试；lead 可改派或等宿主恢复 |
+| `unavailable` | runtime 宿主 ACP 入口不可用、worker session 不可用、lead session ACP 入口不可用、hub 正在关闭 | 退避重试；lead 可改派或等宿主恢复 |
 | `timeout` | 轮次超时；`task.wait` 到点不是错误，由 `TaskWaitResult.timed_out` 表示 | 需要超时错误的上层带 `trace_id` 记录；task.wait 按 timed_out 继续 |
 | `denied` | 调用方角色不允许，或权限被规则 / 决策拒绝 | 换方案，不重复请求同一命令 |
 | `internal` | 未预期异常 | 带 `trace_id` 报给 lead，写审计 |
@@ -722,7 +708,6 @@ def main(argv: list[str]) -> int
 | `ElicitationAsk.schema` | 8 KiB | `invalid_argument` |
 | `TaskFilter.limit` | 1..200 | 夹到边界 |
 | `task.wait.timeout_s` | 1..60 | 夹到边界；只读调用不记录事件 |
-| `AgentTemplate.capabilities` | 16 个标签、每个 32 B | 启动时报错，不进入运行期 |
 | 审计单行 | 8 KiB | 参数超限只留哈希与键名 |
 
 `LeadNotice.request` 直接来自 `UserTask.request`，不截断；`LeadNotice.result` 沿用 `TaskResult` 的字段上限。本期不提供进度、事件、看板或 worker 间消息的配额。
@@ -734,9 +719,9 @@ def main(argv: list[str]) -> int
 ```mermaid
 flowchart LR
     U["用户"]
-    H["lead session 宿主"]
+    H["runtime 宿主"]
     L["lead session"]
-    W["worker"]
+    W["worker session"]
 
     subgraph HUB["hub 进程"]
         MCP["MCP 工具面"]
@@ -752,18 +737,21 @@ flowchart LR
 
     U -->|"对话"| L
     L -->|"回复"| U
+    H -->|"承载"| L
+    H -->|"承载 / 创建"| W
     L -->|"工具调用（见 mcp.md）"| MCP
     MCP -->|"page(AgentQuery)→AgentPage"| REG
     MCP -->|"open_user_task / create_task / finish_user_task / page / result"| LEDGER
     MCP -->|"submit(Task,meta)→TaskReceipt / cancel / release_agent"| CORE
-    MCP -->|"pending(TaskId?)→PendingPage / resolve(DecisionAnswer)→Ack"| ACPC
+    MCP -->|"worker_profiles()→tuple[WorkerProfile, ...] / pending(TaskId?)→PendingPage / resolve(DecisionAnswer)→Ack"| ACPC
     CORE -->|"get / page / occupy / release"| REG
     CORE -->|"task / transition / append_lead_trigger / mark_lead_trigger_delivered"| LEDGER
-    CORE -->|"ensure_session / prompt / cancel / close / notify_lead(LeadNotice)→LeadDelivery"| ACPC
+    CORE -->|"worker_profiles() / new_worker_session / prompt / cancel / close / notify_lead(LeadNotice)→LeadDelivery"| ACPC
     CORE -->|"wake_task(TaskId,TaskView)"| MCP
-    ACPC -->|"session/prompt（LeadNotice）"| H
-    H -->|"写入 session 并启动一轮"| L
-    ACPC -->|"session/prompt(text)"| W
+    ACPC <-->|"session/new(profile) / session/prompt / session/cancel / session/close"| H
+    H -.->|"worker profile 目录（只读）"| ACPC
+    H -->|"注入已有 lead session 并启动一轮"| L
+    ACPC -->|"on_round_finished / on_session_closed / on_permission_timeout / track_question"| CORE
     W -->|"task.complete(TaskResult)"| MCP
     W -->|"session/update / request_permission / elicitation"| ACPC
     MCP -->|"emit(AuditRecord)"| AUD
@@ -784,14 +772,14 @@ flowchart LR
 sequenceDiagram
     autonumber
     participant U as 用户
+    participant H as runtime 宿主
     participant L as lead session
     participant M as MCP 工具面
     participant K as 任务账本
     participant S as 调度核心
     participant R as 注册表
     participant A as ACP 客户端
-    participant H as lead session 宿主
-    participant W as worker
+    participant W as worker session
 
     U->>L: 完整用户任务原文
     L->>M: user_task.open(request)
@@ -802,18 +790,23 @@ sequenceDiagram
     M->>S: submit(task, meta) -> TaskReceipt
     M-->>L: TaskReceipt(task_id, queued)
     S->>K: task(task_id) / events(task_id)
-    S->>R: get(worker) -> AgentDescriptor
-    alt 在册且空闲
+    S->>R: get(worker) / page(AgentQuery(profile, state=idle)) -> AgentPage
+    alt 点名在册 worker session
         S->>R: occupy(agent_id, task_id, meta) -> true
-        S->>A: ensure_session(agent, channel, meta) -> SessionHandle
-    else 点名模板
-        Note over S,R: 调度核心内部拉起 worker、登记并取得 AgentChannel
+    else 点名 profile 且有空闲 session
         S->>R: occupy(agent_id, task_id, meta) -> true
-        S->>A: ensure_session(agent, channel, meta) -> SessionHandle
+    else 点名 profile 且无空闲 session
+        S->>A: new_worker_session(agent_id, profile, meta) -> SessionHandle
+        A->>H: session/new(profile, mcpServers=hub shim)
+        H->>W: 创建 worker session
+        H-->>A: SessionHandle(session_id, agent_id, capabilities)
+        A-->>S: SessionHandle
+        S->>R: register(AgentDescriptor, meta) / occupy(agent_id, task_id, meta)
     end
     S->>A: prompt(session, brief, meta, task_id, timeout_s) -> PromptTicket
     S->>K: transition(task_id, running, cause, at, meta, assignee) -> TaskEvent
-    A->>W: session/prompt(text)
+    A->>H: session/prompt(text)
+    H->>W: 执行子任务
     W->>M: task.complete(TaskResult) -> Ack
     M->>K: attach_result(result, meta, at) -> TaskEvent
     M->>S: release_agent(agent_id, meta)
@@ -832,27 +825,29 @@ sequenceDiagram
     M-->>L: TaskWaitResult（若有等待者）
 ```
 
-`user_task.open` 只登记，不生成 lead 触发。用户任务完成由 lead 再调用 `user_task.finish`；进程退出、超时或 cancelled 触发走同一 `LeadTrigger` / `LeadNotice` / `notify_lead` 链路，不另开通知机制。
+`user_task.open` 只登记，不生成 lead 触发。用户任务完成由 lead 再调用 `user_task.finish`；worker session 丢失、超时或 cancelled 触发走同一 `LeadTrigger` / `LeadNotice` / `notify_lead` 链路，不另开通知机制。
 
 ### 10.3 权限与人工决策：待决策如何触发 lead
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as worker
+    participant W as worker session
+    participant H as runtime 宿主
     participant A as ACP 客户端
     participant S as 调度核心
     participant K as 任务账本
     participant M as MCP 工具面
     participant L as lead session
     participant U as 用户
-    participant H as lead session 宿主
     participant AUD as 审计日志
 
-    W->>A: request_permission(tool, command, paths, options)
+    W->>H: request_permission(tool, command, paths, options)
+    H->>A: request_permission(tool, command, paths, options)
     A->>A: 规则判定：规则放行 / 硬性拒绝 / lead 自治
     alt 规则命中
-        A-->>W: PermissionDecision
+        A-->>H: PermissionDecision
+        H-->>W: PermissionDecision
         A->>AUD: emit(AuditRecord)
     else 升级
         A->>S: track_question(ask, task_id, agent_id, session_id, trace_id) -> None
@@ -871,7 +866,8 @@ sequenceDiagram
         end
         L->>M: ask.answer(DecisionAnswer)
         M->>A: resolve(question_id, decision, text, source, meta) -> Ack
-        A-->>W: PermissionDecision
+        A-->>H: PermissionDecision
+        H-->>W: PermissionDecision
         A->>AUD: emit(AuditRecord)
     end
 ```
@@ -880,15 +876,15 @@ sequenceDiagram
 
 | structure.md 部件 | 本文接口 | 数据结构 |
 | --- | --- | --- |
-| 外部 lead session / lead session 宿主 | 6.1、6.5、6.7 | UserTask / UserTaskReceipt / SessionHandle / LeadNotice / LeadDelivery |
+| 外部 runtime 宿主 / lead session | 6.1、6.5、6.7 | WorkerProfile / UserTask / UserTaskReceipt / SessionHandle / LeadNotice / LeadDelivery |
 | MCP 工具面 | 6.1、7 | AgentPage / UserTaskReceipt / TaskReceipt / TaskView / TaskWaitResult / PendingPage |
-| 调度核心 | 6.2 | DispatchOutcome / RoundOutcome / AgentChannel / LeadTrigger（生成）/ LeadNotice（组装） |
-| 注册表 | 6.3 | AgentTemplate / AgentDescriptor / AgentQuery / AgentPage |
-| ACP 客户端 | 6.5 | SessionHandle / AgentChannel / PromptTicket / PermissionAsk / ElicitationAsk / LeadNotice / LeadDelivery |
+| 调度核心 | 6.2 | DispatchOutcome / RoundOutcome / LeadTrigger（生成）/ LeadNotice（组装） |
+| 注册表 | 6.3 | AgentDescriptor / AgentQuery / AgentPage |
+| ACP 客户端 | 6.5 | SessionHandle / WorkerProfile / PromptTicket / PermissionAsk / ElicitationAsk / LeadNotice / LeadDelivery |
 | 任务账本 | 6.4 | UserTask / TaskSpec / Task / TaskEvent / TaskResult / TaskFilter / LeadTrigger |
 | 审计日志 | 6.6 | AuditRecord |
-| 装配与 CLI | 6.7 | 配置对象 / AgentChannel（只读透传）/ 宿主提供的 lead session 入口 |
-| worker | 6.1、6.5 | TaskResult / AgentChannel / PermissionAsk / ElicitationAsk |
+| 装配与 CLI | 6.7 | 配置对象 / 宿主提供的 lead session 入口与 worker profile 目录 |
+| worker session | 6.1、6.5 | TaskResult / PermissionAsk / ElicitationAsk |
 
 ## 12. 留给 low design 的问题
 
@@ -897,12 +893,13 @@ sequenceDiagram
 仍未决、留给 low design 或后续迭代：
 
 - 各数据类的序列化 / 反序列化放在哪一层：`domain/serde.py` 还是各包内部？
-- 宿主如何把已有 lead session 暴露为 ACP 入口：会话号如何配置、连接如何建立、用户轮次与注入轮次如何排队，以及是否需要 `session/load` / `session/resume`。
+- runtime 宿主如何把已有 lead session 与 worker session 暴露为多会话 ACP 入口：会话号如何配置、连接如何建立、用户轮次与注入轮次如何排队，以及是否需要 `session/load` / `session/resume`。
+- runtime 宿主如何只读暴露 worker profile 目录，以及 `session/new` 的 profile 参数形态；hub 的 `agent_id` 分配、同 profile 空闲 session 复用、关闭与跨重启边界如何实现。
 - ACP v2 的异步 `prompt` 取结果方式与超时归属；当前锁 v1 + 回调。
 - elicitation 的线缆字段名与 `requestedSchema` 形状随 ACP SDK 版本不同，实现时按 SDK 核对。
-- `session/load` / `session/resume` 只在能力声明支持时使用，默认新建 worker 会话。
+- `session/load` / `session/resume` 只在能力声明支持时使用，默认向 runtime 宿主请求新建 worker session。
 - MCP `tools/list` 的 schema 生成、stdio shim 的背压、断线重连与多连接上限。
-- worker 进程拉起 / 停止、重试与退避在调度核心内部的具体实现；原 `process_manager` 设计需并入调度核心。
+- worker session 创建 / 复用、关闭、丢失处理与同 profile 池化的具体实现；hub 不管理 runtime 进程；独立 ACP 子进程 worker 模式见 [proposal.md](proposal.md)。
 - 用户任务原文不截断时，传输与 SQLite 层的错误如何映射为 `invalid_argument` / `unavailable`，不能静默裁剪。
 - 审计日志的只读查看方式（直接读 JSON Lines 还是后续 CLI）、过滤、校验与保留期；这些不影响本期运行。
 - 旧组件设计文档（`mcp_tool_surface`、`scheduler`、`registry`、`acp_client`、`task_ledger`、`audit_log`、`assembly`）与新组件的对齐顺序；`event_entry`、`dashboard_export` 已不在本期。
