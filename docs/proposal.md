@@ -1,13 +1,14 @@
 # proposal：暂缓与后续提案
 
 > 用途：收纳按奥卡姆剃刀从 [structure.md](structure.md) 移出的能力。本期结构不依赖这里的任何一项；恢复其中一项时，先改 [structure.md](structure.md)，再同步对应的 `docs/design/` 文档。
-> 这里不重复本期必需内容：审计日志、任务账本、注册表、调度核心、lead 接入与 MCP 传输仍在 structure.md。
+> 这里不重复本期必需内容：审计日志、任务账本、注册表、调度核心、lead 通知、lead 接入与 MCP 传输仍在 structure.md。
+> worker 之间的通信已整体移出本项目，后续由独立的信息模块处理；本项目只保留 hub → lead 的轻量通知。
 
 ## 1. 外部事件输入
 
 - **包含**：事件入口（本机 Unix socket、`alpaca_agent_hub event` 命令行、定时器、文件监视）、归一化与去重、`event.inbox` / `event.list` 长轮询与过滤、`external_events` 与 `agent_event_cursors`、事件归档与清理、审计中的 `event` 层。
 - **为什么先不做**：本期闭环只需要 lead 派活和 worker 交结果；事件入口要新增输入源、游标、归档和投递规则，不影响这条闭环，却增加一整块运行期接口。
-- **当前替代**：外部世界有变化时，由用户或 lead 把它转成一次 `task.assign`；worker 之间的协作走点对点消息。
+- **当前替代**：外部世界有变化时，由用户或 lead 把它转成一次 `task.assign`；worker 之间的协作由其他信息模块负责。
 - **以后从哪里接**：[event_entry.md](design/event_entry.md)、[task_ledger.md](design/task_ledger.md) 的事件部分、[mcp_tool_surface.md](design/mcp_tool_surface.md) 的 `event.*`。
 
 ## 2. 任务进度
@@ -52,8 +53,8 @@
 ## 7. AI 聊天室与群聊
 
 - **包含**：房间、群聊、广播、@ 待办与超时提醒、历史消息拼装上下文、`room.*` 工具。
-- **为什么先不做**：本期只保证「两个 Agent 能就一个任务互相问一句」的点对点消息，不承担多 Agent 房间的调度与上下文预算。
-- **当前替代**：跨任务沟通通过 `task.assign` 交给调度核心；任务内沟通用 `peer.*`。
+- **为什么先不做**：worker 之间的通信已移出本项目，后续由其他信息模块承担；本项目不承担多 Agent 房间的调度与上下文预算。
+- **当前替代**：跨任务沟通通过 `task.assign` 交给调度核心；worker 间沟通由其他信息模块负责。
 - **以后从哪里接**：单独设计，不沿用旧的 room 模型。
 
 ## 8. 建议推进顺序
