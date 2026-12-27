@@ -282,7 +282,7 @@ domain + errors
 - MCP `tools/list` 的 schema 生成、stdio shim 的背压、断线重连与多连接上限。
 - 审计写盘失败时的显式报错 / 降级接口，以及审计的只读查询方式（直接读 JSON Lines 还是后续 CLI）、轮转、保留期与完整性校验。
 - 用户任务原文不截断时，传输与 SQLite 层的错误如何映射为 `invalid_argument` / `unavailable`，禁止静默裁剪。
-- 仓库现有代码骨架、配置示例、README、Makefile 与 pyproject 中尚未完全同步到本期模型的部分（包括脚本名与 Python 版本声明），实现顺序与文档同步由后续任务安排。
+- 仓库现有代码骨架、配置示例与 README 中尚未完全同步到本期模型的部分，实现顺序与文档同步由后续任务安排。
 
 ## 工程约定
 

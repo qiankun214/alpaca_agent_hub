@@ -1,7 +1,7 @@
 # 数据结构设计：用户任务、任务账本与注册表
 
 > 范围：任务账本（含用户任务与 lead 触发）与注册表的**持久化数据结构**，只列当前方案需要的 SQLite 表、字段、索引与约束。运行期临时对象（事务句柄、查询游标、在途注入等）不在这里展开，由实现按组件设计自行组织。
-> 上游依据：[structure.md](structure.md)、[top_design.md](top_design.md)、[任务账本设计](design/task_ledger.md)、[注册表设计](design/registry.md)。本文按「奥卡姆剃刀」收敛：能直接查已有表的，不另建表；能从配置装载的，不落库；能从其他字段派生的，不再存一份。与上游旧口径的差异集中在第 6 节。
+> 上游依据：[structure.md](structure.md)、[top_design.md](top_design.md)、[任务账本设计](design/task_ledger.md)、[注册表设计](design/registry.md)。本文按「奥卡姆剃刀」收敛：能直接查已有表的，不另建表；能从配置装载的，不落库；能从其他字段派生的，不再存一份。与上游旧口径的差异与同步状态见第 6 节。
 
 ## 1. 设计约束
 
@@ -231,14 +231,14 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 
 `agents` 表只保留当前运行态快照：hub 启动时上一轮的行被置为 `offline`，因此打开查看器看到 `offline` 或旧行时，应结合 `updated_at` 与 hub 是否在运行判断新鲜度；worker 的在线 / 忙闲不以文件是否存在或 runtime 是否存活直接推断。worker 状态的历史看审计日志，不在本表。
 
-## 6. 与上游文档的差异与待同步项
+## 6. 与上游文档的差异与同步状态
 
-本文按新要求先把数据结构收敛；下面几项需要随后同步到组件设计文档，否则会出现两份口径：
+本文是任务账本、注册表、用户任务与 lead 触发的持久化权威。此前与上游文档的口径差异已在 2026-12-27 同步到组件设计文档：
 
-1. **注册表落 SQLite**：[registry.md](design/registry.md) 5.1 / 13.1 的「只在内存、不持久化」改为本文的 `agents` 表；依赖表、时序图中的 `agents` 资源从字典改为 SQLite 表，并补上 hub 启动复位与数据库错误时的处理。
-2. **去掉注册表的冗余结构，改用宿主 session**：不再有 `task_owners` 表、`TaskOwnerRecord`、内部 `AgentRecord`、`last_reason` 与持久化 `templates` 表；`AgentDescriptor` 增加 `profile` / `session_id` / `updated_at`，不再有 `pid` / `started_at`。`agent.list` 的 worker profile 由 runtime 宿主提供，hub 只读取与传递，不落库。
-3. **任务账本精简与通信边界**：[task_ledger.md](design/task_ledger.md) 的 `task_results` 合入 `tasks` 的 `result_*` 列；`seq_counter` 与全局序号改为各追加表自增；`tasks.refs` 删除；`Seq` 因此只表示表内序号，不能再跨表比较。`progress_events`、`external_events`、`agent_event_cursors`、`task.progress`、`event.*` 与事件入口按第 1.1 节本期不建或不接。worker 间通信整体移出本项目，相关工具与消息表不再存在。
-4. **用户任务、外部 lead session 与同一 runtime 的 worker session**：新增 `user_tasks`、`tasks.user_task_id` 与 `lead_triggers`；lead session 仍在 hub 外并作为用户界面，hub 不托管它、不提供用户入口。worker session 也在 runtime 宿主中，由 hub 按 worker profile 请求宿主创建或复用；hub 不启动 worker 进程，也不持有 `command` / `args` / `cwd` / `env`。用户任务由 lead 调用 `user_task.open` 登记，完成由 `user_task.finish` 标记；worker 子任务终态和待决策写入 `lead_triggers`，由 hub 的 ACP 客户端对宿主提供的已有 lead session 发 `session/prompt` 写入并触发下一轮。`task.assign` 增加 `user_task_id`，`task.list` 增加 `user_task_id` 过滤；[top_design.md](top_design.md)、[mcp_tool_surface.md](design/mcp_tool_surface.md)、[acp_client.md](design/acp_client.md)、[assembly.md](design/assembly.md) 与 runtime 宿主 ACP 入口适配待同步。
-5. **worker 状态查看**：`agents` 表可供外部只读 SQLite 客户端访问；专用看板与导出已移入 [proposal.md](proposal.md)，现有 [dashboard_export.md](design/dashboard_export.md) 待同步。
-6. **调度核心去进程化**：worker 现在是 runtime 宿主的 session，hub 不启动、不回收 worker 进程；进程管理及独立 ACP 子进程 worker 模式一并移入 [proposal.md](proposal.md)。[scheduler.md](design/scheduler.md) 与 [process_manager.md](design/process_manager.md) 待按新模型同步。
-7. **待你确认的取舍**：`agents` 的旧行是否跨 hub 重启保留为 `offline`（当前保留并清空占用）；每表独立 `seq` 是否接受（当前不再维护全局序列）；worker profile 目录的只读接口与宿主 `session/new` 的 profile 参数形态留到 low design。
+1. **注册表落 SQLite**：[registry.md](design/registry.md) 已按本文的 `agents` 表改写，启动复位、共享数据库与数据库错误处理均已同步。
+2. **去掉注册表的冗余结构，改用宿主 session**：`task_owners`、`TaskOwnerRecord`、内部 `AgentRecord`、`last_reason` 与持久化 `templates` 表均已移除；`AgentDescriptor` 增加 `profile` / `session_id` / `updated_at`，不再有 `pid` / `started_at`；worker profile 由 runtime 宿主提供，hub 只读取与传递，不落库。
+3. **任务账本精简与通信边界**：[task_ledger.md](design/task_ledger.md) 的 `task_results` 已合入 `tasks` 的 `result_*` 列；`seq_counter` 与全局序号改为各追加表自增；`tasks.refs` 删除；`Seq` 只表示表内序号。`progress_events`、`external_events`、`agent_event_cursors`、`task.progress`、`event.*` 与事件入口属于 [proposal.md](proposal.md) 的非本期提案。worker 间通信整体移出本项目。
+4. **用户任务、外部 lead session 与同一 runtime 的 worker session**：新增 `user_tasks`、`tasks.user_task_id` 与 `lead_triggers` 已同步到 [top_design.md](top_design.md)、[mcp.md](mcp.md)、[mcp_tool_surface.md](design/mcp_tool_surface.md)、[acp_client.md](design/acp_client.md) 与 [assembly.md](design/assembly.md)；lead session 仍在 hub 外并作为用户界面。
+5. **worker 状态查看**：专用看板与导出已作为非本期提案写入 [dashboard_export.md](design/dashboard_export.md)，当前替代是只读 `agents` 表与审计 JSON Lines。
+6. **调度核心去进程化**：[scheduler.md](design/scheduler.md) 已按 worker 是 runtime 宿主 session 改写；独立 ACP 子进程 worker 为非本期提案，见 [process_manager.md](design/process_manager.md)。
+7. **仍留 low design 的问题**：worker profile 目录的只读接口与宿主 `session/new` 的 profile 参数形态留到 low design（见 [top_design.md](top_design.md) 第 12 节）；`agents` 旧行跨 hub 重启保留为 `offline` 与各追加表独立 `seq` 已按本文 D5、D6 定稿。

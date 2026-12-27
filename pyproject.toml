@@ -1,9 +1,9 @@
 [project]
 name = "alpaca_agent_hub"
 version = "0.1.0"
-description = "多 Agent 编排中枢：用 ACP 驱动 Agent 进程，用 MCP 向 Agent 暴露协作工具"
+description = "多 Agent 编排中枢：连接外部 runtime 宿主的多会话 ACP，用 MCP 提供任务与人工决策工具"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
   "agent-client-protocol>=1.1,<2",
@@ -40,7 +40,7 @@ default = true
 
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+target-version = "py312"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
@@ -58,4 +58,3 @@ asyncio_mode = "auto"
 markers = [
   "integration: 需要真实 Agent 进程或网络的集成测试",
 ]
-
