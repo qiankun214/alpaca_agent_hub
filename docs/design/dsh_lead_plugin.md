@@ -357,12 +357,6 @@ flowchart TD
 | 握手错误 / 注入不可用 | 5.5、8.3 |
 | `trigger_seq` 去重 | 5.4、5.6 |
 
-### 12.4 与上游文档的差异
-
-- 本设计按新的 worker SDK + lead 插件架构编写；插件只处理 `LeadInjection`，不处理 worker。
-- hub 的 `delivered_at` 以插件 accepted 为准；插件不保证 lead 已处理，且 Claude Code channel 的同类语义更弱（无逐条确认），本插件仍提供显式回执。
-- hub 侧运行时与 lead 注入适配器的规则见 [runtime_adapters.md](runtime_adapters.md)；DSH lead 注入由本文与 [claude_channel_plugin.md](claude_channel_plugin.md) 定义。
-
 ## 13. 未决问题
 
 ### 13.1 已决策

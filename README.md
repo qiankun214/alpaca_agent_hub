@@ -29,7 +29,7 @@ make run       # 启动 hub（按目标设计实现后可用；当前 run 子命
 
 ## 配置
 
-hub 配置给出 hub 自身设置、lead 运行时与逻辑 `lead_id` 绑定、权限规则、worker profile、允许的 workspace 根目录、进程上限 / 回收宽限期等运行参数。worker profile 由 hub 配置定义，含运行时类型、能力、工具、权限，以及 DSH preset / 模型 / 权限或 Claude SDK 选项的映射；hub 不在 SQLite 建 profile 表。密钥只走环境变量或 `.env`，不写进配置文件、任务描述、SQLite 或审计；lead 运行时的凭据由用户自己的运行时管理。仓库里的配置示例仍是早期模板，待按新设计调整。
+hub 配置给出 hub 自身设置、lead 运行时与逻辑 `lead_id` 绑定、权限规则、worker profile、允许的 workspace 根目录等运行参数。worker profile 由 hub 配置定义，含运行时类型、能力、工具、权限，以及 DSH preset / 模型 / 权限或 Claude SDK 选项的映射；hub 不在 SQLite 建 profile 表。密钥只走环境变量或 `.env`，不写进配置文件、任务描述、SQLite 或审计；lead 运行时的凭据由用户自己的运行时管理。仓库里的配置示例仍是早期模板，待按新设计调整。
 
 ## 本机 IPC，不开 TCP 端口（目标设计）
 

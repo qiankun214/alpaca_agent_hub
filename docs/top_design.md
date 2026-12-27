@@ -22,7 +22,7 @@
 | C9 | 每个 worker 子任务归属一个用户任务；用户任务的 `request` 保存完整原文，不摘要、不截断。 |
 | C10 | worker 由 hub 用 DSH / Claude Code 原生 SDK 启动，worker profile 由 hub 配置定义并有唯一运行时类型；每个活跃 worker 一个 runtime 进程。hub 负责启动、恢复与回收 worker runtime，但不创建或托管 lead session。 |
 | C11 | `task.assign` 必须带 `workspace`；hub 校验它位于配置的允许根目录内。任务与 worker 会话都绑定 workspace，同 profile、同 workspace 才能复用 / 恢复，换 workspace 必须新建 worker。 |
-| C12 | 任务完成后，worker 在轮次空闲 / 宽限后结束 runtime 进程但保留会话；取消、超时、权限 / 提问超时、runtime 崩溃也保留可恢复会话。恢复失败时 worker 置 `offline`、任务置 `failed` 并写 lead 触发，不自动新建。 |
+| C12 | 任务完成后，worker 在轮次空闲后结束 runtime 进程但保留会话；取消、超时、权限 / 提问超时、runtime 崩溃也保留可恢复会话。恢复失败时 worker 置 `offline`、任务置 `failed` 并写 lead 触发，不自动新建。 |
 | C13 | 每个 hub 同一时刻只绑定一个 lead（DSH 或 Claude Code，由配置选择）；lead 注入插件只接受对应运行时与逻辑 lead 身份的连接。 |
 
 ## 2. 类型约定
@@ -633,7 +633,7 @@ wake_task(task_id: TaskId, view: TaskView) -> None
 
 ### 6.2 调度核心
 
-调度核心负责任务调度、worker 会话生命周期与休眠恢复。点名在册 worker 时先校验 workspace，再占用 / 恢复；点名 worker profile 时先用注册表找同 profile、同 workspace 的空闲 / 休眠 worker，没有才请求 worker 适配器启动新 runtime；恢复失败按失败路径处理。任务完成后等 worker 轮次空闲或宽限到达，再请求适配器结束进程并标记休眠。worker 适配器回调轮次、空闲、丢失与待决策事件；调度核心不直接调用 DSH / Claude SDK，也不拼接运行时配置。
+调度核心负责任务调度、worker 会话生命周期与休眠恢复。点名在册 worker 时先校验 workspace，再占用 / 恢复；点名 worker profile 时先用注册表找同 profile、同 workspace 的空闲 / 休眠 worker，没有才请求 worker 适配器启动新 runtime；恢复失败按失败路径处理。任务完成后等 worker 轮次空闲，再请求适配器结束进程并标记休眠。worker 适配器回调轮次、空闲、丢失与待决策事件；调度核心不直接调用 DSH / Claude SDK，也不拼接运行时配置。
 
 ```python
 async submit(task: Task, meta: RequestMeta) -> TaskReceipt
@@ -648,7 +648,7 @@ async cancel(task_id: TaskId, reason: str, meta: RequestMeta) -> Ack
 def release_agent(agent_id: AgentId, meta: RequestMeta | None = None) -> None
 ```
 
-`track_question` 由 worker 适配器在权限或原生提问升级时调用，调度核心据此写入 `awaiting_decision` 触发；`on_round_finished`、`on_worker_idle`、`on_worker_lost` 与 `on_question_timeout` 是适配器回调。`on_worker_lost` 把会话仍可恢复的 worker 置为 `idle` + `hibernated`，否则 `offline`；若它仍持有活动任务，任务置 `failed` 并写入 lead 触发。`on_worker_idle` 在没有新任务且宽限到达时触发回收（调用 `stop_worker`，成功后 `mark_hibernated`）。`on_question_timeout` 按拒绝处理并请求适配器结束 worker，任务置 `blocked`。调度核心负责按 `lead_triggers` 顺序构造 `LeadNotice` 并调用 lead 注入适配器 `notify_lead`；只有用户任务仍为 `open` 时才投递，用户任务结束后未投递的触发不再投递。调度核心从 hub 配置读取 worker profile，用于校验 profile 目标与能力覆盖。
+`track_question` 由 worker 适配器在权限或原生提问升级时调用，调度核心据此写入 `awaiting_decision` 触发；`on_round_finished`、`on_worker_idle`、`on_worker_lost` 与 `on_question_timeout` 是适配器回调。`on_worker_lost` 把会话仍可恢复的 worker 置为 `idle` + `hibernated`，否则 `offline`；若它仍持有活动任务，任务置 `failed` 并写入 lead 触发。`on_worker_idle` 在没有新任务时触发回收（调用 `stop_worker`，成功后 `mark_hibernated`）。`on_question_timeout` 按拒绝处理并请求适配器结束 worker，任务置 `blocked`。调度核心负责按 `lead_triggers` 顺序构造 `LeadNotice` 并调用 lead 注入适配器 `notify_lead`；只有用户任务仍为 `open` 时才投递，用户任务结束后未投递的触发不再投递。调度核心从 hub 配置读取 worker profile，用于校验 profile 目标与能力覆盖。
 
 ### 6.3 注册表
 
@@ -711,7 +711,7 @@ def on_question_timeout(question_id: QuestionId) -> None
 
 `open_worker` / `resume_worker` 由 DSH worker 适配器与 Claude Code worker 适配器分别实现：DSH 通过 `deepseek-harness-sdk` 为每个 worker 启动一个 runtime 并以 per-launch patch 设置 preset、模型 / 权限与 hub MCP shim；Claude Code 通过 `claude-agent-sdk` 为每个 worker 启动一个子进程，传入按会话的 `mcp_servers`、权限回调、agent 定义与模型选项。两个适配器由装配层注入各自的运行时配置映射，按 `ProfileName` 解析模型、凭据环境变量引用与 SDK 选项；profile 的 `WorkerProfile` 视图只供 `agent.list` 与能力校验。`prompt` 只提交一轮并返回 `PromptTicket`，提交成功不等于轮次完成；`stop_worker` 结束当前 worker 的 runtime 进程，供休眠回收、取消、超时与失败路径调用，会话历史保留；DSH 没有 `cancel` / `close`，因此取消 / 关闭 / 超时都以 `stop_worker` 实现，Claude 适配器可在结束前先调用 SDK 中断。`pending` / `resolve` 与四档规则由两个适配器共享的待决策层提供，`resolve` 把 `DecisionAnswer` 映射为对应运行时的权限或提问答案，`track_question` / `on_question_timeout` 与调度核心对接。`on_round_finished`、`on_worker_idle` 与 `on_worker_lost` 由适配器根据 SDK 回调生成：`on_worker_lost` 报告进程 / 会话丢失及是否仍可恢复；适配器不写任务账本、不选人、不判定任务完成。
 
-低层设计见 [runtime_adapters.md](design/runtime_adapters.md) 与 [process_manager.md](design/process_manager.md)。
+低层设计见 [runtime_adapters.md](design/runtime_adapters.md)。
 
 ### 6.6 lead 注入适配器
 
@@ -752,7 +752,7 @@ def main(argv: list[str]) -> int
 
 配置与启动：
 
-- hub 配置给出 lead 运行时与逻辑 `lead_id`、权限规则、worker profile（含运行时类型、能力、工具、权限、模型 / preset / Claude SDK 选项与凭据环境变量引用）、允许的 workspace 根目录、进程上限 / 回收宽限期等参数。密钥值只来自环境或 `.env`。校验失败直接报错退出。
+- hub 配置给出 lead 运行时与逻辑 `lead_id`、权限规则、worker profile（含运行时类型、能力、工具、权限、模型 / preset / Claude SDK 选项与凭据环境变量引用）、允许的 workspace 根目录等参数。密钥值只来自环境或 `.env`。校验失败直接报错退出。
 - 装配层构造 DSH / Claude worker 适配器并注入 profile 配置映射；构造 lead 注入适配器并启动 `lead.sock` 服务；构造 MCP 工具面并开始监听 `mcp.sock`。hub 不启动 lead、不创建 lead session、不接管用户界面；lead 的 MCP 配置由用户自己注入，使用 `alpaca_agent_hub mcp --stdio` shim；lead 注入插件由用户 runtime 启动并异步连接。
 - MCP 与 lead 插件桥只开本机 Unix socket：`state/run/mcp.sock` 与 `state/run/lead.sock`（目录 0700、socket 0600），不开 TCP 端口。worker session 的 MCP shim 由 worker 适配器在启动 / 恢复 runtime 时注入；连接先发 `hub/hello`（`agent_id` + `role`），lead 必须匹配配置，worker 必须在注册表中。
 - 启动顺序：审计 → 任务账本 → 注册表 → worker 适配器与 lead 注入适配器 → 调度核心 → MCP 工具面与 lead 桥接服务；关闭反向。启动恢复由装配层 / 调度核心执行：把上一运行的活动任务置 `failed` 并写 lead 触发、把有会话的 worker 置 `idle` + `hibernated`、保留未投递触发；不自动 resume worker。worker runtime 在 dispatch 或恢复时由 worker 适配器按需启动 / 恢复。装配层把 MCP 的 `wake_task`、worker 适配器的 `on_round_finished` / `on_worker_idle` / `on_worker_lost` / `track_question` / `on_question_timeout` 与 lead 注入适配器的 `notify_lead` 接到对应部件。
@@ -1013,7 +1013,7 @@ sequenceDiagram
     W-->>WA: SDK 轮次结束、会话空闲
     WA->>S: on_worker_idle(agent_id, idle_at)
     S->>R: get(agent_id) -> AgentDescriptor
-    alt 没有新任务且宽限期到达
+    alt 没有新任务且轮次空闲
         S->>WA: stop_worker(handle, "hibernate", meta) -> Ack
         WA->>W: 结束 runtime 进程并等待会话落盘
         W-->>WA: 进程退出
@@ -1064,12 +1064,12 @@ sequenceDiagram
 
 ## 12. 留给 low design 的问题
 
-本 top design 已与 [structure.md](structure.md) 同步；`docs/design/` 下的组件设计（[runtime_adapters.md](design/runtime_adapters.md)、[process_manager.md](design/process_manager.md)、[DSH lead 插件设计](design/dsh_lead_plugin.md)、[Claude Code channel 插件设计](design/claude_channel_plugin.md) 等）已按本文与新口径同步。本期数据、接口与工具契约分别以 [datatype.md](datatype.md)、本文和 [mcp.md](mcp.md) 为准。
+本 top design 已与 [structure.md](structure.md) 同步；`docs/design/` 下的组件设计（[runtime_adapters.md](design/runtime_adapters.md)、[DSH lead 插件设计](design/dsh_lead_plugin.md)、[Claude Code channel 插件设计](design/claude_channel_plugin.md) 等）已按本文与新口径同步。本期数据、接口与工具契约分别以 [datatype.md](datatype.md)、本文和 [mcp.md](mcp.md) 为准。
 
 仍未决、留给 low design 或后续迭代：
 
 - 各数据类的序列化 / 反序列化放在哪一层：`domain/serde.py` 还是各包内部？
-- 两种 worker 适配器的会话存储布局（DSH home / Claude 配置目录）、模型与凭据环境变量注入、进程上限、回收宽限期、启动 / 恢复 / 结束超时与孤儿进程清理。
+- 两种 worker 适配器的会话存储布局（DSH home / Claude 配置目录）、模型与凭据环境变量注入、启动 / 恢复 / 结束超时；进程治理（进程上限、pid / 孤儿清理、回收宽限与扫描）见 [proposal.md](proposal.md)。
 - worker profile 配置修改后，休眠会话恢复时使用旧配置快照还是最新 profile；DSH preset 定义或运行时版本变化时的兼容处理。
 - DSH `approval/request` 与 `session.event` 中 `tool/call` 的到达顺序、`callId` 缺失、参数截断与多事件并发。
 - lead 插件桥接协议的具体帧格式、`lead/hello` 的认证与重试退避、唯一 lead 连接与插件版本协商。

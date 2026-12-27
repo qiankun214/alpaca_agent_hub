@@ -2,7 +2,7 @@
 
 > 组件级设计：把 [top_design.md](../top_design.md) 6.5 的 worker 运行时适配与 6.6 的 lead 注入适配器，细化到 hub 侧的三个适配器：DSH worker 适配器、Claude Code worker 适配器与 hub 侧 lead 注入适配器。
 > 上游依据：[structure.md](../structure.md) 的「运行时适配面」「lead 注入：两种运行时」「权限与人工确认」；类型与接口见 [top_design.md](../top_design.md) 3–6、5.25–5.26、5.29–5.36、6.5–6.6；工具契约见 [mcp.md](../mcp.md)；持久化见 [datatype.md](../datatype.md)；非本期范围见 [proposal.md](../proposal.md)。
-> 插件侧的 DSH lead 插件与 Claude Code channel 插件契约见 [dsh_lead_plugin.md](dsh_lead_plugin.md) 与 [claude_channel_plugin.md](claude_channel_plugin.md)；worker 进程回收、休眠与恢复的低层进程细节见 [process_manager.md](process_manager.md)。
+> 插件侧的 DSH lead 插件与 Claude Code channel 插件契约见 [dsh_lead_plugin.md](dsh_lead_plugin.md) 与 [claude_channel_plugin.md](claude_channel_plugin.md)；worker runtime 的启动、恢复与结束直接由本文的两个 worker 适配器负责。
 > 本文只写 hub 侧适配器的接口、协议与行为边界，不含 SDK 内部实现与运行时侧插件实现；内部结构只在本组件内有效。
 
 ## 1. 职责与边界
@@ -33,7 +33,6 @@
 - **不处理 lead 的权限、模型、工具与输出**：不转发 lead 权限、不声明 permission relay、不新增回复工具；lead 运行时自身的权限与界面由其自己处理。
 - **不处理通用 elicitation、进度、外部事件与 worker 间通信**：不实现通用信息索取、进度查询、图片输入、看板或 worker 之间的消息。
 - **不持久化运行期状态**：待决策、`allow_always`、live 句柄、轮次记录与 lead 连接都只在内存，随进程结束清空；不新增 SQLite 表、不写 `state/hub.db`。
-- **不管理 worker 进程的低层回收细节**：空闲回收宽限期、进程上限、孤儿进程清理等由调度核心与 [process_manager.md](process_manager.md) 负责；本文只约定适配器接口、会话身份与回调语义。
 
 硬约束：
 
@@ -64,7 +63,7 @@
 - **可选传输与部署**：只在同机同容器使用本地 socket 与子进程，不开 TCP，不做多机、远程、图片输入或跨机令牌。
 - **通用 elicitation 与 Claude Code channel 的权限中继 / 双向回复**：不属于本期；lead 插件不转发 lead 权限。
 - **lead 的创建、恢复与管理**：lead session 由用户已有的 DSH 或 Claude Code 运行时承载，hub 与适配器都不创建、不恢复、不托管；相关能力见 [structure.md](../structure.md) 与 [proposal.md](../proposal.md)。
-- **worker 进程生命周期与故障恢复的低层策略**：启动失败退避、进程上限、空闲回收宽限期、孤儿进程回收、休眠与恢复的进程细节由调度核心与 [process_manager.md](process_manager.md) 负责；本文不重复，也不把进程策略写进适配器接口。
+- **孤儿进程清理与进程级运维**：不属于本期范围，见 [proposal.md](../proposal.md)；本期 worker runtime 由两个适配器在调度核心请求下直接启动 / 恢复 / 结束。
 - **审计运维**：保留期、轮转、完整性校验、只读查询与写盘失败兜底见 [proposal.md](../proposal.md)。
 ## 2. 依赖与调用方向
 
@@ -429,7 +428,7 @@ hub 侧 lead 注入适配器的启动配置；来自 hub 配置，不含密钥�
 
 ## 5. 协议与行为契约
 
-### 5.1 会话身份、启动、恢复与回收
+### 5.1 会话身份、启动、恢复与停止
 
 - **profile 决定运行时配置，不决定身份**：`open_worker` 按 `profile` 在 `WorkerAdapterConfig.profiles` 中查出 `WorkerRuntimeConfig`，由其中的 `runtime` 选适配器；同一个 profile 可对应多个 `agent_id`。适配器不回查注册表，也不为 profile 选择或创建别的 worker。
 - **会话身份**：每个 `agent_id` 在适配器内一个 `LiveWorker`，包含 `session_id`、`runtime`、`profile`、`workspace` 与 SDK 句柄。`SessionHandle` 由成功启动 / 恢复后返回，字段以 top_design 5.31 为准；hub 随后由调度核心登记注册表并占用。
@@ -437,7 +436,7 @@ hub 侧 lead 注入适配器的启动配置；来自 hub 配置，不含密钥�
 - **每个活跃 worker 一个 runtime**：`open_worker` 发现 `agent_id` 已有 live 句柄时返回 `conflict`；`resume_worker` 发现同一 `agent_id` 已绑定同一会话的 live 句柄时返回该句柄，不启动第二个进程；若绑定不同会话或 workspace 则返回 `conflict`。
 - **启动 / 恢复的事件顺序**：先解析 profile 配置与凭据环境变量引用，再启动 / 恢复 SDK runtime，拿到 SDK `session_id` 后记录 `LiveWorker`，最后返回 `SessionHandle`。任一步失败都不留下 live 句柄，由调度核心按失败路径处理。
 - **会话保留**：`stop_worker` 结束 runtime 进程，不清除会话历史；取消、轮次超时、权限 / 提问超时与 runtime 崩溃路径同样保留可恢复会话，不把进程结束当作会话删除。DSH / Claude 的会话存储路径与隔离方式由 SDK / 运行时管理，hub 只保存 `session_id`、`profile`、`runtime`、`workspace` 与休眠标记。恢复沿用同一 `session_id`；恢复失败（会话缺失、损坏、版本不兼容或运行时不可用）由适配器抛 `WorkerAdapterError`，错误码 `unavailable`。
-- **休眠与回收**：适配器不自行等待宽限期；收到 `on_worker_idle` 后由调度核心决定何时调用 `stop_worker`。`stop_worker` 成功返回只表示当前 runtime 进程已结束、会话仍可恢复；`mark_hibernated` 由调度核心在成功后调用。进程的低层回收、休眠 / 恢复策略与孤儿清理见 [process_manager.md](process_manager.md)。
+- **休眠与结束进程**：适配器不自行结束 worker；收到 `on_worker_idle` 后，任务完成且轮次空闲时由调度核心请求 `stop_worker` 结束进程、保留会话。`stop_worker` 成功返回只表示当前 runtime 进程已结束、会话仍可恢复；`mark_hibernated` 由调度核心在成功后调用。
 - **运行时没有自动重启**：进程异常结束时只通过 `on_worker_lost` 报告；适配器不自动重建进程、不自动重放轮次、不自动重新派发任务。是否恢复由 lead 点名、由调度核心调用 `resume_worker`。
 - **hub 重启**：适配器的 live 句柄表、待决策表、`allow_always` 与 lead 连接状态全部丢失；不自动重新连接旧 runtime、不自动 resume worker。上一运行仍在 `running` / `blocked` 的任务由启动恢复置 `failed` 并写 lead 触发，`queued` 任务不自动派发；注册表中保留的休眠 worker 与未投递 lead 触发继续保留，由调度核心在后续按需恢复 / 重试。这些恢复动作由调度核心与账本执行，适配器不自动重派任务；注册表与账本的重启恢复由 [structure.md](../structure.md) 与 [datatype.md](../datatype.md) 规定，不在适配器内执行。
 
@@ -489,7 +488,7 @@ hub 侧 lead 注入适配器的启动配置；来自 hub 配置，不含密钥�
 回调由适配器在 SDK 事件到达时同步调用，字段以 top_design 5.29 与 6.2 / 6.5 为准：
 
 - `on_round_finished(outcome)`：每个轮次恰好一次，带 `round_id` 供调度核心去重；轮次结束不改变任务终态，任务只能由 `task.complete` 置 `done`。
-- `on_worker_idle(agent_id, idle_at)`：SDK 报告 worker 会话空闲时调用；调度核心按宽限期与是否被新任务占用决定是否回收。
+- `on_worker_idle(agent_id, idle_at)`：SDK 报告 worker 会话空闲时调用；调度核心在任务完成且没有新任务占用时请求 `stop_worker` 结束进程并保留会话。
 - `on_worker_lost(agent_id, reason, recoverable)`：runtime 进程异常消失或 SDK 报告会话丢失时调用；`recoverable` 表示是否仍可按 `session_id` 恢复。调用后适配器不再为丢失的那个在飞轮次调用 `on_round_finished`，避免同一任务双路终态；调度核心按 `recoverable` 把 worker 置 `idle` + `hibernated` 或 `offline`，并对活动任务置 `failed`、写 lead 触发。
 - `track_question(ask, task_id, agent_id, session_id, trace_id)`：权限或原生提问升级为待决策时调用；调度核心据此写 `awaiting_decision` 触发。适配器在调用前必须已把记录登记进 `pending_questions`。
 - `on_question_timeout(question_id)`：待决策超时、已按拒绝回应 SDK 后调用；调度核心据此把任务置 `blocked` 并请求适配器结束 runtime。
@@ -505,7 +504,7 @@ hub 侧 lead 注入适配器的启动配置；来自 hub 配置，不含密钥�
 | `prompt` 时该 worker 已有在飞轮次 | 不排队、不覆盖已有轮次 | `WorkerAdapterError(conflict)` | 调度核心不得并发派发；按冲突处理 |
 | 轮次以 SDK 错误结束 | 归一化 `StopReason.ERROR` 与 `ErrorEnvelope` | `on_round_finished(RoundOutcome)` | 调度核心按任务状态与轮次语义处理，不直接判定任务完成 |
 | 运行时进程异常退出或会话丢失 | 丢弃在飞轮次，关闭该 worker 待决策，判断 `recoverable` | `on_worker_lost(agent_id, reason, recoverable)` | 有活动任务则置 `failed` 并写触发；worker 置休眠或 `offline` |
-| `stop_worker` 宽限内进程未退出 | 保留当前句柄与现场，不伪造丢失回调 | `Ack(ok=false, error=unavailable)` | 调度核心按失败路径记录并重试 / 报告；不自动假定会话失踪 |
+| `stop_worker` 等待上限内进程未退出 | 保留当前句柄与现场，不伪造丢失回调 | `Ack(ok=false, error=unavailable)` | 调度核心按失败路径记录并重试 / 报告；不自动假定会话失踪 |
 | `notify_lead` 时没有已绑定的 lead 连接 | 不发 `lead/inject` | `LeadDelivery(status=unavailable, error=unavailable)` | 触发留在 `lead_triggers`，等待插件连接后重试 |
 | 插件返回 `unavailable`（如无 live Agent、写入失败） | 原样携带插件错误码与消息 | `LeadDelivery(status=unavailable, error=...)` | 触发留在队列；accepted 前可重试 |
 | 等待 `LeadDelivery` 超过 `inject_timeout_s` 或连接断开 | 释放在飞位，连接状态按断开清理 | `LeadDelivery(status=unavailable, error=unavailable)` | 触发留在队列；不自动重发已 accepted 的触发 |
@@ -635,7 +634,7 @@ async def prompt(handle: SessionHandle, text: str, meta: RequestMeta,
 async def stop_worker(handle: SessionHandle, reason: str, meta: RequestMeta) -> Ack
 ```
 
-调用方：调度核心（休眠回收、取消、超时、失败路径）。结束当前 worker 的 runtime 进程，保留会话；成功返回只表示进程结束与会话可恢复。
+调用方：调度核心（休眠、取消、超时、失败路径）。结束当前 worker 的 runtime 进程，保留会话；成功返回只表示进程结束与会话可恢复。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -731,7 +730,7 @@ async def notify_lead(notice: LeadNotice, meta: RequestMeta) -> LeadDelivery
 | 回调 | 签名 | 触发时机 | 语义 |
 | --- | --- | --- | --- |
 | 轮次结束 | `on_round_finished(outcome: RoundOutcome) -> None` | SDK 轮次结束、正常映射完成 | 每个轮次一次；`round_id` 供调度核心去重；轮次结束不是任务完成 |
-| 空闲 | `on_worker_idle(agent_id: AgentId, idle_at: Timestamp) -> None` | SDK 报告 worker 会话空闲 | 调度核心判断是否在宽限期后回收 |
+| 空闲 | `on_worker_idle(agent_id: AgentId, idle_at: Timestamp) -> None` | SDK 报告 worker 会话空闲 | 调度核心在任务完成后请求 `stop_worker` 结束进程并保留会话 |
 | 丢失 | `on_worker_lost(agent_id: AgentId, reason: str, recoverable: bool) -> None` | 进程消失、SDK 报告会话丢失或连接断开 | 活动任务由调度核心置 `failed` 并写触发；`recoverable` 决定休眠还是 `offline` |
 | 待决策登记 | `track_question(ask: PermissionAsk \| QuestionAsk, task_id: TaskId, agent_id: AgentId, session_id: SessionId, trace_id: TraceId) -> None` | 权限 / 原生提问升级为待决策 | 调度核心写 `awaiting_decision` 触发；调用前待决策已入表 |
 | 待决策超时 | `on_question_timeout(question_id: QuestionId) -> None` | 待决策超时并已按拒绝回应 SDK | 调度核心置 `blocked` 并请求适配器结束 worker runtime |
@@ -786,7 +785,7 @@ sequenceDiagram
 13. 适配器把 stop 原因映射为 `StopReason`，删除 `RoundRecord` 并组装 `RoundOutcome`。
 14. 适配器调用调度核心 `on_round_finished(outcome)`；调度核心按 `round_id` 去重，任务状态不由该回调直接决定。
 15. DSH runtime 报告会话空闲事件。
-16. 适配器调用调度核心 `on_worker_idle(agent_id, idle_at)`；调度核心按宽限期与占用情况决定后续回收。
+16. 适配器调用调度核心 `on_worker_idle(agent_id, idle_at)`；调度核心在任务完成后按占用情况请求 `stop_worker` 结束进程并保留会话。
 
 ### 8.2 worker 恢复与恢复失败
 
@@ -1023,7 +1022,7 @@ flowchart TD
 | lead 注入适配器 | `lead.sock` 服务、握手、唯一连接、渲染与回执 | 1、5.6–5.7、7.7–7.8、8.4 | 不创建 / 关闭 lead；不转发权限 |
 | lead 注入插件（DSH / Claude Code） | 只定义 hub 侧连接、回执与插件契约边界 | 5.6、5.7、7.7、7.8 | 插件内部实现见两个插件设计 |
 | 权限与人工确认 | 四档、DSH 参数补齐、Claude `can_use_tool`、原生提问与超时 | 5.2–5.4、6、7.5–7.6、8.3、9.2 | 硬性拒绝不可放宽；待决策不落库 |
-| worker 休眠 / 恢复与重启 | 适配器接口边界与内存清理；低层进程策略指向 process_manager | 5.1、5.8、7.4、8.2 | 不自动重启、不自动 resume |
+| worker 休眠 / 恢复与重启 | 适配器接口边界、会话保留与内存清理 | 5.1、5.8、7.4、8.2 | 不自动重启、不自动 resume |
 | 审计日志 | `worker` / `decision` / `lead` 层记录 | 10 | `delivered_at` 由调度核心写账本 |
 
 ### 12.2 与 top_design.md 的对应
@@ -1055,26 +1054,18 @@ flowchart TD
 | `bind_plugin` / `lead/hello` | 5.6、7.7、8.4 | 插件 ↔ lead 注入适配器 | 唯一连接、运行时 / 身份 / 版本校验 |
 | `notify_lead` / `lead/inject` | 5.7、7.8、8.4 | 调度核心 → 适配器 → 插件 | 渲染、串行下发、accepted / unavailable、无处理确认 |
 
-### 12.4 与上游文档的差异
-
-- 本设计取代旧组件设计中由外部运行时多会话入口承载 worker session、并对已有 lead session 直接注入轮次的做法；旧文档中的建会话 / 注入方法与 `delivered` / `conflict` 语义不再适用。新边界是：hub 用两个原生 SDK 启动 / 恢复 worker，lead 注入走 `lead.sock` 与插件，lead 注入没有冲突状态。
-- 旧设计中由外部运行时提供只读 worker profile；本设计改由 hub 配置定义 worker profile，装配层把 `WorkerRuntimeConfig` 注入适配器，profile 不落 SQLite，适配器也不提供新增或修改 profile 的界面。
-- 旧设计中 lead 注入存在 `conflict` / 忙碌冲突；本设计改为 lead 运行时自己排队，hub 只返回 `accepted` 或 `unavailable`，`accepted` 后不再重试。Claude Code channel 未启用时可能静默丢弃，这是已接受的路径风险。
-- 旧设计中通用 elicitation 与 `ask.answer` 的单一形态不再适用；本设计只处理 DSH `user-question/ask` 与 Claude `AskUserQuestion`，`ask.answer` 对权限用 `decision`、对原生提问用 `answers`。
-- 旧设计中的运行时会话关闭 / 丢失回调改为 `on_worker_lost(agent_id, reason, recoverable)`；停止、取消、超时都统一经 `stop_worker` 结束进程并保留会话，恢复失败由调度核心置 `offline`。进程级回收与休眠策略以 [process_manager.md](process_manager.md) 为准，本文只定义适配器接口与失败映射。
-
 ## 13. 未决问题
 
 ### 13.1 已决策
 
 - worker 由 hub 用 DSH / Claude 原生 SDK 启动与恢复，每个活跃 worker 一个 runtime 进程；DSH 用 per-launch patch，Claude 用 per-session `mcp_servers` 与 `can_use_tool`。
 - worker 会话绑定 `profile`、`runtime` 与 `workspace`；workspace 来自 `task.assign` 并经 hub 校验，适配器把它作为 SDK 工作目录；换 workspace 必须新建 worker。
-- 任务完成后由调度核心在轮次空闲 / 宽限期后调用 `stop_worker` 结束进程并保留会话；取消、超时、权限 / 提问超时与崩溃也保留可恢复会话；恢复用同一 `session_id`，失败置 `offline`、任务 `failed`、写 lead 触发。
+- 任务完成后由调度核心在轮次空闲时调用 `stop_worker` 结束进程并保留会话；取消、超时、权限 / 提问超时与崩溃也保留可恢复会话；恢复用同一 `session_id`，失败置 `offline`、任务 `failed`、写 lead 触发。
 - DSH 停止 / 取消 / 超时通过结束进程实现；Claude 可先 `interrupt` 再结束进程；适配器不自动重启、不重放轮次。
 - 权限请求按四档处理；DSH `approval/request` 用 `session.event` 的 `tool/call` 按 `callId` 补参，补不到不伪造；Claude 使用 `can_use_tool` 完整入参；`allow_always` 在 hub 的 worker 会话内存中记录并只回一次放行。
 - 只保留 DSH `user-question/ask` 与 Claude `AskUserQuestion`；`QuestionAsk` 与权限共用待决策、超时与 `ask.pending` / `ask.answer`；超时按拒绝并回调调度核心。
 - `lead.sock` 服务由 hub 侧 lead 注入适配器持有；同一时刻只保留一个与配置 `runtime` / `lead_id` 匹配的连接；`notify_lead` 只按调用返回 `accepted` / `unavailable`，调度核心按 `seq` 串行调用，没有 conflict 与处理确认。
-- hub 重启不自动 resume worker；适配器内存全部清空；休眠 worker 与未投递触发由注册表 / 账本保留；低层进程回收与休眠 / 恢复策略归 [process_manager.md](process_manager.md)。
+- hub 重启不自动 resume worker；适配器内存全部清空；休眠 worker 与未投递触发由注册表 / 账本保留。
 - 按环境变量名注入凭据，`open_worker` / `resume_worker` 时从 hub 环境解析；缺失即失败，不静默降级。
 
 ### 13.2 仍未决
@@ -1087,6 +1078,5 @@ flowchart TD
 - Claude Code channels 研究预览的版本、channel 注册不可探测时的运行提示、拒绝 `notifications/claude/channel` 时的处理；DSH / Claude lead 插件协议版本协商。
 - 待决策上限、`inject_timeout_s`、`line_max_bytes`、适配器缓存上限与重试退避的具体数值；`PendingQuestion.remaining_s` 的显示精度。
 - 原生提问的校验细节：多选、选项标签、自由文本 `custom`、DSH 与 Claude 字段一一映射及超时拒绝的具体响应。
-- 进程级策略：worker runtime 的启动失败退避、进程上限、空闲回收宽限期、孤儿进程回收、`stop_worker` 超时后的进程处置与 hub 崩溃后的遗留进程处理；均由 [process_manager.md](process_manager.md) 细化。
 - 审计写盘失败时的显式报错 / 降级接口，以及适配器与插件日志的脱敏审计边界；审计范围与轮转见 [proposal.md](../proposal.md)。
 - `LeadInjection` 渲染模板的固定格式、是否需要在注入正文中附加 `ask.pending` / `ask.answer` 的更强提示、以及是否把待决策 `question_id` 呈现给 lead（当前 `LeadNotice` 不带 `question_id`）。

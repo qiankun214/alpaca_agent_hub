@@ -24,7 +24,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 1. hub 是常驻中枢进程，用 DSH / Claude Code 原生 SDK 启动、恢复与结束 worker 运行时；每个活跃 worker 一个进程，worker profile 由 hub 配置定义；lead session 是用户已有会话，hub 不创建、不托管它。
 2. 派活收流走对应 SDK 的 worker 适配器，工具走 MCP（11 个：`agent.list`、`user_task.*`、`task.*`、`ask.*`）；`task.assign` 必带 `workspace` 并校验允许根目录，worker 会话绑定 workspace、可跨 `user_task` 复用；hub 只开 `mcp.sock`、`lead.sock`，不开 TCP。
 3. 派给谁由 lead 定（`agent.list` 看在册 worker 与 hub 配置的 profile），调度核心只校验在册、空闲（含休眠）、能力覆盖、一个 worker 一个任务、workspace 相同，不替 lead 选人；点名 profile 时复用同 profile、同 workspace 的空闲 / 休眠 worker，没有才拉起；lead 触发经 DSH lead 插件或 Claude Code channel 插件写进 lead session，accepted / 写入即 delivered，无处理确认与 conflict。
-4. 任务以 `task.complete` 为完成，轮次结束不算；完成后等空闲 / 宽限结束进程并置 `hibernated`，会话可恢复；恢复失败 worker `offline`、任务 `failed` 并触发 lead；hub 重启不恢复在途任务（`running` / `blocked` 置 `failed`、`queued` 不自动派发），保留休眠会话与未投递触发；权限 / 原生提问走适配器（DSH `approval/request` + `tool/call`、Claude `can_use_tool`），不做通用 elicitation；改派由 lead 决定，worker 间通信不在本项目范围。
+4. 任务以 `task.complete` 为完成，轮次结束不算；完成后等空闲结束进程并置 `hibernated`，会话可恢复；恢复失败 worker `offline`、任务 `failed` 并触发 lead；hub 重启不恢复在途任务（`running` / `blocked` 置 `failed`、`queued` 不自动派发），保留休眠会话与未投递触发；权限 / 原生提问走适配器（DSH `approval/request` + `tool/call`、Claude `can_use_tool`），不做通用 elicitation；改派由 lead 决定，worker 间通信不在本项目范围。
 
 ## 文档地图
 
@@ -36,7 +36,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 | [docs/datatype.md](docs/datatype.md) | SQLite 表 `user_tasks` / `tasks` / `task_events` / `lead_triggers` / `agents` 与索引 |
 | [docs/spec.md](docs/spec.md) | 系统规格与工程约定 |
 | [docs/proposal.md](docs/proposal.md) | 非本期提案（外部事件、进度、看板、运维 / 容灾、通用 elicitation、图片输入、远程 / 多机、Claude Code channel 权限中继 / 双向回复等） |
-| [docs/design/](docs/design/) | 组件设计（`runtime_adapters.md`、`process_manager.md`、两个 lead 注入插件等） |
+| [docs/design/](docs/design/) | 组件设计（`runtime_adapters.md`、两个 lead 注入插件等） |
 
 ## 目录
 

@@ -50,7 +50,7 @@
 
 因此本期 schema 中不包含外部事件表、进度表、消息表、事件游标表、全局序号表或独立结果表；结果字段已在 `tasks`，事件历史已在 `task_events`，lead 唤醒已在 `lead_triggers`。
 
-worker runtime 的进程上限、回收宽限期、启动 / 恢复 / 结束超时与孤儿进程清理等进程管理细节属于 low design，不是账本接口；hub 已通过 worker 适配器启动与回收 worker runtime。
+worker runtime 的启动、恢复与结束由 hub 的 worker 适配器完成，不属于账本接口。
 
 ## 2. 依赖与调用方向
 
@@ -63,7 +63,7 @@ worker runtime 的进程上限、回收宽限期、启动 / 恢复 / 结束超�
 | 只读 SQLite 客户端 | 直接读 `state/hub.db` | 旁路读取 | 不经过账本接口、不参与业务事务；只开只读连接 |
 | 装配层 | 打开共享存储并构造账本；交接启动恢复 | 启动 / 关闭 | 启动顺序为审计 → 任务账本 → 注册表 → worker 适配器与 lead 注入适配器 → 调度核心 → MCP 工具面，关闭反向；启动恢复由装配层 / 调度核心经账本既有接口完成（见 5.1） |
 
-账本只依赖共享存储（SQLite 文件、单写连接/写锁）、审计日志的 `emit` 与进程内调用方；它不 import MCP 工具面、worker 适配器、lead 注入适配器、注册表或调度核心，也不反向调用它们。账本与注册表通过共享存储层协作，而不是互相调用：账本初始化时通过共享存储层打开 `state/hub.db`，按 datatype 建齐 5 张表与索引，随后注册表复用同一 `StorageHandle`；该存储层是否拆成独立模块属于实现放置，行为契约不变（见 12.4）。
+账本只依赖共享存储（SQLite 文件、单写连接/写锁）、审计日志的 `emit` 与进程内调用方；它不 import MCP 工具面、worker 适配器、lead 注入适配器、注册表或调度核心，也不反向调用它们。账本与注册表通过共享存储层协作，而不是互相调用：账本初始化时通过共享存储层打开 `state/hub.db`，按 datatype 建齐 5 张表与索引，随后注册表复用同一 `StorageHandle`；该存储层是否拆成独立模块属于实现放置，行为契约不变。
 
 ## 3. 设计结构
 
@@ -417,7 +417,7 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 | `TaskFilter.limit` | 1..200 | 夹到边界；MCP 工具面可先按 mcp.md 对越界参数返回 `invalid_argument` |
 | `pending_lead_triggers.limit` | 1..200，默认 50 | 夹到边界（本文件 low design 补充） |
 
-`TaskResult.usage` 的值必须是非负整数、键必须是字符串；不设业务大小上限。`TaskSpec.worker` 必须是非空字符串；`TaskSpec.goal` 与 `TaskSpec.acceptance` 必须是字符串；`TaskSpec.workspace` 必须是非空绝对路径字符串。`events` 本期不设返回条数上限（见 12.4）。
+`TaskResult.usage` 的值必须是非负整数、键必须是字符串；不设业务大小上限。`TaskSpec.worker` 必须是非空字符串；`TaskSpec.goal` 与 `TaskSpec.acceptance` 必须是字符串；`TaskSpec.workspace` 必须是非空绝对路径字符串。`events` 本期不设返回条数上限。
 
 ### 5.6 错误映射
 
@@ -504,7 +504,7 @@ worker 子任务状态与允许的迁移：
 
 - 返回 `task_events` 中 `task_id = ?` 且 `seq > since_seq` 的行，按 `seq` 升序。
 - `seq` 只在本表递增；调用方用上一批最后一条的 `seq` 作为下一次的 `since_seq`，不能把 `lead_triggers.seq` 当作同一序列。
-- 任务不存在或没有迁移事件时返回空元组，不报 `not_found`。本期不设返回条数上限（见 12.4）。
+- 任务不存在或没有迁移事件时返回空元组，不报 `not_found`。本期不设返回条数上限。
 
 **自然幂等**：
 
@@ -1507,39 +1507,6 @@ flowchart TD
 | 序列化（`serde`） | 5.5 | 全部读写的行互转 | 4.7 |
 | 审计投递 | 10 | 8.1、8.2、8.4、8.5、8.6、8.11、8.13 | 10 |
 
-### 12.4 与上游文档的差异与 low design 说明
-
-**已按 golden 对齐**：
-
-- 持久化只保留 5 张表；账本负责 `user_tasks` / `tasks` / `task_events` / `lead_triggers`，`agents` 归注册表并与账本共用 `state/hub.db`、打开校验与写锁（datatype D1 至 D9）。
-- 结果并入 `tasks.result_*`，不建独立结果表；删除 `tasks.refs`；`seq` 改为各追加表自增，不再有全局序号；旧版的同侪消息、外部事件、进度、事件游标与消息表不进入本期 schema 和接口。
-- 接口严格取 top_design 6.4 的 13 个，没有额外方法；`Task` / `TaskSpec` / `TaskResult` / `TaskEvent` / `TaskFilter` / `TaskListPage` / `LeadTrigger` 字段与 top_design 5.x 一致。
-- 表、字段、索引、约束按 datatype 4.1 至 4.6；配额按 top_design 9；错误码按 top_design 4.6 与 8。
-- 语义按 mcp.md 与 structure.md：`task.complete` 以 `attach_result` 落结果并置 `done`；`user_task.finish` 校验活动子任务；用户任务结束后的触发不再投递；worker 轮次结束不等于完成；不引入新状态、新工具或新错误码。
-- 按新的 worker SDK 架构：`tasks.workspace` 与 `TaskSpec.workspace` 非空且保存；`TaskSpec.worker` 是 lead 点名的在册 worker 名或 hub 配置中的 worker profile 名；`lead_triggers.delivered_at` 只表示 lead 注入插件 accepted / 写入，不表示模型处理，无忙碌冲突，accepted 后不重试。
-- 不在账本内实现自动重启恢复、保留期清理、进度查询、worker 间通信或外部事件（proposal）；账本打开只做当前 schema 的建表与校验。hub 重启时把活动任务置失败并写触发由装配层 / 调度核心调用既有接口完成（见 9.5），账本不为重启新增接口、表或状态。
-
-**low design 补充与决策**：
-
-1. **共享存储打开入口**：启动顺序要求任务账本先于注册表；本文约定账本初始化时通过共享存储层打开 `state/hub.db`，按 datatype 建齐 5 张表与索引，注册表复用同一 `StorageHandle` 与写锁。共享层可拆为独立模块，接口与行为不变。
-2. **当前 schema 版本**：采用 `PRAGMA user_version = 1` 作为当前 schema 标志，只做建表与版本/表存在性校验，不做迁移、备份、修复；版本不符或 `quick_check` 失败拒绝启动。datatype 只写了「共用 schema 版本」，具体数值由本文补充。
-3. **账本打开不改业务状态，启动恢复经既有接口**：账本打开本身不把 `running` / `blocked` 改成别的状态、不补投触发；hub 重启后由装配层 / 调度核心对每个活动任务调用 `transition(failed)` 与 `append_lead_trigger(task_failed)`，`queued` 保持且不自动派发；注册表把有 `session_id` 的 worker 置 `idle` + `hibernated = true`；未投递触发保留。账本不新增启动恢复接口。
-4. **用户任务结束与触发**：`finish_user_task` 不删除也不标记未投递的触发，由 `pending_lead_triggers` 过滤「用户任务仍为 `open`」来兑现「结束后不再投递」。被过滤的行保留在表中，本期不做保留期清理（运维边界见 proposal）。
-5. **投递标记幂等**：`mark_lead_trigger_delivered` 对已投递的重复调用返回 `Ack(ok=true)`、保留首次 `delivered_at`、不再写审计。
-6. **结果幂等**：schema 没有结果哈希列；`attach_result` 用 `summary` / `refs` / `usage` 的规范化等价比较判断重复提交，等价时返回该任务已有的 `done` 事件。重复提交要求 `meta.actor` 等于当前 `assignee`。
-7. **状态迁移边**：5.7 是账本执行的完整迁移表；同态迁移拒绝、`transition` 不接受 `to_state = done`、`blocked → failed` 用于截止时间到期、worker 无法恢复或 hub 重启。`attempts` 只在进入 `running` 时加一；终态保留 `assignee`。`blocked → queued` 是账本保留的迁移边，本期末开放（无工具触发，调度核心不调用），未来启用时清空 `assignee`。
-8. **时间顺序**：`transition.at` 与首次 `attach_result.at` 不得早于任务当前 `updated_at`；`create_task.deadline` 必须晚于创建时间。这是账本的防御性校验，调用方仍按 mcp.md 校验 `deadline` 晚于当前时间。
-9. **`page` 的 `worker` 过滤**：只匹配 `tasks.assignee`，不匹配 `tasks.worker` 的点名目标；理由是 datatype 只提供 `ix_tasks_assignee_state` 索引，`TaskFilter.worker` 的类型是 `AgentId`。`limit` 在账本层按 top_design 9 夹到 1..200；mcp.md 对工具参数越界写 `invalid_argument`，由 MCP 工具面在调用前拒绝，账本仍保留边界兜底。
-10. **`events` 上限**：本文不设单次返回条数上限（top_design 6.4 未定义），调用方按最后一条 `seq` 续取；旧设计中的 200 条批上限不再保留。
-11. **原文存储失败**：`request` 为空或类型错返回 `invalid_argument`；SQLite 写入拒绝完整原文返回 `unavailable`，绝不截断。`TaskSpec.goal` / `acceptance` / `workspace` 与 `TaskResult.summary` / `refs` 的超限一律返回 `invalid_argument`。
-12. **审计**：`layer = ledger`，`kind` 取接口名；只在提交且实际写入行时投递；`args` 不含正文，但保留短 `cause`；`request_bytes` / `summary_bytes` / `refs_count` 只记长度或数量。
-13. **`pending_lead_triggers` 限额**：`limit` 默认 50，账本层夹到 1..200；该限额是内部防御，不新增 MCP 参数。
-14. **错误承载**：除两个返回 `Ack` 的接口外，失败抛 `LedgerError`；`user_task` / `task` / `result` 的「不存在」用 `None` 表达，`events` 用空元组，`page` 用空页，不把查询无结果映射成 `not_found`。
-15. **事件/结果空语义**：`events` 不因任务不存在报 `not_found`；`result` 只在 `done` 时返回 `TaskResult`；`attach_result` 的 `result_summary` 必须非空，`refs` 为空时存空数组，`usage` 可为 `NULL`。
-16. **内部原因常量**：`create_task` 的创建事件 `cause` 固定为 `"created"`，`attach_result` 的完成事件 `cause` 固定为 `"result_attached"`；这些是账本内部约定的短句，不是业务枚举。`transition` 的 `cause` 由调用方传入并按 512 B 校验。
-17. **workspace 校验分工**：账本只校验 `TaskSpec.workspace` 非空、绝对路径与 4096 B 上限并原样保存；允许根目录校验由 MCP 工具面按 hub 配置执行，worker 会话的 workspace 绑定与「同 workspace 才能派发 / 恢复」由调度核心与注册表校验。账本不读取 hub 配置，也不保存允许根目录。
-18. **`delivered_at` 语义**：账本不判断模型是否处理，也不把 `lead/inject` 的 accepted 当作处理确认；`mark_lead_trigger_delivered` 由调度核心在 lead 注入适配器返回 accepted 后调用。Claude Code channel 在未启用时可能被静默丢弃、hub 仍记 accepted，是该路径已接受的风险，账本不区分。
-
 ### 12.5 与 proposal.md 的边界
 
 proposal 中列出的外部事件输入、进度、专用可视化、运维管理、容灾与自动恢复以及 worker 间通信，本文均不实现、不建表、不提供接口；worker runtime 由 hub 的 worker 适配器通过 DSH / Claude SDK 启动、恢复与结束，这不改变账本的 5 张表与 13 个接口。本文的 5 张表与 13 个接口是本期的冻结范围；恢复其中一项前需先改 [structure.md](../structure.md) 与 [datatype.md](../datatype.md)，再同步本文。
@@ -1561,7 +1528,6 @@ proposal 中列出的外部事件输入、进度、专用可视化、运维管�
 - **lead 触发投递语义**：`delivered_at` 表示 lead 注入插件 accepted / 写入，不是模型处理；无处理确认、无忙碌冲突；插件按 `trigger_seq` 去重，accepted 后不重试，`unavailable` 留队列（2026-12-27）。
 - **分页**：`page` 按 `updated_at DESC, task_id DESC`，取 `limit + 1` 行判断下一页，游标不透明、解码失败返回 `invalid_argument`；`limit` 夹到 1..200（2026-12-27）。
 - **错误与审计**：错误码只用 top_design 4.6 的 `invalid_argument` / `not_found` / `conflict` / `unavailable` / `internal`，不产生 `denied` / `timeout`；审计 `layer = ledger`，只在实际写入提交后投递，不写正文（2026-12-27）。
-- **旧模型清除**：旧版的任务结果独立表、消息表、事件表、事件游标、进度表、全局序号表、任务血缘 `tasks.refs`、旧分期口径与本文件之外的同侪/事件/进度接口全部不进入本期设计（2026-12-27）。
 
 ### 13.2 仍未决
 

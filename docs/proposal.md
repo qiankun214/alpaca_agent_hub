@@ -1,7 +1,7 @@
 # proposal：暂缓与后续提案
 
 > 用途：收纳按奥卡姆剃刀从 [structure.md](structure.md) 移出的能力。本期结构不依赖这里的任何一项；恢复其中一项时，先改 [structure.md](structure.md)、[top_design.md](top_design.md)、[mcp.md](mcp.md) 与 [datatype.md](datatype.md) 等 golden，再同步对应的 `docs/design/` 文档。
-> 这里不重复本期必需内容：审计日志、用户任务、任务账本、注册表、调度核心、worker 运行时与休眠恢复（[runtime_adapters.md](design/runtime_adapters.md)、[process_manager.md](design/process_manager.md)）、lead 注入（[dsh_lead_plugin.md](design/dsh_lead_plugin.md)、[claude_channel_plugin.md](design/claude_channel_plugin.md)）与 MCP 传输仍在 structure.md。
+> 这里不重复本期必需内容：审计日志、用户任务、任务账本、注册表、调度核心、worker 运行时与休眠恢复（[runtime_adapters.md](design/runtime_adapters.md)）、lead 注入（[dsh_lead_plugin.md](design/dsh_lead_plugin.md)、[claude_channel_plugin.md](design/claude_channel_plugin.md)）与 MCP 传输仍在 structure.md。
 > worker 之间的通信已整体移出本项目，后续由独立的信息模块处理；本项目只保留 hub 对已有 lead session 的状态变化注入。
 
 ## 1. 外部事件输入
@@ -9,7 +9,7 @@
 - **包含**：事件入口（本机 Unix socket、`alpaca_agent_hub event` 命令行、定时器、文件监视）、归一化与去重、`event.inbox` / `event.list` 长轮询与过滤、`external_events` 与 `agent_event_cursors`、事件归档与归档文件清理（`external_events` 的行级保留期清理归第 4 节运维管理）、审计中的 `event` 层。
 - **为什么先不做**：本期闭环只需要 lead 派活和 worker 交结果；事件入口要新增输入源、游标、归档和投递规则，不影响这条闭环，却增加一整块运行期接口。
 - **当前替代**：外部世界有变化时，由用户或 lead 把它转成一次 `task.assign`；worker 之间的协作由其他信息模块负责。
-- **以后从哪里接**：[event_entry.md](design/event_entry.md)（非本期提案设计）；恢复时先按 golden 补齐事件入口、事件表与游标、`event.*` 工具和事件层审计，再实现。
+- **以后从哪里接**：恢复时先按 golden 补齐事件入口、事件表与游标、`event.*` 工具和事件层审计，再实现。
 
 ## 2. 任务进度
 
@@ -23,23 +23,23 @@
 - **包含**：看板导出（`state.json`、`state.js`、`events.jsonl`、`index.html`）、浏览器 `file://` 页面、桌面 Tkinter 窗口、`dashboard --text` 与任务时间线。进程表依赖 hub 持有的 worker runtime 进程状态（进程生命周期本身在本期，但不提供导出）；审计检索页依赖第 4 节审计运维；看板写操作（暂停、重派、重启）不在只读看板基线，若恢复须先改 golden 并另立设计。
 - **为什么先不做**：当前 worker 状态已经在 SQLite 的 `agents` 表，任务在 `tasks` 表；任意 SQLite 只读客户端都能直接查看，不需要在 hub 内再维护一份导出快照和文件协议。
 - **当前替代**：只读打开 `state/hub.db`，查 `agents` 与 `tasks`；worker runtime 的进程状态不导出；审计日志直接读 `state/audit/` 下的 JSON Lines。需要更丰富的视图时再引入专用看板。
-- **以后从哪里接**：[dashboard_export.md](design/dashboard_export.md)（非本期提案设计）；届时优先只读消费 SQLite，避免再维护进程管理状态；进程表、审计检索页与写操作按上面列出的依赖先改 golden。
+- **以后从哪里接**：届时优先只读消费 SQLite，避免再维护进程管理状态；进程表、审计检索页与写操作按上面列出的依赖先改 golden。
 
 ## 4. 运维管理
 
 - **账本数据生命周期**：备份与恢复（`VACUUM INTO`）、schema 迁移（`user_version`）、保留期清理（进度、外部事件等拟恢复表）、完整性检查、WAL 检查点与运维配额。
 - **审计运维**：保留期、按日 / 按大小轮转、`tombstone`、完整性校验、只读查询 CLI 的过滤与格式化、`audit.payload = "full"`、跨重启补写与失败兜底。
-- **worker 运行时运维**：stderr 日志轮转、进程 / 日志配额与配置热重载；worker runtime 的启动、恢复、回收与休眠在本期（见 [process_manager.md](design/process_manager.md) 与 [runtime_adapters.md](design/runtime_adapters.md)），这里只列长期运行与运维所需的能力。
+- **worker 运行时运维**：全局进程上限、pid 戳与孤儿进程清理、回收宽限与扫描周期、stderr 日志轮转、进程 / 日志配额与配置热重载；worker runtime 的基本启动、恢复、结束与休眠在本期（见 [runtime_adapters.md](design/runtime_adapters.md)），这里只列长期运行与治理所需的能力。
 - **为什么先不做**：正常派活与交结果不依赖这些能力；它们主要为长期运行、磁盘增长和升级服务。本期可以停机手工复制 `state/hub.db` 做备份，审计文件按文件系统方式查看。
 - **当前替代**：备份 = 停 hub 后复制库文件；迁移 = 本期只认当前 schema，不自动迁移；保留期 = 人工清理或接受文件增长；审计校验 = 不做自动校验，靠文件读取；worker runtime 日志与配置变更靠人工处理。
-- **以后从哪里接**：[task_ledger.md](design/task_ledger.md)、[audit_log.md](design/audit_log.md)、[scheduler.md](design/scheduler.md)、[assembly.md](design/assembly.md)、[process_manager.md](design/process_manager.md) 的非本期说明。
+- **以后从哪里接**：[task_ledger.md](design/task_ledger.md)、[audit_log.md](design/audit_log.md)、[scheduler.md](design/scheduler.md)、[assembly.md](design/assembly.md) 的非本期说明。
 
 ## 5. 容灾与自动恢复
 
 - **包含**：worker 会话丢失或恢复失败后的自动重建与退避、hub 重启后从账本重建队列并恢复未完成任务与 `queued` 任务、自动重派、自动 resume worker 或重新附加 runtime、lead 注入的自动重试与后台巡检（当前只保留待投递触发、在插件连接后继续按序投递）、MCP shim 断线重连、审计跨重启补写、看板崩溃续号。
 - **为什么先不做**：当前失败后由 lead 取消、改派或重新建任务即可；本期不自动恢复在飞任务，也不引入后台巡检和复杂重试状态。
 - **当前替代**：worker runtime 丢失时，持有活动任务则任务置 `failed` 并写 lead 触发，会话可恢复则 worker 置 `idle` + `hibernated`，否则置 `offline`；恢复失败时 worker 置 `offline`、任务置 `failed` 并写 lead 触发，由 lead 决定改派。hub 重启时 `running` / `blocked` 任务置 `failed` 并写 lead 触发，`queued` 不自动派发，休眠 worker 与未投递触发保留，但不自动重建或重新附加 runtime，也不自动启动休眠 worker；hub 只负责启动、恢复与结束 worker runtime，lead session 始终由用户运行时承载。
-- **以后从哪里接**：[scheduler.md](design/scheduler.md)、[runtime_adapters.md](design/runtime_adapters.md)、[process_manager.md](design/process_manager.md)、[assembly.md](design/assembly.md) 的非本期说明。
+- **以后从哪里接**：[scheduler.md](design/scheduler.md)、[runtime_adapters.md](design/runtime_adapters.md)、[assembly.md](design/assembly.md) 的非本期说明。
 
 ## 6. 可选传输与远程 / 多机部署
 

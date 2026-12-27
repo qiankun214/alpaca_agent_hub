@@ -79,13 +79,13 @@ flowchart LR
 - **lead 注入插件**：运行时侧组件，DSH 与 Claude Code 各有一个实现：DSH lead 插件把 hub 的注入写进 DSH lead session；Claude Code channel 插件作为 MCP channel server 把事件推进 Claude Code 会话。两者只接收 hub 的 `lead/inject`，接受后即回执；不创建 lead，不管理 worker，不处理 lead 的权限。见 [DSH lead 插件设计](design/dsh_lead_plugin.md) 与 [Claude Code channel 插件设计](design/claude_channel_plugin.md)。
 - **worker 运行时 / worker session**：由 hub 按 worker profile 与 workspace 启动的 DSH SDK runtime 或 Claude Agent SDK 子进程，每个活跃 worker 一个。worker session 是该运行时中的执行会话，绑定 profile 与 workspace，一次只持有一个任务；进程结束时保留可用 session_id 恢复的会话历史。
 - **MCP 工具面**：校验连接身份与参数，把 lead / worker 的工具调用翻译成对调度核心、注册表、任务账本和 worker 适配器的动作，输出任务快照、用户任务回执与请求响应。`agent.list` 同时给出在册 worker 与 hub 配置的 worker profile。
-- **调度核心**：管理任务队列、worker 会话生命周期、回收与待决策。按 lead 点名的对象校验「在册、空闲、能力覆盖、一个 worker 一个任务、workspace 相同」；目标为 profile 时复用同 profile、同 workspace 的 idle / hibernated worker，没有才请求 worker 适配器创建；任务完成后等轮次空闲或宽限超时再结束进程并标记休眠；处理恢复、超时、权限 / 提问超时与会话丢失；向 lead 注入适配器提交触发。
+- **调度核心**：管理任务队列、worker 会话生命周期、回收与待决策。按 lead 点名的对象校验「在册、空闲、能力覆盖、一个 worker 一个任务、workspace 相同」；目标为 profile 时复用同 profile、同 workspace 的 idle / hibernated worker，没有才请求 worker 适配器创建；任务完成后等轮次空闲再结束进程并标记休眠；处理恢复、超时、权限 / 提问超时与会话丢失；向 lead 注入适配器提交触发。
 - **注册表**：维护 worker 会话状态，一行一个 session，含 `profile`、`runtime`、`workspace`、`capabilities`、`session_id`、`state`、`hibernated`、占用与 `current_task`，供 `agent.list` 与调度核心读取。lead session 不登记；worker profile 不登记为 session。
 - **worker 适配器**：DSH 与 Claude Code 各有一个实现，是 hub 内的运行时适配层。负责用对应 SDK 启动 / 恢复 worker 运行时、下发 prompt、结束进程，并把 SDK 的轮次、空闲、丢失、权限与提问事件翻译成 hub 的 `RoundOutcome`、`PermissionAsk`、`QuestionAsk` 等类型；不写任务账本、不选人、不判定任务完成。
 - **lead 注入适配器**：hub 内的 lead 注入客户端，负责插件连接与握手、把调度核心的 `LeadNotice` 渲染成 `LeadInjection`、经本地 `lead.sock` 推给对应插件，并按插件回执返回 `accepted` / `unavailable`。不创建或关闭 lead session，不处理 lead 的权限。
 - **任务账本**：把用户任务、worker 子任务、状态迁移、结果与 lead 触发写入 SQLite，供 MCP 工具面与调度核心读取；任务与 worker session 都绑定 workspace；它只存当前状态，发生过什么由审计日志承担。
 - **审计日志**：按序记录 hub 内部的信息传递，追加 JSON Lines 并算哈希链；只记不改，不参与业务判定。
-- **hub 配置**：给出 lead 运行时与绑定、worker profile（运行时类型、能力、工具、权限、模型 / preset / Claude SDK 选项、凭据环境变量引用）、允许的 workspace 根目录、进程上限与回收宽限期等；不保存密钥值。
+- **hub 配置**：给出 lead 运行时与绑定、worker profile（运行时类型、能力、工具、权限、模型 / preset / Claude SDK 选项、凭据环境变量引用）、允许的 workspace 根目录等；不保存密钥值。
 - **SQLite `state/hub.db`**：存用户任务、子任务、结果、lead 触发与当前 worker 会话状态；worker profile 从配置装载，不落库。
 - **审计文件 `state/audit/`**：存审计 JSON Lines，与 SQLite 分开落盘。
 
@@ -162,7 +162,7 @@ sequenceDiagram
 
 ## worker 休眠与恢复
 
-worker 的运行时进程与 worker 会话是两回事：会话上下文由 DSH / Claude 的持久化存储保存，进程只是当前执行者。任务完成后，调度核心先释放占用；等该 worker 的轮次空闲（或宽限超时）且没有新任务时，通过 worker 适配器结束进程，并保留会话。之后它在 `agent.list` 里显示为 `state=idle`、`hibernated=true` 的可恢复 worker；lead 点名后再恢复。
+worker 的运行时进程与 worker 会话是两回事：会话上下文由 DSH / Claude 的持久化存储保存，进程只是当前执行者。任务完成后，调度核心先释放占用；等该 worker 的轮次空闲且没有新任务时，通过 worker 适配器结束进程，并保留会话。之后它在 `agent.list` 里显示为 `state=idle`、`hibernated=true` 的可恢复 worker；lead 点名后再恢复。
 
 ```mermaid
 sequenceDiagram
@@ -188,7 +188,7 @@ sequenceDiagram
     W-->>WA: SDK 轮次结束、会话空闲
     WA->>S: on_worker_idle(agent_id, idle_at)
     S->>R: get(agent_id) -> AgentDescriptor
-    alt 宽限期到达且没有新任务
+    alt 轮次空闲且没有新任务
         S->>WA: stop_worker(handle, "hibernate", meta) -> Ack
         WA->>W: 结束 runtime 进程并等待会话落盘
         W-->>WA: 进程退出
@@ -222,7 +222,7 @@ sequenceDiagram
     end
 ```
 
-- **回收时机**：`task.complete` 只写任务终态并释放占用；结束进程要等该 worker 当前轮次空闲，或宽限期到达。新任务一旦占用该 worker，回收取消；空闲 worker 可在 `agent.list` 里被 lead 继续点名。
+- **回收时机**：`task.complete` 只写任务终态并释放占用；结束进程要等该 worker 当前轮次空闲。新任务一旦占用该 worker，回收取消；空闲 worker 可在 `agent.list` 里被 lead 继续点名。
 - **恢复**：`task.assign` 命中休眠 worker 时，调度核心先让 worker 适配器重新拉起 runtime 并恢复同一 `session_id`，成功后占用并派活。恢复失败（会话缺失、损坏、版本不兼容或运行时不可用）时，worker 置 `offline`、任务置 `failed` 并写 lead 触发，由 lead 决定新建或改派。
 - **异常结束也保留会话**：取消、轮次超时、权限 / 提问超时、runtime 崩溃时，worker 适配器结束当前 runtime，但会话仍按可恢复处理；任务按状态机置 `cancelled` / `failed` / `blocked`。权限 / 提问超时的 `blocked` 任务仍占用 worker，待 lead 取消或截止日到期后才释放。
 - **绑定关系**：worker 会话绑定 `profile` 与 `workspace`，允许跨 user_task 复用，上下文延续；lead 自己决定是否复用。`runtime`、`session_id`、`workspace` 与休眠状态在 hub 重启后仍保留，恢复按需触发。
@@ -284,7 +284,7 @@ worker 的权限请求由 hub 的 worker 适配器接收并套用四档流程；
 
 hub 内有两类适配器：worker 适配器（DSH / Claude Code）与 lead 注入适配器（DSH / Claude Code）。它们都只依赖本地 SDK / 本地 IPC，不开 TCP。
 
-适配器与进程 / 休眠管理的低层设计见 [runtime_adapters.md](design/runtime_adapters.md) 与 [process_manager.md](design/process_manager.md)。
+适配器的低层设计见 [runtime_adapters.md](design/runtime_adapters.md)。
 
 | 适配器 | 依赖 | 负责 | 明确不做 |
 | --- | --- | --- | --- |
@@ -341,4 +341,4 @@ hub 在 `state/run/mcp.sock` 上监听本机 Unix 域套接字（目录 `state/r
 
 ## 不在本期
 
-外部事件输入、进度、专用看板与查看器、备份 / 恢复 / schema 迁移、保留期清理、容灾与自动恢复、通用 elicitation、图片输入、远程部署与多机部署、lead 的用户入口与管理、Claude Code channel 的权限中继与双向回复、hub 自动重建在途任务，见 [proposal.md](proposal.md)。worker 之间的通信不在本项目范围，后续由其他信息模块处理。
+外部事件输入、进度、专用看板与查看器、备份 / 恢复 / schema 迁移、保留期清理、容灾与自动恢复、worker 进程治理（全局进程上限、pid / 孤儿进程清理、回收宽限与扫描）、通用 elicitation、图片输入、远程部署与多机部署、lead 的用户入口与管理、Claude Code channel 的权限中继与双向回复、hub 自动重建在途任务，见 [proposal.md](proposal.md)。worker 之间的通信不在本项目范围，后续由其他信息模块处理。

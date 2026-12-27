@@ -2,7 +2,7 @@
 
 > 组件级设计：把 [top_design.md](../top_design.md) 6.3 的注册表接口细化到「一行记录有哪些字段、状态与休眠怎么迁、谁在什么时候写、错了返回什么」。
 > 上游依据：数据类型见 [top_design.md](../top_design.md) 3–6，表、字段、索引与约束见 [datatype.md](../datatype.md) 4.5、4.6、5，部件职责见 [structure.md](../structure.md)，`agent.list` 的逐项契约见 [mcp.md](../mcp.md)，非本期边界见 [proposal.md](../proposal.md)。调度核心如何写占用与触发见 [scheduler.md](scheduler.md)；任务与触发持久化见 [task_ledger.md](task_ledger.md)。
-> 本文只写存储契约、状态迁移、接口行为与测试边界，不含 SQL 语句与 Python 实现。worker runtime 的进程、SDK 会话存储与休眠恢复低层细节见 [process_manager.md](process_manager.md)。
+> 本文只写存储契约、状态迁移、接口行为与测试边界，不含 SQL 语句与 Python 实现。worker runtime 的启动 / 恢复 / 结束、SDK 会话存储与休眠恢复实现见 [runtime_adapters.md](runtime_adapters.md)。
 
 ## 1. 职责与边界
 
@@ -24,7 +24,7 @@
 - **不选人**：派给谁由 lead 在 `task.assign` 里点名，注册表只回答在册、忙闲、休眠、能力、workspace、占用等事实，不比较、不打分、不推荐；
 - **不校验能力覆盖**：`occupy` 不检查任务要求的能力标签，也不校验 `profile` 是否存在于 hub 配置、`runtime` 与 profile 是否一致、`workspace` 是否在允许根目录内；这些是 MCP 工具面与调度核心的职责；
 - **不推进任务状态机**：注册表不读 `tasks` 内容、不改任务状态、不决定 worker 丢失后任务是失败还是改派；它只按接口改 `agents` 行；
-- **不管理进程与会话**：hub 通过 worker 适配器用原生 SDK 启动 / 恢复 / 结束 worker runtime；注册表只保存 `session_id` 与登记字段，不调用 SDK、不关闭 / 恢复会话、不管理进程；
+- **不管理 runtime 与会话**：hub 通过 worker 适配器用原生 SDK 启动 / 恢复 / 结束 worker runtime；注册表只保存 `session_id` 与登记字段，不调用 SDK、不关闭 / 恢复会话、不管理 runtime；
 - **不登记 lead**：lead session 由用户已有的 DSH 或 Claude Code 运行时承载且不进入 `agents`；`register` 遇到 `role = lead` 返回 `invalid_argument`；
 - **不存 worker profile**：worker profile 由 hub 配置定义（含运行时类型、能力、工具、权限与 SDK 映射）；注册表只保存 profile 名、runtime 与能力快照，不建 profile 表、不解释其工具与权限；
 - **不做心跳**：没有心跳接口，也没有后台巡检；在线与否由调度核心通过 `mark_hibernated` / `mark_offline` 与 `register` 维护，超时判断在调度核心与 worker 适配器；
@@ -56,14 +56,12 @@
 
 | 能力 / 机制 | 处理 |
 | --- | --- |
-| hub 侧进程管理细节（每个 worker 一个 SDK 进程的启动 / 恢复 / 结束、进程号、启动时间、全局进程上限、孤儿清理） | 由 worker 适配器与 [process_manager.md](process_manager.md) 负责；注册表只存 `session_id` 与 `runtime` / `workspace` / `hibernated`，不存进程号或启动时间。 |
+| hub 崩溃后遗留 worker 进程的孤儿清理 | 归 [proposal.md](../proposal.md)；注册表不管理 runtime，只存 `session_id` 与 `runtime` / `workspace` / `hibernated`。 |
 | 反向占用表、注册表内部可变记录、持久化的 worker 启动模板目录、模板热重载 | 本期不建；占用唯一性由 `agents.current_task` 的部分唯一索引保证，worker profile 由 hub 配置提供，不落 profile 表。 |
 | 专用状态查看器与状态导出、历史离线原因字段、离线历史 | 见 [proposal.md](../proposal.md) 的专用查看器；本期只读 SQLite 的 `agents` 表，离线原因只看审计与日志。 |
 | 心跳、僵死检测、自动重建或重新附加 runtime session、自动恢复 / 自动重派、跨重启恢复 | 见 [proposal.md](../proposal.md) 的容灾与自动恢复；本期只做启动复位与运行期显式调用。 |
 | schema 迁移、备份、恢复、保留期清理、审计轮转与查询 | 见 [proposal.md](../proposal.md) 的运维管理；本期打开只认当前 schema，不自动迁移。 |
 | 由注册表实现选人、能力打分、能力标签别名或层级、任务状态推进 | 不属于注册表职责；选人与能力覆盖校验在调度核心，任务状态在任务账本。 |
-| 旧版由 runtime 宿主预定义 worker profile、hub 不管理 worker 进程的模型 | 不再适用；本期 worker profile 来自 hub 配置，hub 通过原生 SDK 启动 / 恢复 / 结束每个 worker runtime。 |
-
 ## 2. 依赖与调用方向
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |
@@ -268,7 +266,7 @@ flowchart TB
 
 ### 5.2 `agents` 表
 
-与 [datatype.md](../datatype.md) 4.5 一致；表中只有以下十一列，不增加离线原因、进程号、启动时间、模板或反向占用列。
+与 [datatype.md](../datatype.md) 4.5 一致；表中只有以下十一列，不增加离线原因、模板或反向占用列。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -400,7 +398,7 @@ flowchart TB
 - **全部状态都返回**：`offline` 行不隐藏；调用方拿到 `AgentPage.agents` 后自行按 `state` / `hibernated` 筛选可派活对象。
 - **不分页**：`AgentQuery` 只有上述五个过滤字段；`page` 一次返回全部匹配行；本组件不增加游标、`limit` 或排序字段。
 - **profile 目录不在返回值里**：`page` 返回的 `AgentPage.profiles` 恒为空元组；`agent.list` 用例中，MCP 工具面在 `page` 之后从 hub 配置读取 worker profile，把结果填入 `profiles` 再返回。该顺序见 [top_design.md](../top_design.md) 6.1 的 `agent.list` 调用链与 [mcp.md](../mcp.md) 1。
-- **调度核心用法**：按 [scheduler.md](scheduler.md) 7.2，点名 profile 时用 `page(AgentQuery(profile=name, workspace=task.workspace, state=idle))` 找同 profile、同 workspace 的空闲 / 休眠 worker，再在调度核心过滤能力覆盖与回收预留；`hibernated` 字段可单独用于判断是否需 `resume_worker`。
+- **调度核心用法**：按 [scheduler.md](scheduler.md) 7.2，点名 profile 时用 `page(AgentQuery(profile=name, workspace=task.workspace, state=idle))` 找同 profile、同 workspace 的空闲 / 休眠 worker，再在调度核心过滤能力覆盖与休眠预留；`hibernated` 字段可单独用于判断是否需 `resume_worker`。
 - **快照隔离**：返回的 `AgentDescriptor` 与 `AgentPage` 都是新对象、字段用元组；调用方修改不会影响数据库或注册表内部。
 
 ### 5.7 时间、字段与配额
@@ -419,7 +417,7 @@ flowchart TB
 | `capabilities` | 至多 16 个标签，每个 1..64 字符，不含空白与控制字符 | `invalid_argument` |
 | `reason` | 1..512 B，非空 | `invalid_argument` |
 | `role` | 必须为 `worker` | `invalid_argument` |
-| 在册行数 | 不设单独配额，由 worker 进程上限与调度核心控制 | 不因数量拒绝；`page` 一次全量返回 |
+| 在册行数 | 不设单独配额，由调度核心控制 | 不因数量拒绝；`page` 一次全量返回 |
 
 `profile` 只做名称格式校验，不校验它是否存在于 hub 配置的 profile 目录、也不校验 `runtime` 是否与 profile 配置一致；这些由调度核心在建 worker 时从 hub 配置读取并传给 `register`。`workspace` 只校验绝对路径格式与长度；是否位于允许根目录、是否已存在由 MCP 工具面与调度核心校验。能力标签只做「去重 + 排序 + 长度校验」，不做词表、别名或层级解释；`python` 与 `python3` 视为两个标签。
 
@@ -989,7 +987,7 @@ flowchart LR
 | 状态、持久化与失败模式：`agents` 表持久化、重启保留休眠会话与 `workspace`、不自动重建 session | 5.1、5.5、9.2 |
 | 当前 worker 状态可直接查看 | 5.9、9.3 |
 | 审计日志记录占用、休眠与离线 | 10、8.1–8.5 |
-| worker runtime 由 hub 通过原生 SDK 启动 / 恢复 / 结束、worker profile 由 hub 配置定义 | 1、2、6、7.1；注册表不调用适配器、不管理进程，只保存 session 与恢复标识 |
+| worker runtime 由 hub 通过原生 SDK 启动 / 恢复 / 结束、worker profile 由 hub 配置定义 | 1、2、6、7.1；注册表不调用适配器、不管理 runtime，只保存 session 与恢复标识 |
 
 ### 12.2 与 top_design.md 的对应
 
@@ -1028,28 +1026,6 @@ flowchart LR
 | 审计日志 | 8.1–8.5、10 |
 | 外部只读查看器 | 5.9、9.3 |
 
-### 12.4 与上游文档的差异
-
-**已按 golden 对齐**：本文与 [structure.md](../structure.md)、[top_design.md](../top_design.md)、[datatype.md](../datatype.md)、[mcp.md](../mcp.md)、[proposal.md](../proposal.md) 的注册表与 worker session 口径一致，不再保留旧一轮的拆分口径。
-
-- **字段与类型**：严格按 [datatype.md](../datatype.md) 4.5 的十一列；相比旧版增加 `runtime`、`workspace`、`hibernated`，没有进程号、启动时间、离线原因、模板或反向占用列。`AgentDescriptor` 增加 `runtime` / `workspace` / `hibernated`，不再保留 `last_reason`。
-- **状态与休眠规则**：与 datatype 4.5 完全一致——`busy` 必有 `current_task` 与 `session_id`，`idle` 无 `current_task` 且有 `session_id`，`offline` 无 `current_task`、`hibernated=false`、`session_id` 可空；`hibernated=true` 只出现在 `idle` / `busy` 且 `session_id` 非空；`busy` + `hibernated=true` 表示 `blocked` 任务占着会话而 runtime 已停止。
-- **`occupy` 清休眠**：`occupy` 在 runtime 已启动 / 恢复后调用，写 `busy` 与 `current_task` 并把 `hibernated` 清为 `false`；这是本文 low design 对「恢复休眠 worker 时先由适配器恢复、再占用」的落点，未新增接口。
-- **`mark_hibernated`**：新增为 top_design 6.3 的写接口；只改 `hibernated` 与 `updated_at`，不改 `state` / `current_task`；`offline` 或缺 `session_id` 返回 `conflict`。
-- **启动复位**：由旧版「全部旧行置 `offline`、清空 `session_id`」改为「有 `session_id` 的旧行置 `idle` + `hibernated=true`、清空 `current_task`，`offline` 保持」；保留会话与 `workspace`，不自动恢复或重新附加 runtime。上一运行活动任务的失败收尾由调度核心另行完成，注册表不读 `tasks`。
-- **`register` 覆盖规则**：仅无记录插入或同名 `offline` 行覆盖；同名 `idle` / `busy`（含休眠）行返回 `conflict`，避免覆盖在线或可恢复会话；正常新建 worker 由调度核心分配新的 `agent_id`。
-- **`page` 的过滤与补齐**：`AgentQuery` 从旧版两个过滤字段扩展到 `capability` / `profile` / `workspace` / `state` / `hibernated`；`page` 仍只返回 `agents`，`AgentPage.profiles` 为空，由 MCP 工具面从 hub 配置的 worker profile 补齐（不再调用 ACP / runtime 宿主）。
-- **不落 profile 表**：worker profile 由 hub 配置定义（含运行时类型、能力、工具、权限与 SDK 映射）；注册表只保存 profile 名、runtime 与能力快照，不建 `profiles` / `templates` 表。
-- **旧模型清除**：旧版「worker profile 由 runtime 宿主只读提供、hub 不管理 worker 进程、通过 ACP 客户端补齐 profile」不进入本期；注册表只管理当前 worker session 快照，不管理进程、不调用 SDK。
-- **内部实现补充（属于本文 low design，不改外部类型）**：
-  - `occupy` 的 `false` 原因不向外区分；调度核心用 `get` 或在自身结果中记录 `not_registered` / `offline` / `busy`；`false` 不写审计。
-  - `register` 同名在线 / 休眠返回 `conflict`，`offline` 覆盖；`descriptor.state`、`hibernated`、`current_task`、`updated_at` 不作为写入输入；`session_id` 必须非空。
-  - `release` / `mark_hibernated` / `mark_offline` 的幂等无操作不更新 `updated_at`、不写审计；`mark_hibernated` 原因不在接口内、`mark_offline` 原因只进审计、不落表；启动复位逐行写 `registry.hibernate` 审计。
-  - `page` 的五个过滤条件取交集、按 `agent_id` 升序、不分页、无排序参数；`profiles` 恒为空。
-  - 字段上限（`agent_id` 64、`profile` 64、`session_id` 256、`workspace` 4096 B、能力 16×64、`reason` 512 B）是注册表内部校验；`profile` 存在性、`runtime` 与 profile 映射、`workspace` 允许根目录不在注册表校验。
-  - 数据库打开/校验/写锁/IO 失败映射为 `unavailable`，未预期异常为 `internal`；`occupy`、`get`、`page` 以异常携带 `ErrorEnvelope`，其余写接口返回带错误的 `Ack`。
-- **剩余 low design 问题**见 13.2，集中在启动复位与调度核心启动恢复的顺序、`occupy` 无法探测 runtime 是否真的已启动、`session_id` 复用、共享写连接/锁的实现方式与外部只读连接细节；不影响本文与 golden 的接口与数据口径。
-
 ## 13. 未决问题
 
 ### 13.1 已决策
@@ -1063,13 +1039,13 @@ flowchart LR
 - **`page` 的 profile 补齐归 MCP**：`page` 返回空 `profiles`，MCP 工具面从 hub 配置读取 worker profile 补齐。理由：注册表不依赖配置 / 适配器，worker profile 由 hub 配置定义；`agent.list` 的链路已经在 [top_design.md](../top_design.md) 6.1 明确。
 - **扩展过滤字段**：`AgentQuery` 支持 `workspace`、`state`、`hibernated`，`page` 按交集过滤并按 `agent_id` 升序。理由：调度核心需要按 profile + workspace + 空闲（含休眠）复用 worker，索引 `ix_agents_profile_workspace_state` 支撑该查询。
 - **错误映射**：状态失败在 `occupy` 用 `false`，其余预期失败用 `invalid_argument` / `conflict` / `not_found`；数据库故障 `unavailable`；未预期异常 `internal`；不新增错误码。理由：只使用 [top_design.md](../top_design.md) 4.6 / 8 的集合，保持 MCP 工具面可统一转换。
-- **非本期边界**：不选人、不校验能力覆盖 / profile 存在性 / workspace 允许根目录、不推进任务状态、不管理进程与会话、不做心跳、不建模板目录、不做专用查看器；这些归属见 [proposal.md](../proposal.md) 与 [structure.md](../structure.md)。理由：本期只做 worker session 注册表与 SQLite 状态持有。
+- **非本期边界**：不选人、不校验能力覆盖 / profile 存在性 / workspace 允许根目录、不推进任务状态、不管理 runtime 与会话、不做心跳、不建模板目录、不做专用查看器；这些归属见 [proposal.md](../proposal.md) 与 [structure.md](../structure.md)。理由：本期只做 worker session 注册表与 SQLite 状态持有。
 
 ### 13.2 仍未决
 
 - **启动复位与调度核心启动恢复的顺序**：注册表启动复位只改 `agents`，把有会话的行置 `idle` + `hibernated=true`、清空 `current_task`；调度核心随后按 `tasks` 的 `running` / `blocked` 置失败并写触发。两步不在同一事务，启动中途崩溃或外部查看器在中间读取时可能看到「任务仍活动而 worker 已空闲」的中间态；是否需要一次联合恢复事务或明确的启动阶段标记，留给 low design。
 - **`occupy` 无法探测 runtime 是否已启动**：`occupy` 在约定前置条件（适配器已启动 / 恢复 runtime）下清 `hibernated`；注册表不能验证 SDK 进程是否真的存在。若调度核心或未来调用方违约，会把未恢复的休眠行标成在线忙碌，直到 `on_worker_lost` 或超时。是否增加显式的 `mark_active` / `resume` 确认接口（会扩展 top_design 6.3），还是坚持由调度核心保证前置条件，需与调度核心 / worker 适配器确认；本期按前置条件保证。
-- **`session_id` 是否可能被 SDK 复用**：`ux_agents_session_id` 要求同一 `session_id` 只能对应一行；如果恢复会话或新建会话时 SDK 复用旧 `session_id`，旧的 `offline` 或已覆盖行会与 `register` 冲突。需要确认 DSH / Claude Code 的会话号生命周期；若会复用，要约定先清理 / 覆盖旧行的归属规则（本期不删除行），这是与 worker 适配器 / [process_manager.md](process_manager.md) 相关的 low design。
+- **`session_id` 是否可能被 SDK 复用**：`ux_agents_session_id` 要求同一 `session_id` 只能对应一行；如果恢复会话或新建会话时 SDK 复用旧 `session_id`，旧的 `offline` 或已覆盖行会与 `register` 冲突。需要确认 DSH / Claude Code 的会话号生命周期；若会复用，要约定先清理 / 覆盖旧行的归属规则（本期不删除行），这是与 [runtime_adapters.md](runtime_adapters.md) 相关的 low design。
 - **`runtime` 与 profile 的一致性**：注册表只校验 `runtime` 为 `dsh` / `claude`，不核对它与 hub 配置 profile 的运行时类型是否一致；若配置修改或被错误传入，休眠恢复会按行的 `runtime` 选择适配器而 profile 可能已变。是否在 `register` 时核对、或在 profile 修改后的恢复路径上处理，留给调度核心 / 装配层确认。
 - **workspace 路径规范化**：注册表按原样保存绝对路径并做格式 / 长度校验；是否取真实路径、解析符号链接、处理尾斜杠与大小写差异，需要与 MCP 工具面、调度核心及任务账本统一，避免同一目录的不同字符串被视为不同 workspace 而多建 worker。
 - **共享写连接与锁的具体实现**：注册表与任务账本共用一个写连接串行，还是各持连接加统一写锁；共享打开/校验 helper 放在哪个包、关闭时谁先关；这些实现层问题未在本文固定，但必须保证两部件的写事务互斥、打开校验只有一套流程。

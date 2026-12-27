@@ -399,12 +399,6 @@ flowchart TD
 | `lead/inject` | 5.4、7.3、8.2、8.3 |
 | 无确认 / channel 未注册风险 | 5.5、8.3 |
 
-### 12.4 与上游文档的差异
-
-- 本设计按新的 worker SDK + lead 插件架构编写；Claude Code lead 的注入走 channel 事件。
-- Claude Code channel 的通知无处理确认；`delivered_at` 只表示写入传输层。hub 保留“已接受后不重试”的语义，但无法保证 lead 已读；DSH lead 插件另有显式 accepted 回执。
-- hub 侧运行时与 lead 注入适配器的规则见 [runtime_adapters.md](runtime_adapters.md)；Claude Code lead 注入由本文与 [dsh_lead_plugin.md](dsh_lead_plugin.md) 定义。
-
 ## 13. 未决问题
 
 ### 13.1 已决策

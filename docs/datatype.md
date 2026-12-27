@@ -1,7 +1,7 @@
 # 数据结构设计：用户任务、任务账本与注册表
 
 > 范围：任务账本（含用户任务与 lead 触发）与注册表的**持久化数据结构**，只列当前方案需要的 SQLite 表、字段、索引与约束。运行期临时对象（事务句柄、查询游标、在途注入等）不在这里展开，由实现按组件设计自行组织。
-> 上游依据：[structure.md](structure.md)、[top_design.md](top_design.md)、[任务账本设计](design/task_ledger.md)、[注册表设计](design/registry.md)。本文按「奥卡姆剃刀」收敛：能直接查已有表的，不另建表；能从配置装载的，不落库；能从其他字段派生的，不再存一份。与旧口径的差异与同步状态见第 6 节。
+> 上游依据：[structure.md](structure.md)、[top_design.md](top_design.md)、[任务账本设计](design/task_ledger.md)、[注册表设计](design/registry.md)。本文按「奥卡姆剃刀」收敛：能直接查已有表的，不另建表；能从配置装载的，不落库；能从其他字段派生的，不再存一份。
 
 ## 1. 设计约束
 
@@ -257,15 +257,3 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 | 最近变更 / 状态新鲜度 | `agents.updated_at` |
 
 `agents` 表只保留当前状态快照：hub 启动后，上一运行有会话的 worker 被置为空闲并标记休眠，因此打开查看器看到 `idle` + `hibernated = true` 表示会话可在下次点名时恢复；`offline` 行不可恢复。hub 是否在运行、runtime 是否存活不能从文件是否存在推断，需结合 `updated_at` 与审计日志。worker 状态的历史看审计日志，不在本表。
-
-## 6. 与上游文档的差异与同步状态
-
-本文是任务账本、注册表、用户任务与 lead 触发的持久化权威。本文已按新的 worker SDK、休眠会话与 workspace 口径修改，已同步到 [structure.md](structure.md)、[spec.md](spec.md)、[top_design.md](top_design.md) 与 [mcp.md](mcp.md)。与旧口径的差异如下：
-
-1. **worker profile 不落库**：worker profile 由 hub 配置定义，含运行时类型、能力、工具、权限、模型 / preset / Claude SDK 选项与凭据环境变量引用，不在 hub 中建表。
-2. **注册表保存休眠与恢复信息**：`agents` 增加 `runtime`、`workspace`、`hibernated`，`session_id` 在休眠时必须保留；hub 启动不重置为 `offline`，而是把有会话的 worker 置 `idle` + `hibernated = true`；`running` / `blocked` 任务失败并写 lead 触发；不自动恢复进程。
-3. **任务与会话绑定 workspace**：`tasks.workspace` 与 `agents.workspace` 非空；`task.assign` 校验允许根目录；同 profile、同 workspace 才能复用 / 恢复，换 workspace 必须新建 worker。
-4. **lead 触发改走插件**：`lead_triggers.delivered_at` 变为“lead 注入插件接受或写入”的时间；没有忙碌冲突，accepted 后不重试；Claude Code channel 未启用时可能静默丢弃，按 accepted 记录。
-5. **hub 重启**：活动任务（`running` / `blocked`）置 `failed` 并写 lead 触发；`queued` 不自动派发；休眠 worker 与未投递触发继续保留，不自动恢复进程或 worker。
-6. **组件设计同步**：`docs/design/` 下的 worker 适配器、进程管理、调度核心、注册表、任务账本、MCP 工具面、装配、审计与两个 lead 注入插件设计已按新口径同步；[proposal.md](proposal.md) 只保留非本期提案。
-7. **仍留 low design 的问题**：worker 适配器的会话存储布局、凭据环境变量注入、进程上限 / 回收宽限期 / 恢复超时；DSH `tool/call` 与审批的到达顺序；Claude Code channel 预览期约束；均见 [top_design.md](top_design.md) 第 12 节。

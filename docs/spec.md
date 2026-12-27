@@ -96,7 +96,7 @@ flowchart LR
 - worker runtime 的启动、恢复与结束都由 worker 适配器完成。hub 不直接拼接 DSH / Claude 的启动命令模板，但会按 worker profile 与 workspace 调用 SDK；profile 的运行时配置（DSH preset、模型、权限、凭据环境变量引用或 Claude SDK 选项）由 hub 配置提供。
 - hub 不开任何 TCP 端口。MCP 只在本机 Unix 域套接字 `state/run/mcp.sock` 上监听；lead 注入插件连接本机 `state/run/lead.sock`。两个目录都在 `state/run/` 下（目录权限 0700、socket 权限 0600）。
 - 本机同 uid 加 socket 文件权限是本期信任边界。MCP 传输只支持 stdio shim 加 Unix socket；lead 插件只接受同一用户的本机连接；Streamable HTTP、令牌鉴权、远程接入与部署形态属于可选传输，见 [proposal.md](proposal.md)。
-- hub 配置只放 hub 自身设置、lead 运行时与逻辑绑定、权限规则、worker profile、允许的 workspace 根目录、进程上限 / 回收宽限期等运行参数，以及凭据环境变量引用。**密钥值只走环境变量**，不写进配置文件、代码默认值、任务描述或审计。
+- hub 配置只放 hub 自身设置、lead 运行时与逻辑绑定、权限规则、worker profile、允许的 workspace 根目录等运行参数，以及凭据环境变量引用。**密钥值只走环境变量**，不写进配置文件、代码默认值、任务描述或审计。
 - 启动顺序：审计 → 任务账本 → 注册表 → 启动时恢复（把活动任务置失败、把有会话的 worker 置休眠、保留未投递触发）→ worker 适配器与 lead 注入适配器 → 调度核心 → MCP 工具面与 lead 桥接服务；关闭反向。lead 插件在用户 runtime 启动后异步连接，连接前触发留在队列。
 - 命令行只保留 `run`（前台启动 hub）与 `mcp --stdio`（Agent 接入桥）。本期不提供用户入口或额外的查询命令。
 
@@ -108,7 +108,7 @@ flowchart LR
 2. **选择或创建**：点名在册 worker 时复用它；若它处于休眠，先恢复同一会话；若在册但忙 / `offline` / 能力不覆盖 / workspace 不同，任务留在队列或按不可重试失败并写 lead 触发。点名 profile 时，调度核心先找同 profile、同 workspace 的 `idle` 或 `hibernated` worker，没有才通过 worker 适配器拉起新 runtime，分配新的 `agent_id` 并由 runtime 返回 `session_id`。
 3. **身份与登记**：新 worker 登记到注册表（`agents` 表，初始 `idle` / 随后 `busy`、`hibernated=false`；带 `runtime`、`profile`、`workspace`、`session_id`）。worker runtime 的 MCP shim 用同一 `agent_id` 发 `hub/hello`；worker 身份必须在注册表中，工具参数里的身份字段不作为判定依据。
 4. **派活**：调度核心占用空闲 worker 后，由 worker 适配器向 SDK 提交 prompt；任务置 `running`。DSH 的 `session/prompt` 与 Claude SDK 的输入都是入队语义，prompt 受理不等于轮次完成。worker 运行时的 MCP 工具调用经 shim 回 hub。
-5. **完成与回收**：worker 通过 `task.complete` 交付结果，任务置 `done`、释放占用并写 lead 触发。调度核心等该 worker 当前轮次空闲（或宽限超时）且没有新任务，再通过 worker 适配器结束 runtime 进程；会话保留，worker 置 `idle` + `hibernated=true`。如果在回收前被新任务占用，则取消回收。
+5. **完成与回收**：worker 通过 `task.complete` 交付结果，任务置 `done`、释放占用并写 lead 触发。调度核心等该 worker 当前轮次空闲且没有新任务，再通过 worker 适配器结束 runtime 进程；会话保留，worker 置 `idle` + `hibernated=true`。如果在回收前被新任务占用，则取消回收。
 6. **取消、超时与异常**：取消、轮次超时、权限 / 提问超时、runtime 崩溃时，worker 适配器结束当前 runtime（或由异常导致进程消失），但保存会话以便恢复；任务按状态机置 `cancelled` / `failed` / `blocked`。权限 / 提问超时的 `blocked` 任务仍占用 worker，直到 lead 取消或截止日到期。
 7. **恢复**：点名休眠 worker 时，调度核心先让适配器重新拉起 runtime 并恢复同一 `session_id`，成功后再占用并派活。恢复失败（会话缺失、损坏、版本不兼容、运行时不可用）时，worker 置 `offline`，任务置 `failed` 并写 lead 触发；lead 决定新建或改派。
 8. **复用与绑定**：同一 worker 可在同一 workspace 下跨 user_task 复用，上下文延续；不同 workspace 必须新建 worker。hub 不删除 worker 行，也不回收已保存的会话存储。
@@ -132,7 +132,7 @@ hub 有四条不同的通道，互不混用：
 | MCP 工具调用 | 调用工具的 lead 或 worker session | `mcp --stdio` shim → Unix socket → MCP 工具面；同步请求 / 响应。`task.wait` 在调用方当前 turn 内等待任务终态，最多 60 秒，到点返回当前快照。 | 不打断其他 session 的轮次；`task.wait` 只占用调用方当前 turn。 |
 | worker SDK 派活、取消与收流 | worker session | hub 的 worker 适配器拉起 / 恢复 DSH 或 Claude worker runtime，提交 prompt、处理 SDK 事件、审批 / 提问、取消与结束进程。 | 派活开启 worker 的一个 turn；一个 worker 同时只持有一个任务。 |
 | lead 触发注入 | 已有 lead session | 调度核心按 `lead_triggers.seq` 顺序组装 `LeadNotice`，lead 注入适配器渲染成 `LeadInjection` 后推给对应插件；插件返回 `accepted` / `unavailable`。 | DSH 忙时排队；Claude Code 忙时事件排队，下一轮合并处理；不出现 `conflict`。 |
-| worker 休眠 / 恢复 | worker session 的 runtime 进程 | 任务完成后等轮次空闲或宽限超时结束进程；再次点名时恢复同一会话。 | 回收只在没有新任务时发生；恢复失败由 lead 决定改派。 |
+| worker 休眠 / 恢复 | worker session 的 runtime 进程 | 任务完成后等轮次空闲结束进程；再次点名时恢复同一会话。 | 回收只在没有新任务时发生；恢复失败由 lead 决定改派。 |
 
 规则：
 
@@ -249,7 +249,7 @@ hub 只支持 DSH 与 Claude Code 两个 worker 运行时，不在 hub 中维护
 1. lead 在已有 session 中用 `user_task.open` 登记完整用户任务；`agent.list` 能看到在册 worker 与 hub 配置的 worker profile。
 2. lead 用 `task.assign` 带上 `workspace`，点名在册 worker 或 profile；hub 复用 / 恢复空闲或休眠 worker，必要时通过 SDK 拉起新 worker，并向其派活。
 3. worker 通过 `task.complete` 交付结果；调度核心不会把轮次结束当作完成；任务进入终态后，hub 写 `lead_triggers`，由对应 lead 注入插件写进 lead session。
-4. 任务完成后 worker 进程在轮次空闲 / 宽限后被回收，会话保留为 `hibernated`；再次点名可恢复同一 session，恢复失败则 worker `offline`、任务 `failed` 并通知 lead。
+4. 任务完成后 worker 进程在轮次空闲后被回收，会话保留为 `hibernated`；再次点名可恢复同一 session，恢复失败则 worker `offline`、任务 `failed` 并通知 lead。
 5. 权限 / 原生提问待决策能注入 lead，lead 用 `ask.pending` / `ask.answer` 回答；超时被拒绝并结束 worker，任务置 `blocked`；`user_task.finish` 在有活动子任务时返回 `conflict`。
 6. 全程只开本机 Unix socket（`mcp.sock` 与 `lead.sock`，0700 / 0600）、不开 TCP；状态落 SQLite 五张表，审计落 `state/audit/`；hub 重启不恢复在途任务，但保留休眠会话与未投递触发。
 
@@ -292,7 +292,7 @@ domain + errors
 
 以下问题不改变本期 golden 口径（[structure.md](structure.md)、[top_design.md](top_design.md)、[mcp.md](mcp.md)、[datatype.md](datatype.md)），留给 low design 或后续提案：
 
-- 两种 worker 适配器的会话存储布局、凭据环境变量注入方式、进程启动 / 恢复 / 结束超时、空闲回收宽限期与孤儿进程清理；hub 进程崩溃后遗留 worker 进程的处理。
+- 两种 worker 适配器的会话存储布局、凭据环境变量注入方式与启动 / 恢复 / 结束超时；进程治理（进程上限、pid / 孤儿清理、回收宽限与扫描）见 [proposal.md](proposal.md)。
 - worker profile 配置修改后，休眠会话恢复时采用旧配置快照还是最新 profile；运行时版本 / DSH preset 定义变化后的兼容处理。
 - DSH `approval/request` 与 `session.event` 的 `tool/call` 到达顺序、`callId` 缺失或参数过大的处理。
 - 两种 lead 插件的握手认证字段、重连退避、唯一 lead 绑定的实现细节与插件版本协商。
