@@ -12,6 +12,24 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 # ---------------------------------------------------------------------------
+# 标量类型别名（仅用于可读性，运行期就是内置类型）
+# ---------------------------------------------------------------------------
+
+UserTaskId = int
+TaskId = int
+AgentId = str
+ProfileName = str
+SessionId = str
+WorkspacePath = str
+QuestionId = str
+TraceId = str
+RoundId = str
+Seq = int
+Timestamp = str
+Sha256 = str
+Capability = str
+
+# ---------------------------------------------------------------------------
 # 枚举
 # ---------------------------------------------------------------------------
 
@@ -77,7 +95,7 @@ class ErrorCode(StrEnum):
 
 
 class StopReason(StrEnum):
-    """一次 ACP 轮次结束的原因。"""
+    """一次 worker 轮次结束的原因。"""
 
     END_TURN = "end_turn"
     MAX_TOKENS = "max_tokens"
@@ -87,10 +105,10 @@ class StopReason(StrEnum):
 
 
 class QuestionKind(StrEnum):
-    """待决策类型。"""
+    """待决策类型：权限与原生提问共用待决策记录。"""
 
     PERMISSION = "permission"
-    ELICITATION = "elicitation"
+    QUESTION = "question"
 
 
 class LeadTriggerKind(StrEnum):
@@ -102,6 +120,13 @@ class LeadTriggerKind(StrEnum):
     AWAITING_DECISION = "awaiting_decision"
 
 
+class RuntimeKind(StrEnum):
+    """worker 与 lead 注入所属的运行时类型。"""
+
+    DSH = "dsh"
+    CLAUDE = "claude"
+
+
 class AgentRole(StrEnum):
     """MCP 连接绑定身份的角色。"""
 
@@ -109,7 +134,7 @@ class AgentRole(StrEnum):
     WORKER = "worker"
 
 
-AUDIT_LAYERS: frozenset[str] = frozenset({"acp", "mcp", "sched", "ledger", "lead", "decision", "hub"})
+AUDIT_LAYERS: frozenset[str] = frozenset({"worker", "mcp", "sched", "ledger", "lead", "decision", "hub"})
 AUDIT_DIRECTIONS: frozenset[str] = frozenset({"in", "out", "internal"})
 
 
@@ -218,10 +243,11 @@ class RequestMeta:
 
 @dataclass(frozen=True, slots=True)
 class WorkerProfile:
-    """runtime 宿主预定义、只读提供的 worker 画像。"""
+    """hub 配置定义的 worker 画像（金标视图）。"""
 
-    name: str
-    capabilities: tuple[str, ...] = ()
+    name: ProfileName
+    runtime: RuntimeKind
+    capabilities: tuple[Capability, ...] = ()
     tools: tuple[str, ...] = ()
     permissions: tuple[str, ...] = ()
 
@@ -230,22 +256,28 @@ class WorkerProfile:
 class AgentDescriptor:
     """在册 worker session 的当前快照。"""
 
-    agent_id: str
-    profile: str
+    agent_id: AgentId
+    profile: ProfileName
+    runtime: RuntimeKind
+    workspace: WorkspacePath
+    updated_at: Timestamp
     role: str = "worker"
-    capabilities: tuple[str, ...] = ()
+    capabilities: tuple[Capability, ...] = ()
     state: AgentState = AgentState.IDLE
-    current_task: int | None = None
-    session_id: str | None = None
-    updated_at: str = ""
+    hibernated: bool = False
+    current_task: TaskId | None = None
+    session_id: SessionId | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class AgentQuery:
     """查询 worker session 的条件。"""
 
-    capability: str | None = None
-    profile: str | None = None
+    capability: Capability | None = None
+    profile: ProfileName | None = None
+    workspace: WorkspacePath | None = None
+    state: AgentState | None = None
+    hibernated: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,18 +292,18 @@ class AgentPage:
 class UserTask:
     """用户任务的根记录。"""
 
-    user_task_id: int
+    user_task_id: UserTaskId
     request: str
+    created_at: Timestamp
+    updated_at: Timestamp
     state: UserTaskState = UserTaskState.OPEN
-    created_at: str = ""
-    updated_at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class UserTaskReceipt:
     """user_task.open 的返回。"""
 
-    user_task_id: int
+    user_task_id: UserTaskId
     state: UserTaskState
 
 
@@ -281,30 +313,31 @@ class TaskSpec:
 
     goal: str
     acceptance: str
-    deadline: str
+    deadline: Timestamp
+    workspace: WorkspacePath
     worker: str
-    capabilities: tuple[str, ...] = ()
+    capabilities: tuple[Capability, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class Task:
     """账本里的 worker 子任务记录。"""
 
-    task_id: int
-    user_task_id: int
+    task_id: TaskId
+    user_task_id: UserTaskId
     spec: TaskSpec
+    created_at: Timestamp
+    updated_at: Timestamp
     state: TaskState = TaskState.QUEUED
-    assignee: str | None = None
+    assignee: AgentId | None = None
     attempts: int = 0
-    created_at: str = ""
-    updated_at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class TaskReceipt:
     """task.assign 的返回。"""
 
-    task_id: int
+    task_id: TaskId
     state: TaskState
     accepted: bool
     error: ErrorEnvelope | None = None
@@ -314,19 +347,19 @@ class TaskReceipt:
 class TaskEvent:
     """一次状态变化记录。"""
 
-    seq: int
-    task_id: int
+    seq: Seq
+    task_id: TaskId
     from_state: TaskState | None
     to_state: TaskState
     cause: str
-    at: str
+    at: Timestamp
 
 
 @dataclass(frozen=True, slots=True)
 class TaskResult:
     """worker 交结果。"""
 
-    task_id: int
+    task_id: TaskId
     summary: str
     refs: tuple[str, ...] = ()
     usage: dict[str, int] | None = None
@@ -345,8 +378,8 @@ class TaskFilter:
     """task.list 的查询条件。"""
 
     state: TaskState | None = None
-    worker: str | None = None
-    user_task_id: int | None = None
+    worker: AgentId | None = None
+    user_task_id: UserTaskId | None = None
     limit: int = 50
     cursor: str | None = None
 
@@ -363,36 +396,65 @@ class TaskListPage:
 class PermissionAsk:
     """worker 被拦时 hub 生成的问题。"""
 
-    question_id: str
-    task_id: int
-    agent_id: str
+    question_id: QuestionId
+    task_id: TaskId
+    agent_id: AgentId
     tool: str
+    options: tuple[PermissionDecision, ...]
+    expires_at: Timestamp
     command: str | None = None
     paths: tuple[str, ...] = ()
-    options: tuple[PermissionDecision, ...] = ()
-    expires_at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
-class ElicitationAsk:
-    """worker 用 elicitation 索取信息时 hub 生成的问题。"""
+class QuestionOption:
+    """原生提问中的一个可选项。"""
 
-    question_id: str
-    task_id: int
-    agent_id: str
-    message: str
-    schema: dict[str, object] = field(default_factory=dict)
-    expires_at: str = ""
+    label: str
+    description: str | None = None
+    preview: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionItem:
+    """原生提问中的一个问题项。"""
+
+    id: str
+    text: str
+    header: str | None = None
+    options: tuple[QuestionOption, ...] = ()
+    multi_select: bool = False
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionAsk:
+    """worker 使用运行时原生提问时 hub 生成的问题。"""
+
+    question_id: QuestionId
+    task_id: TaskId
+    agent_id: AgentId
+    questions: tuple[QuestionItem, ...]
+    expires_at: Timestamp
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionAnswer:
+    """lead 对原生提问中一项的回答。"""
+
+    id: str
+    selected: tuple[str, ...] = ()
+    custom: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PendingQuestion:
-    """ask.pending 返回的一条待决策。"""
+    """ask.pending 返回的一条待决策；权限与原生提问二选一。"""
 
     kind: QuestionKind
+    remaining_s: int
     permission: PermissionAsk | None = None
-    elicitation: ElicitationAsk | None = None
-    remaining_s: int = 0
+    question: QuestionAsk | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,70 +468,72 @@ class PendingPage:
 class DecisionAnswer:
     """lead 的答复请求体。"""
 
-    question_id: str
-    decision: PermissionDecision
-    text: str
+    question_id: QuestionId
     source: DecisionSource
+    decision: PermissionDecision | None = None
+    answers: tuple[QuestionAnswer, ...] = ()
+    text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class AuditRecord:
     """一条审计记录。seq / prev_hash / hash / args_hash 由审计层覆盖。"""
 
-    ts: str
+    ts: Timestamp
     layer: str
     kind: str
     actor: str
     target: str
     direction: str
     result: str
-    seq: int = 0
+    seq: Seq = 0
     schema_version: int = 1
-    task_id: int | None = None
-    user_task_id: int | None = None
-    trace_id: str | None = None
+    task_id: TaskId | None = None
+    user_task_id: UserTaskId | None = None
+    trace_id: TraceId | None = None
     method: str | None = None
-    args_hash: str | None = None
+    args_hash: Sha256 | None = None
     args: dict[str, object] | None = None
     duration_ms: int | None = None
-    prev_hash: str = ""
-    hash: str = ""
+    prev_hash: Sha256 = ""
+    hash: Sha256 = ""
 
 
 @dataclass(frozen=True, slots=True)
 class LeadTrigger:
     """lead_triggers 队列中的一条记录。"""
 
-    seq: int
-    user_task_id: int
-    task_id: int
+    seq: Seq
+    user_task_id: UserTaskId
+    task_id: TaskId
     kind: LeadTriggerKind
-    at: str
-    delivered_at: str | None = None
+    at: Timestamp
+    delivered_at: Timestamp | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class LeadNotice:
-    """ACP 客户端注入一条 lead 触发时携带的结构化消息。"""
+    """调度核心交给 lead 注入适配器的结构化消息。"""
 
-    user_task_id: int
-    task_id: int
+    user_task_id: UserTaskId
+    task_id: TaskId
+    trigger_seq: Seq
     kind: LeadTriggerKind
     task_state: TaskState
     request: str
+    at: Timestamp
     result: TaskResult | None = None
     reason: str | None = None
-    at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class LeadDelivery:
-    """notify_lead 的返回。"""
+    """notify_lead 的返回：``status`` 只取 ``accepted`` 或 ``unavailable``。"""
 
     status: str
-    session_id: str | None = None
+    at: Timestamp
+    session_id: SessionId | None = None
     error: ErrorEnvelope | None = None
-    at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,44 +550,64 @@ class DispatchOutcome:
     """dispatch 的返回。"""
 
     status: str
-    task_id: int
-    agent_id: str | None = None
+    task_id: TaskId
+    agent_id: AgentId | None = None
     error: ErrorEnvelope | None = None
     reason: str | None = None
-    retry_at: str | None = None
+    retry_at: Timestamp | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RoundOutcome:
     """一次 worker 轮次结束的回调参数。"""
 
-    task_id: int
+    agent_id: AgentId
+    task_id: TaskId
     stop_reason: StopReason
     error: ErrorEnvelope | None = None
-    round_id: str | None = None
-    session_id: str | None = None
-    trace_id: str | None = None
-    finished_at: str | None = None
+    round_id: RoundId | None = None
+    session_id: SessionId | None = None
+    trace_id: TraceId | None = None
+    finished_at: Timestamp | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PromptTicket:
-    """prompt 提交成功后的回执。"""
+    """prompt 提交成功后的回执；提交成功不等于轮次完成。"""
 
-    round_id: str
-    task_id: int | None
-    session_id: str
-    started_at: str
-    deadline_at: str
+    round_id: RoundId
+    session_id: SessionId
+    started_at: Timestamp
+    deadline_at: Timestamp
+    task_id: TaskId | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class SessionHandle:
-    """一类 ACP 会话的句柄。"""
+    """worker 适配器启动 / 恢复 worker 会话后的句柄。"""
 
-    session_id: str
-    agent_id: str
-    capabilities: tuple[str, ...] = ()
+    session_id: SessionId
+    agent_id: AgentId
+    runtime: RuntimeKind
+    workspace: WorkspacePath
+
+
+@dataclass(frozen=True, slots=True)
+class LeadHello:
+    """lead 注入插件连接 lead.sock 后发来的握手。"""
+
+    runtime: RuntimeKind
+    lead_id: str
+    protocol_version: int = 1
+    session_id: SessionId | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LeadInjection:
+    """hub 的 lead 注入适配器发给插件的已渲染注入内容。"""
+
+    text: str
+    meta: dict[str, str] = field(default_factory=dict)
 
 
 __all__ = [
@@ -533,18 +617,21 @@ __all__ = [
     "TERMINAL_TASK_STATES",
     "Ack",
     "AgentDescriptor",
+    "AgentId",
     "AgentPage",
     "AgentQuery",
     "AgentRole",
     "AgentState",
     "AuditRecord",
+    "Capability",
     "DecisionAnswer",
     "DecisionSource",
     "DispatchOutcome",
-    "ElicitationAsk",
     "ErrorCode",
     "ErrorEnvelope",
     "LeadDelivery",
+    "LeadHello",
+    "LeadInjection",
     "LeadNotice",
     "LeadTrigger",
     "LeadTriggerKind",
@@ -552,15 +639,27 @@ __all__ = [
     "PendingQuestion",
     "PermissionAsk",
     "PermissionDecision",
+    "ProfileName",
     "PromptTicket",
+    "QuestionAnswer",
+    "QuestionAsk",
+    "QuestionId",
+    "QuestionItem",
     "QuestionKind",
+    "QuestionOption",
     "RequestMeta",
+    "RoundId",
     "RoundOutcome",
+    "RuntimeKind",
+    "Seq",
     "SessionHandle",
+    "SessionId",
+    "Sha256",
     "StopReason",
     "Task",
     "TaskEvent",
     "TaskFilter",
+    "TaskId",
     "TaskListPage",
     "TaskReceipt",
     "TaskResult",
@@ -568,10 +667,14 @@ __all__ = [
     "TaskState",
     "TaskView",
     "TaskWaitResult",
+    "Timestamp",
+    "TraceId",
     "UserTask",
+    "UserTaskId",
     "UserTaskReceipt",
     "UserTaskState",
     "WorkerProfile",
+    "WorkspacePath",
     "add_seconds_ts",
     "format_ts",
     "is_valid_ts",

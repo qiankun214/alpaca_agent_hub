@@ -12,16 +12,22 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agent_hub import __version__
-from agent_hub.acp.client import AcpCallbacks, AcpClient, AcpConfig
-from agent_hub.acp.host import HostAdapter, UnixSocketHostAdapter
-from agent_hub.acp.permissions import PermissionConfig
 from agent_hub.audit import AuditConfig, AuditLog
-from agent_hub.config import DEFAULT_CONFIG_PATH, HubConfig, load_config
-from agent_hub.domain import ErrorCode, SessionHandle, utc_now_ts
+from agent_hub.config import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_MCP_ARGV_PREFIX,
+    HubConfig,
+    McpShimConfig,
+    WorkerAdapterConfig,
+    load_config,
+    resolve_worker_configs,
+)
+from agent_hub.domain import ErrorCode, utc_now_ts
 from agent_hub.errors import ConfigError, HubError, StartupError
 from agent_hub.hub.ledger import TaskLedger
 from agent_hub.hub.registry import Registry
-from agent_hub.hub.scheduler import Scheduler, SchedulerConfig
+from agent_hub.hub.scheduler import Scheduler, SchedulerConfig, StartupReport
+from agent_hub.lead import LeadInjector
 from agent_hub.mcp_server.tools import McpToolSurface
 from agent_hub.mcp_server.transport import (
     ConnectionRecord,
@@ -30,6 +36,7 @@ from agent_hub.mcp_server.transport import (
     McpSocketServer,
 )
 from agent_hub.observability import configure, get_logger
+from agent_hub.runtime import WorkerAdapterRouter
 from agent_hub.shim import ShimConfig, ShimProxy
 
 _LOG = get_logger("assembly")
@@ -40,15 +47,6 @@ DEFAULT_SHIM_ROLE_ENV = "ALPACA_AGENT_HUB_ROLE"
 DEFAULT_SHIM_CLIENT_ENV = "ALPACA_AGENT_HUB_CLIENT"
 
 
-@dataclass(frozen=True, slots=True)
-class RuntimeHostBinding:
-    """宿主提供的运行时绑定。"""
-
-    acp_entry: str
-    lead_session: SessionHandle | None = None
-    worker_profile_dir: str | None = None
-
-
 @dataclass
 class Hub:
     """组合根；只持有引用与生命周期状态。"""
@@ -57,23 +55,17 @@ class Hub:
     audit: AuditLog
     ledger: TaskLedger
     registry: Registry
-    acp_client: AcpClient
+    worker_adapter_router: WorkerAdapterRouter
+    lead_injector: LeadInjector
     scheduler: Scheduler
     mcp_tool_surface: McpToolSurface
     mcp_transport: McpSocketServer
-    host_binding: RuntimeHostBinding
     state: str = "building"
     shutdown_reason: str | None = None
     shutdown_failures: tuple[str, ...] = ()
     _stop_started: bool = False
     _stop_done: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-def resolve_host_binding(config: HubConfig) -> RuntimeHostBinding:
-    """解析宿主入口；lead 句柄与 profile 目录由 AcpClient 在 start 时向宿主取得。"""
-    if not config.runtime_host.acp_entry:
-        raise ConfigError("runtime_host.acp_entry 不能为空")
-    return RuntimeHostBinding(acp_entry=config.runtime_host.acp_entry)
+    recovery: StartupReport | None = None
 
 
 def setup_logging(config: HubConfig, level: str | None = None) -> None:
@@ -81,10 +73,9 @@ def setup_logging(config: HubConfig, level: str | None = None) -> None:
     configure(level or config.log_level, log_dir=config.log_dir)
 
 
-def build(config_path: str, *, host_adapter: HostAdapter | None = None) -> Hub:
+def build(config_path: str) -> Hub:
     """读取配置、构造部件与传输并接线；不打开资源、不启动线程。"""
     config = load_config(config_path)
-    binding = resolve_host_binding(config)
     audit = AuditLog(AuditConfig(dir=config.audit_dir))
     ledger = TaskLedger(
         config.hub_db_path,
@@ -93,51 +84,67 @@ def build(config_path: str, *, host_adapter: HostAdapter | None = None) -> Hub:
         read_pool_size=4,
     )
     registry = Registry(audit)
-    permissions = PermissionConfig.from_policy(config.permissions, timeout_s=config.question_timeout_s)
-    acp_config = AcpConfig(
-        session_open_timeout_s=config.start_timeout_s,
-        prompt_submit_timeout_s=10,
-        turn_timeout_s=1800,
-        mcp_socket=config.mcp_socket,
-        lead_agent_id=config.lead_identity,
+    runtime_configs = resolve_worker_configs(config)
+    # argv_prefix 由适配器在 open / resume 时补上 --socket / --agent-id / --role worker；
+    # 默认前缀依赖 PATH 中已安装的 alpaca_agent_hub 控制台脚本（随本包安装）。
+    shim_config = McpShimConfig(socket_path=config.mcp_socket, argv_prefix=DEFAULT_MCP_ARGV_PREFIX)
+    adapter_config = WorkerAdapterConfig(
+        profiles=runtime_configs,
+        mcp_shim=shim_config,
+        permissions=config.permissions,
+        # 启动 / 恢复沿用 hub 的启动等待上限；stop / prompt / turn 上限用适配器默认值。
+        start_timeout_s=config.startup_timeout_s,
+        resume_timeout_s=config.startup_timeout_s,
     )
-    adapter = host_adapter or UnixSocketHostAdapter(config.runtime_host.acp_entry)
-    acp_client = AcpClient(acp_config, permissions, adapter, audit)
+    router = WorkerAdapterRouter(adapter_config, audit)
+    lead_injector = LeadInjector(config.lead, audit)
+    # 调度核心的队列、重试与等待上限全部沿用 docs/design/assembly.md 的默认值。
     scheduler = Scheduler(
         ledger,
         registry,
-        acp_client,
+        router,
+        lead_injector,
         audit,
-        SchedulerConfig(prompt_timeout_s=10, round_timeout_s=3600),
+        config=SchedulerConfig(),
+        profiles=config.profiles(),
+        allowed_workspace_roots=config.allowed_workspace_roots,
     )
-    tool_surface = McpToolSurface(ledger, registry, scheduler, acp_client, audit)
+    tool_surface = McpToolSurface(
+        ledger,
+        registry,
+        scheduler,
+        router,
+        audit,
+        profiles_provider=config.profiles,
+        allowed_workspace_roots=config.allowed_workspace_roots,
+    )
     scheduler.set_wake_task(tool_surface.wake_task)
-    acp_client.set_callbacks(
-        AcpCallbacks(
-            on_round_finished=scheduler.on_round_finished,
-            on_session_closed=scheduler.on_session_closed,
-            track_question=scheduler.track_question,
-            on_permission_timeout=scheduler.on_permission_timeout,
-        )
-    )
     transport = McpSocketServer(
         config.mcp_socket,
-        config.lead_identity,
+        config.lead.lead_id,
         lookup_worker=lambda agent_id: registry.get(agent_id) is not None,
         frame_handler=tool_surface.handle_frame,
         on_disconnect=tool_surface.connection_closed,
         audit=audit,
+    )
+    # worker 适配器的轮次 / 空闲 / 丢失 / 待决策事件回调调度核心。
+    router.set_callbacks(
+        on_round_finished=scheduler.on_round_finished,
+        on_worker_idle=scheduler.on_worker_idle,
+        on_worker_lost=scheduler.on_worker_lost,
+        track_question=scheduler.track_question,
+        on_question_timeout=scheduler.on_question_timeout,
     )
     return Hub(
         config=config,
         audit=audit,
         ledger=ledger,
         registry=registry,
-        acp_client=acp_client,
+        worker_adapter_router=router,
+        lead_injector=lead_injector,
         scheduler=scheduler,
         mcp_tool_surface=tool_surface,
         mcp_transport=transport,
-        host_binding=binding,
     )
 
 
@@ -169,12 +176,22 @@ class AuditRecordFactory:
         )
 
 
+def recover_on_start(hub: Hub) -> StartupReport:
+    """启动恢复：先把有会话 worker 复位为休眠，再把活动任务置 failed。
+
+    只调用账本与注册表的公开接口；不自动派发 queued、不恢复 worker runtime。
+    """
+    hub.registry.reset_startup_sessions()
+    return hub.scheduler.recover_on_startup()
+
+
 async def start(hub: Hub) -> None:
     """按固定顺序启动；任一步失败按已启动逆序回滚。"""
     if hub.state != "building":
         raise StartupError("hub", "hub 状态不是 building，不能重复启动", code=ErrorCode.CONFLICT)
     started: list[str] = []
     component = "audit"
+    recovery: StartupReport | None = None
     try:
         hub.audit.open()
         started.append("audit")
@@ -183,27 +200,48 @@ async def start(hub: Hub) -> None:
         started.append("ledger")
         component = "registry"
         hub.registry.attach(hub.ledger.storage)
-        hub.registry.reset_stale_sessions()
         started.append("registry")
-        component = "acp_client"
-        await hub.acp_client.start()
-        started.append("acp_client")
+        component = "worker_adapter_router"
+        await hub.worker_adapter_router.start()
+        started.append("worker_adapter_router")
         component = "scheduler"
         await hub.scheduler.start()
         started.append("scheduler")
-        component = "mcp"
+        component = "recover"
+        recovery = recover_on_start(hub)
+        started.append("recover")
+        component = "mcp_tool_surface"
         hub.mcp_tool_surface.set_closing(False)
+        started.append("mcp_tool_surface")
+        component = "mcp_transport"
         await hub.mcp_transport.start()
-        started.append("mcp")
+        started.append("mcp_transport")
+        component = "lead_injector"
+        await hub.lead_injector.start()
+        started.append("lead_injector")
     except BaseException as exc:
-        rollback_ok = await _rollback(hub, started)
         hub.state = "failed"
+        rollback_ok = await _rollback(hub, started)
         raise StartupError(
             component,
             exc,
             started=tuple(started),
             rollback_ok=rollback_ok,
         ) from exc
+    hub.recovery = recovery
+    if recovery is not None:
+        _safe_audit(
+            hub,
+            kind="hub.recover",
+            actor="hub",
+            target="hub",
+            args={
+                "running_failed": recovery.running_failed,
+                "blocked_failed": recovery.blocked_failed,
+                "queued_left": recovery.queued_left,
+                "pending_triggers": recovery.pending_triggers,
+            },
+        )
     _safe_audit(
         hub,
         kind="hub.start",
@@ -211,8 +249,10 @@ async def start(hub: Hub) -> None:
         target="hub",
         args={
             "config": hub.config.config_path,
-            "mcp_socket": hub.config.mcp_socket,
             "state_dir": hub.config.state_dir,
+            "mcp_socket": hub.config.mcp_socket,
+            "lead_socket": hub.config.lead_socket,
+            "component_order": list(started),
         },
     )
     hub.state = "running"
@@ -222,13 +262,22 @@ async def _rollback(hub: Hub, started: list[str]) -> bool:
     ok = True
     for name in reversed(started):
         try:
-            if name == "mcp":
-                hub.mcp_tool_surface.set_closing(True)
+            if name == "lead_injector":
+                await hub.lead_injector.stop()
+            elif name == "mcp_transport":
                 await hub.mcp_transport.stop()
+            elif name == "mcp_tool_surface":
+                hub.mcp_tool_surface.set_closing(True)
+            elif name == "recover":
+                # 启动恢复只经公开接口改写账本与注册表状态，没有需要撤销的资源。
+                continue
             elif name == "scheduler":
                 await hub.scheduler.stop()
-            elif name == "acp_client":
-                await hub.acp_client.stop()
+            elif name == "worker_adapter_router":
+                await hub.worker_adapter_router.stop()
+            elif name == "registry":
+                # 注册表与账本共享存储，随 ledger.close 一起释放。
+                continue
             elif name == "ledger":
                 hub.ledger.close()
             elif name == "audit":
@@ -236,10 +285,18 @@ async def _rollback(hub: Hub, started: list[str]) -> bool:
                     _safe_audit(hub, kind="hub.start_failed", actor="hub", target="hub")
                 except Exception:
                     ok = False
-                ack = hub.audit.flush()
-                if not ack.ok:
+                try:
+                    ack = hub.audit.flush()
+                    if not ack.ok:
+                        ok = False
+                except Exception:
+                    _LOG.exception("启动回滚刷写审计失败")
                     ok = False
-                hub.audit.close()
+                try:
+                    hub.audit.close()
+                except Exception:
+                    _LOG.exception("启动回滚关闭审计失败")
+                    ok = False
         except Exception:
             _LOG.exception("启动回滚步骤失败：%s", name)
             ok = False
@@ -279,13 +336,17 @@ async def stop(hub: Hub) -> None:
     except Exception as exc:
         record(f"mcp_tool_surface: {type(exc).__name__}")
     try:
+        await hub.lead_injector.stop()
+    except Exception as exc:
+        record(f"lead_injector: {type(exc).__name__}")
+    try:
         await hub.scheduler.stop()
     except Exception as exc:
         record(f"scheduler: {type(exc).__name__}")
     try:
-        await hub.acp_client.stop()
+        await hub.worker_adapter_router.stop()
     except Exception as exc:
-        record(f"acp_client: {type(exc).__name__}")
+        record(f"worker_adapter_router: {type(exc).__name__}")
     try:
         hub.ledger.close()
     except Exception as exc:
@@ -442,10 +503,9 @@ __all__ = [
     "HelloReply",
     "Hub",
     "McpHello",
-    "RuntimeHostBinding",
     "build",
     "main",
-    "resolve_host_binding",
+    "recover_on_start",
     "setup_logging",
     "start",
     "stop",

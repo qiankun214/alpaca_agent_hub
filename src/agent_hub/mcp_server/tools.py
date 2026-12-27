@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_hub.acp.client import AcpClient
 from agent_hub.audit import AuditLog
 from agent_hub.domain import (
     TERMINAL_TASK_STATES,
@@ -16,10 +17,12 @@ from agent_hub.domain import (
     AgentQuery,
     AgentRole,
     AuditRecord,
+    DecisionAnswer,
     DecisionSource,
     ErrorCode,
     ErrorEnvelope,
     PermissionDecision,
+    QuestionAnswer,
     RequestMeta,
     Task,
     TaskFilter,
@@ -32,9 +35,10 @@ from agent_hub.domain import (
     TaskWaitResult,
     UserTaskReceipt,
     UserTaskState,
+    WorkerProfile,
     utc_now_ts,
 )
-from agent_hub.errors import AcpError, AuditError, HubError
+from agent_hub.errors import AuditError, HubError
 from agent_hub.hub.ledger import TaskLedger
 from agent_hub.hub.registry import Registry
 from agent_hub.hub.scheduler import Scheduler
@@ -140,11 +144,21 @@ def _schema(properties: dict[str, object], required: list[str]) -> dict[str, obj
 _STRING = {"type": "string"}
 _INT = {"type": "integer"}
 _BOOL = {"type": "boolean"}
+_QUESTION_ANSWER = {
+    "type": "object",
+    "properties": {
+        "id": _STRING,
+        "selected": {"type": "array", "items": _STRING},
+        "custom": {"type": ["string", "null"]},
+    },
+    "required": ["id"],
+    "additionalProperties": True,
+}
 
 TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         "agent.list",
-        "查看在册 worker session 与 runtime 宿主 worker profile。",
+        "查看在册 worker（含 runtime、workspace 与休眠状态）及 hub 配置的 worker profile。",
         _schema({"capability": {"type": ["string", "null"]}}, []),
         (AgentRole.LEAD, AgentRole.WORKER),
     ),
@@ -156,23 +170,24 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         "task.assign",
-        "在指定用户任务下点名 worker session 或 worker profile 建子任务并入队。",
+        "在指定用户任务下点名 worker session 或 worker profile，带 workspace 建子任务并入队。",
         _schema(
             {
                 "user_task_id": _INT,
                 "goal": _STRING,
                 "acceptance": _STRING,
                 "deadline": _STRING,
+                "workspace": _STRING,
                 "worker": _STRING,
                 "capabilities": {"type": "array", "items": _STRING},
             },
-            ["user_task_id", "goal", "acceptance", "deadline", "worker"],
+            ["user_task_id", "goal", "acceptance", "deadline", "workspace", "worker"],
         ),
         (AgentRole.LEAD,),
     ),
     ToolSpec(
         "task.status",
-        "查询任务当前状态、占用者与最近状态变化。",
+        "查询任务当前状态、占用者、workspace 与最近状态变化。",
         _schema({"task_id": _INT}, ["task_id"]),
         (AgentRole.LEAD, AgentRole.WORKER),
     ),
@@ -207,7 +222,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         "task.cancel",
-        "lead 撤回任务，取消当前轮次并释放占用。",
+        "lead 撤回任务，结束 worker runtime 并保留会话，释放占用。",
         _schema({"task_id": _INT, "reason": _STRING}, ["task_id", "reason"]),
         (AgentRole.LEAD,),
     ),
@@ -225,7 +240,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         "ask.pending",
-        "查看等待回答的权限与 elicitation 请求。",
+        "查看等待回答的权限请求与原生提问。",
         _schema({"task_id": {"type": ["integer", "null"]}}, []),
         (AgentRole.LEAD,),
     ),
@@ -235,11 +250,12 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         _schema(
             {
                 "question_id": _STRING,
-                "decision": _STRING,
+                "decision": {"type": ["string", "null"]},
+                "answers": {"type": "array", "items": _QUESTION_ANSWER},
                 "text": _STRING,
                 "source": _STRING,
             },
-            ["question_id", "decision", "text", "source"],
+            ["question_id", "source"],
         ),
         (AgentRole.LEAD,),
     ),
@@ -266,14 +282,20 @@ class McpToolSurface:
         ledger: TaskLedger,
         registry: Registry,
         scheduler: Scheduler,
-        acp: AcpClient,
+        worker_adapter: Any,
         audit: AuditLog,
+        *,
+        profiles_provider: Callable[[], tuple[WorkerProfile, ...]] | None = None,
+        allowed_workspace_roots: tuple[str, ...] = (),
     ) -> None:
+        # worker_adapter 以 duck typing 注入，只使用 pending / resolve，避免依赖 runtime 实现。
         self._ledger = ledger
         self._registry = registry
         self._scheduler = scheduler
-        self._acp = acp
+        self._worker_adapter = worker_adapter
         self._audit = audit
+        self._profiles_provider = profiles_provider
+        self._allowed_workspace_roots = tuple(os.path.realpath(root) for root in allowed_workspace_roots)
         self._idempotency: dict[tuple[str, str], IdempotencyEntry] = {}
         self._waits: dict[int, TaskWaitEntry] = {}
         self._closing = False
@@ -575,8 +597,28 @@ class McpToolSurface:
     # ------------------------------------------------------------------
     # 参数校验
     # ------------------------------------------------------------------
-    @staticmethod
-    def _validate_args(tool: str, raw: dict[str, Any]) -> dict[str, Any]:
+    def _validate_workspace(self, raw: dict[str, Any]) -> str:
+        workspace = _require_str(raw, "workspace")
+        if utf8_size(workspace) > 4096:
+            raise _ToolFailure("workspace 不超过 4096 B", code=ErrorCode.INVALID_ARGUMENT)
+        if not os.path.isabs(workspace):
+            raise _ToolFailure("workspace 必须是绝对路径", code=ErrorCode.INVALID_ARGUMENT)
+        try:
+            exists = os.path.isdir(workspace)
+        except (OSError, ValueError):
+            exists = False
+        if not exists:
+            raise _ToolFailure("workspace 不存在或不是目录", code=ErrorCode.INVALID_ARGUMENT)
+        resolved = os.path.realpath(workspace)
+        for root in self._allowed_workspace_roots:
+            try:
+                if os.path.commonpath((resolved, root)) == root:
+                    return workspace
+            except ValueError:
+                continue
+        raise _ToolFailure("workspace 不在允许根目录内", code=ErrorCode.INVALID_ARGUMENT)
+
+    def _validate_args(self, tool: str, raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise _ToolFailure("arguments 必须是对象", code=ErrorCode.INVALID_ARGUMENT)
         if tool == "agent.list":
@@ -600,6 +642,7 @@ class McpToolSurface:
             deadline = _require_str(raw, "deadline")
             if not _is_ts(deadline) or deadline <= utc_now_ts():
                 raise _ToolFailure("deadline 必须是晚于当前时间的 UTC 时间", code=ErrorCode.INVALID_ARGUMENT)
+            workspace = self._validate_workspace(raw)
             worker = _require_str(raw, "worker")
             if not worker:
                 raise _ToolFailure("worker 不能为空", code=ErrorCode.INVALID_ARGUMENT)
@@ -615,6 +658,7 @@ class McpToolSurface:
                 "goal": goal,
                 "acceptance": acceptance,
                 "deadline": deadline,
+                "workspace": workspace,
                 "worker": worker,
                 "capabilities": tuple(capabilities),
             }
@@ -704,20 +748,51 @@ class McpToolSurface:
             return {"task_id": task_id}
         if tool == "ask.answer":
             question_id = _require_str(raw, "question_id")
-            decision_raw = _require_str(raw, "decision")
-            try:
-                decision = PermissionDecision(decision_raw)
-            except ValueError as exc:
-                raise _ToolFailure("decision 非法", code=ErrorCode.INVALID_ARGUMENT) from exc
-            text = _require_str(raw, "text", allow_empty=True)
-            if utf8_size(text) > 4096:
-                raise _ToolFailure("text 不超过 4 KiB", code=ErrorCode.INVALID_ARGUMENT)
             source_raw = _require_str(raw, "source")
             if source_raw not in {DecisionSource.LEAD.value, DecisionSource.USER.value}:
                 raise _ToolFailure("source 只接受 lead 或 user", code=ErrorCode.INVALID_ARGUMENT)
+            decision_raw = raw.get("decision")
+            decision: PermissionDecision | None = None
+            if decision_raw is not None:
+                if not isinstance(decision_raw, str):
+                    raise _ToolFailure("decision 必须是字符串或 null", code=ErrorCode.INVALID_ARGUMENT)
+                try:
+                    decision = PermissionDecision(decision_raw)
+                except ValueError as exc:
+                    raise _ToolFailure("decision 非法", code=ErrorCode.INVALID_ARGUMENT) from exc
+            answers_raw = raw.get("answers", [])
+            if answers_raw is None:
+                answers_raw = []
+            if not isinstance(answers_raw, list):
+                raise _ToolFailure("answers 必须是对象数组", code=ErrorCode.INVALID_ARGUMENT)
+            answers: list[QuestionAnswer] = []
+            for item in answers_raw:
+                if not isinstance(item, dict):
+                    raise _ToolFailure("answers 每项必须是对象", code=ErrorCode.INVALID_ARGUMENT)
+                answer_id = _require_str(item, "id")
+                selected_raw = item.get("selected", [])
+                if selected_raw is None:
+                    selected_raw = []
+                if not isinstance(selected_raw, list) or any(not isinstance(label, str) for label in selected_raw):
+                    raise _ToolFailure("answers.selected 必须是字符串数组", code=ErrorCode.INVALID_ARGUMENT)
+                custom_raw = item.get("custom")
+                if custom_raw is not None:
+                    if not isinstance(custom_raw, str):
+                        raise _ToolFailure("answers.custom 必须是字符串或 null", code=ErrorCode.INVALID_ARGUMENT)
+                    if utf8_size(custom_raw) > 2 * 1024:
+                        raise _ToolFailure("answers.custom 不超过 2 KiB", code=ErrorCode.INVALID_ARGUMENT)
+                answers.append(QuestionAnswer(id=answer_id, selected=tuple(selected_raw), custom=custom_raw))
+            if decision is not None and answers:
+                raise _ToolFailure("decision 与 answers 不能同时填写", code=ErrorCode.INVALID_ARGUMENT)
+            text = raw.get("text", "")
+            if not isinstance(text, str):
+                raise _ToolFailure("text 必须是字符串", code=ErrorCode.INVALID_ARGUMENT)
+            if utf8_size(text) > 4096:
+                raise _ToolFailure("text 不超过 4 KiB", code=ErrorCode.INVALID_ARGUMENT)
             return {
                 "question_id": question_id,
                 "decision": decision,
+                "answers": tuple(answers),
                 "text": text,
                 "source": DecisionSource(source_raw),
             }
@@ -737,10 +812,16 @@ class McpToolSurface:
     async def _tool_agent_list(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResultEnvelope:
         query = AgentQuery(capability=args.get("capability"))
         page = self._registry.page(query)
-        try:
-            profiles = self._acp.worker_profiles()
-        except AcpError as exc:
-            return _err(exc.code, exc.message, exc.details)
+        if self._profiles_provider is None:
+            profiles: tuple[WorkerProfile, ...] = ()
+        else:
+            try:
+                profiles = tuple(self._profiles_provider())
+            except HubError as exc:
+                return ToolResultEnvelope(ok=False, error=exc.envelope)
+            except Exception:
+                _LOG.exception("读取 worker profile 目录失败")
+                return _err(ErrorCode.UNAVAILABLE, "worker profile 目录不可用")
         return _ok(AgentPage(agents=page.agents, profiles=profiles))
 
     async def _tool_user_task_open(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResultEnvelope:
@@ -757,6 +838,7 @@ class McpToolSurface:
             goal=args["goal"],
             acceptance=args["acceptance"],
             deadline=args["deadline"],
+            workspace=args["workspace"],
             worker=args["worker"],
             capabilities=tuple(args.get("capabilities") or ()),
         )
@@ -872,16 +954,17 @@ class McpToolSurface:
         return ToolResultEnvelope(ok=False, error=ack.error or ErrorEnvelope(ErrorCode.INTERNAL, "结束用户任务失败"))
 
     async def _tool_ask_pending(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResultEnvelope:
-        return _ok(self._acp.pending(args.get("task_id")))
+        return _ok(self._worker_adapter.pending(args.get("task_id")))
 
     async def _tool_ask_answer(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResultEnvelope:
-        ack = await self._acp.resolve(
-            args["question_id"],
-            args["decision"],
-            args["text"],
-            args["source"],
-            self._meta(ctx),
+        answer = DecisionAnswer(
+            question_id=args["question_id"],
+            source=args["source"],
+            decision=args["decision"],
+            answers=tuple(args.get("answers") or ()),
+            text=args["text"],
         )
+        ack = await self._worker_adapter.resolve(answer.question_id, answer, self._meta(ctx))
         if ack.ok:
             return _ok()
         return ToolResultEnvelope(ok=False, error=ack.error or ErrorEnvelope(ErrorCode.INTERNAL, "回答待决策失败"))

@@ -22,12 +22,20 @@ from agent_hub.domain import (
 from agent_hub.errors import LedgerError
 from agent_hub.hub.ledger import TaskLedger
 
+_WORKSPACE = "/work/project"
 
-def _spec(deadline: str, worker: str = "w1", capabilities: tuple[str, ...] = ()) -> TaskSpec:
+
+def _spec(
+    deadline: str,
+    worker: str = "w1",
+    capabilities: tuple[str, ...] = (),
+    workspace: str = _WORKSPACE,
+) -> TaskSpec:
     return TaskSpec(
         goal="目标",
         acceptance="验收",
         deadline=deadline,
+        workspace=workspace,
         worker=worker,
         capabilities=capabilities,
     )
@@ -47,8 +55,10 @@ def test_user_task_and_task_lifecycle(ledger_stack, meta: RequestMeta) -> None:
     )
     assert task.state is TaskState.QUEUED
     assert task.attempts == 0
+    assert task.spec.workspace == _WORKSPACE
     events = ledger.events(task.task_id)
     assert len(events) == 1 and events[0].from_state is None and events[0].to_state is TaskState.QUEUED
+    assert ledger.task(task.task_id).spec == task.spec
 
     running = ledger.transition(task.task_id, TaskState.RUNNING, "dispatched", utc_now_ts(), meta, "a1")
     assert running.to_state is TaskState.RUNNING
@@ -147,6 +157,7 @@ def test_lead_triggers_and_pagination(ledger_stack, meta: RequestMeta) -> None:
     assert len(page1.tasks) == 2 and page1.next_cursor is not None
     page2 = ledger.page(TaskFilter(user_task_id=user2.user_task_id, limit=2, cursor=page1.next_cursor))
     assert len(page2.tasks) == 2
+    assert all(item.spec.workspace == _WORKSPACE for item in page1.tasks + page2.tasks)
     seen = {task.task_id for task in page1.tasks + page2.tasks}
     assert seen.issubset({task.task_id for task in created})
 
@@ -157,10 +168,11 @@ def test_quota_validation(ledger_stack, meta: RequestMeta) -> None:
     with pytest.raises(LedgerError) as exc:
         ledger.create_task(
             user_task.user_task_id,
-            _spec(add_seconds_ts(utc_now_ts(), 60)).__class__(
+            TaskSpec(
                 goal="g" * (8 * 1024 + 1),
                 acceptance="a",
                 deadline=add_seconds_ts(utc_now_ts(), 60),
+                workspace=_WORKSPACE,
                 worker="w",
             ),
             meta,
@@ -173,8 +185,29 @@ def test_quota_validation(ledger_stack, meta: RequestMeta) -> None:
                 goal="g",
                 acceptance="a",
                 deadline=(utc_now() - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                workspace=_WORKSPACE,
                 worker="w",
             ),
+            meta,
+        )
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        "",
+        "relative/path",
+        "/" + "a" * 4096,
+    ],
+)
+def test_workspace_validation(ledger_stack, meta: RequestMeta, workspace: str) -> None:
+    ledger, _registry = ledger_stack
+    user_task = ledger.open_user_task("x", meta)
+    with pytest.raises(LedgerError) as exc:
+        ledger.create_task(
+            user_task.user_task_id,
+            _spec(add_seconds_ts(utc_now_ts(), 60), workspace=workspace),
             meta,
         )
     assert exc.value.code is ErrorCode.INVALID_ARGUMENT

@@ -126,24 +126,40 @@ class RegistryError(HubError):
     """注册表的领域异常。"""
 
 
-class AcpError(HubError):
-    """ACP 协议层或宿主入口错误。"""
+class _EnvelopeError(HubError):
+    """同时支持 ``(code, message)``、``(ErrorEnvelope)`` 与 HubError 风格关键字构造。"""
 
     def __init__(
         self,
-        code: ErrorCode | ErrorEnvelope,
+        error: ErrorCode | ErrorEnvelope | str = ErrorCode.INTERNAL,
         message: str = "",
         *,
+        code: ErrorCode | None = None,
         details: dict[str, str] | None = None,
     ) -> None:
-        if isinstance(code, ErrorEnvelope):
-            envelope = code
-            Exception.__init__(self, envelope.message)
-            self.message = envelope.message
-            self.code = envelope.code
-            self.details = envelope.details
+        if isinstance(error, ErrorEnvelope):
+            resolved_code = error.code if code is None else code
+            resolved_message = message or error.message
+            resolved_details = error.details if details is None else details
+        elif isinstance(error, ErrorCode):
+            resolved_code = error if code is None else code
+            resolved_message = message or resolved_code.value
+            resolved_details = details
+        elif isinstance(error, str):
+            resolved_code = code if code is not None else ErrorCode.INTERNAL
+            resolved_message = message or error or resolved_code.value
+            resolved_details = details
         else:
-            super().__init__(message or code.value, code=code, details=details)
+            raise TypeError(f"不支持的错误参数类型：{type(error).__name__}")
+        super().__init__(resolved_message, code=resolved_code, details=resolved_details)
+
+
+class WorkerAdapterError(_EnvelopeError):
+    """worker 运行时适配器（DSH / Claude Code SDK）错误，携带 ErrorEnvelope。"""
+
+
+class LeadBridgeError(_EnvelopeError):
+    """lead 注入桥接（lead.sock）错误，携带 ErrorEnvelope。"""
 
 
 class AuditError(HubError):
@@ -174,14 +190,15 @@ class PermissionDenied(HubError):
 
 
 __all__ = [
-    "AcpError",
     "AuditError",
     "ConfigError",
     "HubError",
+    "LeadBridgeError",
     "LedgerError",
     "PermissionDenied",
     "ProtocolError",
     "RegistryError",
     "StartupError",
     "StorageError",
+    "WorkerAdapterError",
 ]

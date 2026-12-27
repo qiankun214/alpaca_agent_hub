@@ -3,27 +3,28 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from agent_hub.acp.client import AcpClient
 from agent_hub.audit import AuditConfig, AuditLog
 from agent_hub.domain import (
     Ack,
+    ErrorCode,
+    ErrorEnvelope,
     LeadDelivery,
     LeadNotice,
     PendingPage,
     PromptTicket,
     RequestMeta,
+    RuntimeKind,
     SessionHandle,
-    TaskState,
     TaskView,
-    TaskWaitResult,
     WorkerProfile,
     add_seconds_ts,
     utc_now_ts,
 )
-from agent_hub.errors import AcpError
+from agent_hub.errors import WorkerAdapterError
 from agent_hub.hub.ledger import TaskLedger
 from agent_hub.hub.registry import Registry
 
@@ -47,44 +48,91 @@ def ledger_stack(tmp_path: Path, audit_log: AuditLog) -> tuple[TaskLedger, Regis
     ledger.open()
     registry = Registry(audit_log)
     registry.attach(ledger.storage)
-    registry.reset_stale_sessions()
+    registry.reset_startup_sessions()
     yield ledger, registry
     ledger.close()
 
 
-class FakeAcp:
-    """供调度核心与工具面测试使用的进程内 ACP 替身。"""
+@pytest.fixture
+def work_root(tmp_path: Path) -> Path:
+    root = tmp_path / "work"
+    root.mkdir()
+    return root
 
-    def __init__(self) -> None:
-        self.profiles: tuple[WorkerProfile, ...] = (WorkerProfile(name="worker-profile", capabilities=("python",)),)
-        self.notices: list[LeadNotice] = []
-        self.prompts: list[tuple[str, str, int | None]] = []
-        self.cancels: list[str] = []
-        self.closed: list[str] = []
-        self.deliver_status = "delivered"
+
+@pytest.fixture
+def profiles() -> tuple[WorkerProfile, ...]:
+    return (
+        WorkerProfile(
+            name="worker-profile",
+            runtime=RuntimeKind.DSH,
+            capabilities=("python",),
+        ),
+        WorkerProfile(
+            name="claude-profile",
+            runtime=RuntimeKind.CLAUDE,
+            capabilities=("review",),
+        ),
+    )
+
+
+class FakeWorkerAdapter:
+    """供调度核心与工具面测试使用的 worker 适配器替身。"""
+
+    def __init__(self, profiles: tuple[WorkerProfile, ...] = ()) -> None:
+        self.profile_runtimes = {item.name: item.runtime for item in profiles}
+        self.sessions: list[tuple[str, str, str]] = []
+        self.resumed: list[tuple[str, str, str, str]] = []
+        self.prompts: list[tuple[SessionHandle, str, int | None]] = []
+        self.stops: list[tuple[SessionHandle, str]] = []
         self.pending_page = PendingPage()
         self.resolve_ack = Ack(ok=True)
-        self.resolves: list[tuple[str, object, str, object]] = []
+        self.resolves: list[tuple[str, Any]] = []
+        self.raise_open: BaseException | None = None
+        self.raise_resume: BaseException | None = None
+        self.raise_prompt: BaseException | None = None
+        self.raise_stop: BaseException | None = None
         self.session_seq = 0
         self.round_seq = 0
-        self.raise_profiles: AcpError | None = None
-        self.raise_new_session: AcpError | None = None
-        self.raise_prompt: AcpError | None = None
 
-    def worker_profiles(self) -> tuple[WorkerProfile, ...]:
-        if self.raise_profiles is not None:
-            raise self.raise_profiles
-        return self.profiles
+    def _handle(self, agent_id: str, session_id: str, profile: str, workspace: str) -> SessionHandle:
+        return SessionHandle(
+            session_id=session_id,
+            agent_id=agent_id,
+            runtime=self.profile_runtimes.get(profile, RuntimeKind.DSH),
+            workspace=workspace,
+        )
 
-    async def new_worker_session(self, agent_id: str, profile: str, meta: RequestMeta) -> SessionHandle:
-        if self.raise_new_session is not None:
-            raise self.raise_new_session
+    async def open_worker(
+        self,
+        agent_id: str,
+        profile: str,
+        workspace: str,
+        meta: RequestMeta,
+    ) -> SessionHandle:
+        if self.raise_open is not None:
+            raise self.raise_open
         self.session_seq += 1
-        return SessionHandle(session_id=f"s-{self.session_seq}", agent_id=agent_id, capabilities=("python",))
+        session_id = f"s-{self.session_seq}"
+        self.sessions.append((agent_id, profile, workspace))
+        return self._handle(agent_id, session_id, profile, workspace)
+
+    async def resume_worker(
+        self,
+        agent_id: str,
+        session_id: str,
+        profile: str,
+        workspace: str,
+        meta: RequestMeta,
+    ) -> SessionHandle:
+        if self.raise_resume is not None:
+            raise self.raise_resume
+        self.resumed.append((agent_id, session_id, profile, workspace))
+        return self._handle(agent_id, session_id, profile, workspace)
 
     async def prompt(
         self,
-        session: str,
+        handle: SessionHandle,
         text: str,
         meta: RequestMeta,
         task_id: int | None = None,
@@ -94,53 +142,70 @@ class FakeAcp:
             raise self.raise_prompt
         self.round_seq += 1
         now = utc_now_ts()
-        self.prompts.append((session, text, task_id))
+        self.prompts.append((handle, text, task_id))
         return PromptTicket(
             round_id=f"r-{task_id}-{self.round_seq}-1",
             task_id=task_id,
-            session_id=session,
+            session_id=handle.session_id,
             started_at=now,
             deadline_at=add_seconds_ts(now, timeout_s or 3600),
         )
 
-    async def cancel(self, session: str, reason: str, meta: RequestMeta) -> Ack:
-        self.cancels.append(session)
+    async def stop_worker(self, handle: SessionHandle, reason: str, meta: RequestMeta) -> Ack:
+        if self.raise_stop is not None:
+            raise self.raise_stop
+        self.stops.append((handle, reason))
         return Ack(ok=True)
-
-    async def close(self, session: str, reason: str, meta: RequestMeta) -> Ack:
-        self.closed.append(session)
-        return Ack(ok=True)
-
-    async def notify_lead(self, notice: LeadNotice, meta: RequestMeta) -> LeadDelivery:
-        self.notices.append(notice)
-        session_id = "lead-session" if self.deliver_status != "unavailable" else None
-        return LeadDelivery(status=self.deliver_status, session_id=session_id, at=utc_now_ts())
 
     def pending(self, task_id: int | None = None) -> PendingPage:
         return self.pending_page
 
-    async def resolve(
-        self,
-        question_id: str,
-        decision: object,
-        text: str,
-        source: object,
-        meta: RequestMeta,
-    ) -> Ack:
-        self.resolves.append((question_id, decision, text, source))
+    async def resolve(self, question_id: str, answer: Any, meta: RequestMeta) -> Ack:
+        self.resolves.append((question_id, answer))
         return self.resolve_ack
 
-    def make_wait_result(self, view: TaskView, timed_out: bool = False) -> TaskWaitResult:
-        return TaskWaitResult(task=view, timed_out=timed_out)
+    def fail(self, code: ErrorCode = ErrorCode.UNAVAILABLE, message: str = "fake failure") -> WorkerAdapterError:
+        return WorkerAdapterError(code, message)
+
+
+class FakeLeadInjector:
+    """lead 注入适配器替身。"""
+
+    def __init__(self) -> None:
+        self.notices: list[LeadNotice] = []
+        self.status = "accepted"
+        self.error: ErrorEnvelope | None = None
+
+    async def notify_lead(self, notice: LeadNotice, meta: RequestMeta) -> LeadDelivery:
+        self.notices.append(notice)
+        if self.status == "accepted":
+            return LeadDelivery(status="accepted", at=utc_now_ts(), session_id="lead-session")
+        return LeadDelivery(
+            status="unavailable",
+            at=utc_now_ts(),
+            error=self.error or ErrorEnvelope(ErrorCode.UNAVAILABLE, "lead unavailable"),
+        )
 
 
 @pytest.fixture
-def fake_acp() -> FakeAcp:
-    return FakeAcp()
+def fake_worker(profiles: tuple[WorkerProfile, ...]) -> FakeWorkerAdapter:
+    return FakeWorkerAdapter(profiles)
 
 
 @pytest.fixture
-async def scheduler_stack(ledger_stack: tuple[TaskLedger, Registry], audit_log: AuditLog, fake_acp: FakeAcp):
+def fake_lead() -> FakeLeadInjector:
+    return FakeLeadInjector()
+
+
+@pytest.fixture
+async def scheduler_stack(
+    ledger_stack: tuple[TaskLedger, Registry],
+    audit_log: AuditLog,
+    fake_worker: FakeWorkerAdapter,
+    fake_lead: FakeLeadInjector,
+    profiles: tuple[WorkerProfile, ...],
+    work_root: Path,
+):
     from agent_hub.hub.scheduler import Scheduler, SchedulerConfig
 
     ledger, registry = ledger_stack
@@ -152,9 +217,10 @@ async def scheduler_stack(ledger_stack: tuple[TaskLedger, Registry], audit_log: 
     scheduler = Scheduler(
         ledger,
         registry,
-        fake_acp,  # type: ignore[arg-type]
+        fake_worker,
+        fake_lead,
         audit_log,
-        SchedulerConfig(
+        config=SchedulerConfig(
             max_dispatch_tries=2,
             backoff_base_s=0,
             backoff_max_s=0,
@@ -162,13 +228,23 @@ async def scheduler_stack(ledger_stack: tuple[TaskLedger, Registry], audit_log: 
             lead_retry_max_s=0,
         ),
         wake_task=wake,
+        profiles=profiles,
+        allowed_workspace_roots=(str(work_root),),
     )
     await scheduler.start()
-    yield ledger, registry, scheduler, fake_acp, woken
+    yield ledger, registry, scheduler, fake_worker, fake_lead, woken
     await scheduler.stop()
 
 
-def make_task(ledger: TaskLedger, meta: RequestMeta, deadline: str | None = None):
+def make_task(
+    ledger: TaskLedger,
+    meta: RequestMeta,
+    workspace: Path,
+    *,
+    worker: str = "worker-profile",
+    capabilities: tuple[str, ...] = ("python",),
+    deadline: str | None = None,
+):
     from agent_hub.domain import TaskSpec
 
     user_task = ledger.open_user_task("完整用户任务", meta)
@@ -178,12 +254,13 @@ def make_task(ledger: TaskLedger, meta: RequestMeta, deadline: str | None = None
             goal="实现功能",
             acceptance="测试通过",
             deadline=deadline or add_seconds_ts(utc_now_ts(), 60),
-            worker="worker-profile",
-            capabilities=("python",),
+            workspace=str(workspace),
+            worker=worker,
+            capabilities=capabilities,
         ),
         meta,
     )
     return user_task, task
 
 
-__all__ = ["AcpClient", "FakeAcp", "TaskState", "make_task"]
+__all__ = ["FakeLeadInjector", "FakeWorkerAdapter", "make_task"]
