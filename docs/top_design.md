@@ -888,7 +888,7 @@ sequenceDiagram
 
 ## 12. 留给 low design 的问题
 
-各组件设计文档（`docs/design/`）仍保留旧一轮的拆分口径，需按本 top design 与 [structure.md](structure.md) 同步；本期数据、接口与工具契约分别以 [datatype.md](datatype.md)、本文和 [mcp.md](mcp.md) 为准。
+各组件设计文档（`docs/design/`）已按本 top design 与 [structure.md](structure.md) 同步；本期数据、接口与工具契约分别以 [datatype.md](datatype.md)、本文和 [mcp.md](mcp.md) 为准。
 
 仍未决、留给 low design 或后续迭代：
 
@@ -902,4 +902,3 @@ sequenceDiagram
 - worker session 创建 / 复用、关闭、丢失处理与同 profile 池化的具体实现；hub 不管理 runtime 进程；独立 ACP 子进程 worker 模式见 [proposal.md](proposal.md)。
 - 用户任务原文不截断时，传输与 SQLite 层的错误如何映射为 `invalid_argument` / `unavailable`，不能静默裁剪。
 - 审计日志的只读查看方式（直接读 JSON Lines 还是后续 CLI）、过滤、校验与保留期；这些不影响本期运行。
-- 旧组件设计文档（`mcp_tool_surface`、`scheduler`、`registry`、`acp_client`、`task_ledger`、`audit_log`、`assembly`）与新组件的对齐顺序；`event_entry`、`dashboard_export` 已不在本期。

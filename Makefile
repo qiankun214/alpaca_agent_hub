@@ -24,8 +24,8 @@ check:           ## 提交前跑一遍：lint + 单测
 	$(MAKE) lint
 	$(MAKE) test
 
-run:             ## 启动 hub（读取 configs/agents.toml）
-	$(UV) run agent-hub run
+run:             ## 启动 hub（按目标设计实现后可用）
+	$(UV) run alpaca_agent_hub run
 
 clean:           ## 清掉缓存，不动 .venv
 	rm -rf .pytest_cache .ruff_cache
