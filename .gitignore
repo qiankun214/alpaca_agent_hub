@@ -17,9 +17,9 @@ state/
 logs/
 .tools/
 
-# 本地配置与密钥，示例见 .env.example 与 configs/agents.example.toml
+# 本地配置与密钥，示例见 .env.example 与 configs/hub.example.toml
 .env
-configs/agents.toml
+configs/hub.toml
 
 # 编辑器
 .idea/

@@ -6,7 +6,7 @@
 
 ## 现在能做什么
 
-仓库目前还是早期骨架，与 `docs/` 中的目标设计尚未对齐；实现以 `docs/spec.md` 与 golden 文档为准。当前代码包含配置加载、领域模型，以及 `hub/rooms.py`、`hub/delivery.py`、`acp/` 等旧模块与 ACP/MCP 包骨架；`configs/agents.example.toml` 仍是旧启动模板（`command` / `args` / `env`），待按新架构（hub 配置定义 worker profile、lead 绑定、workspace roots）重写。新架构的 worker 运行时、lead 注入插件、休眠恢复与 MCP 11 工具都尚未实现。
+当前 dev 代码仍按旧 ACP 宿主模型实现（`src/agent_hub/acp/` 等），与本分支 `docs/` 的原生 SDK 目标尚未对齐；本 MR 只更新设计文档，代码迁移尚未开始。实现以 `docs/spec.md` 与 golden 文档为准。现有代码已具备旧 ACP 版本的 run、`mcp --stdio` shim、旧 11 个工具与 5 张表；新架构要求的 worker 适配器、lead 注入插件、`lead.sock`、workspace 绑定与休眠恢复尚未实现。
 
 ## 快速开始
 
@@ -22,15 +22,15 @@ make check                          # 跑 lint 与单元测试
 ```bash
 make test      # 单元测试
 make fmt       # 格式化
-make run       # 启动 hub（按目标设计实现后可用；当前 run 子命令尚未实现）
+make run       # 启动 hub（默认读 configs/hub.toml；当前为旧 ACP 版本）
 ```
 
-目标设计里的 CLI 只有 `alpaca_agent_hub run`（前台启动 hub）与 `alpaca_agent_hub mcp --stdio`（Agent 接入桥）；当前骨架尚未提供 `mcp --stdio`。
+目标设计里的 CLI 只有 `alpaca_agent_hub run`（前台启动 hub）与 `alpaca_agent_hub mcp --stdio`（Agent 接入桥）；当前旧 ACP 版本也提供这两个入口。
 
 ## 配置
 
-hub 配置给出 hub 自身设置、lead 运行时与逻辑 `lead_id` 绑定、权限规则、worker profile、允许的 workspace 根目录等运行参数。worker profile 由 hub 配置定义，含运行时类型、能力、工具、权限，以及 DSH preset / 模型 / 权限或 Claude SDK 选项的映射；hub 不在 SQLite 建 profile 表。密钥只走环境变量或 `.env`，不写进配置文件、任务描述、SQLite 或审计；lead 运行时的凭据由用户自己的运行时管理。仓库里的配置示例仍是早期模板，待按新设计调整。
+hub 配置给出 hub 自身设置、lead 运行时与逻辑 `lead_id` 绑定、权限规则、worker profile、允许的 workspace 根目录等运行参数。worker profile 由 hub 配置定义，含运行时类型、能力、工具、权限，以及 DSH preset / 模型 / 权限或 Claude SDK 选项的映射；hub 不在 SQLite 建 profile 表。密钥只走环境变量或 `.env`，不写进配置文件、任务描述、SQLite 或审计；lead 运行时的凭据由用户自己的运行时管理。当前代码示例仍是旧 ACP 宿主配置，待按新设计调整。
 
 ## 本机 IPC，不开 TCP 端口（目标设计）
 
-按 `docs/` 的目标设计，hub 只开两个本机 Unix 域套接字：`state/run/mcp.sock` 给 lead / worker session 经 `alpaca_agent_hub mcp --stdio` shim 接入，`state/run/lead.sock` 给 DSH lead 插件或 Claude Code channel 插件连接；目录权限 `0700`、socket 文件 `0600`，全流程不开 TCP 端口。当前代码尚未实现这些传输（见「现在能做什么」）。
+按 `docs/` 的目标设计，hub 只开两个本机 Unix 域套接字：`state/run/mcp.sock` 给 lead / worker session 经 `alpaca_agent_hub mcp --stdio` shim 接入，`state/run/lead.sock` 给 DSH lead 插件或 Claude Code channel 插件连接；目录权限 `0700`、socket 文件 `0600`，全流程不开 TCP 端口。当前旧 ACP 版本已实现 `mcp.sock` 与 ACP 宿主接入，`lead.sock` 与新 SDK 架构尚未实现（见「现在能做什么」）。

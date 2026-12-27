@@ -40,7 +40,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 
 ## 目录
 
-当前代码仍是早期骨架，与 `docs/` 目标设计未对齐；下表按目标设计列模块（`runtime/`、`lead/` 未实现，`acp/` 等旧模块待清理），以 `docs/` 为准。
+当前 dev 代码仍是旧 ACP 宿主模型的实现，尚未迁移到本分支 `docs/` 的原生 SDK 目标；下表按目标设计列模块（`runtime/`、`lead/` 未实现），实现以 `docs/` 为准。
 
 | 路径 | 放什么 |
 | --- | --- |
@@ -49,7 +49,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 | `src/agent_hub/lead/` | 目标设计：lead 注入适配器与 `lead.sock` 桥接 |
 | `src/agent_hub/hub/` | 编排核心：注册表、调度、任务账本、存储 |
 | `src/agent_hub/mcp_server/` | MCP 服务端与工具目录 |
-| `src/agent_hub/acp/` | 早期 ACP 骨架，待清理 |
+| `src/agent_hub/acp/` | 当前旧 ACP 宿主接入实现，待按新架构迁移 |
 | `tests/unit/` | 纯逻辑测试，不碰网络与真实 SDK / 子进程 |
 | `tests/integration/` | 真实进程 / SDK 测试，打 integration 标记 |
 | `configs/` | 本机配置示例（目标配置待调整）；实际配置不入库 |
@@ -62,7 +62,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 ```bash
 bash scripts/bootstrap_env.sh   # 装 uv + Python 3.12 到 .tools/
 make check                      # lint + 单测
-make run                        # 启动 hub（按目标设计实现后可用；当前 run 尚未实现）
+make run                        # 启动 hub（默认读 configs/hub.toml；当前为旧 ACP 版本）
 ```
 
 依赖只走 uv，禁 conda；密钥只放 `.env`。
