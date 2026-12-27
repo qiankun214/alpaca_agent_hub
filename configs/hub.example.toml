@@ -1,26 +1,59 @@
 # 复制为 configs/hub.toml 后按本机实际环境修改；hub.toml 不入库。
-# 这里只描述 hub 自身与 runtime 宿主入口，不保存 worker 的启动命令、参数、工作目录或环境变量。
+# 这里只描述 hub 自身、lead 绑定、worker profile 与凭据环境变量名。
+# 密钥只通过 env_refs 引用环境变量名，值放在环境或仓库根 .env。
+# 字段与校验规则见 docs/design/assembly.md 5.1。
 
 [hub]
 state_dir = "state"
-# Unix 域套接字，目录 0700、文件 0600；路径不超过 100 字节
 mcp_socket = "state/run/mcp.sock"
+lead_socket = "state/run/lead.sock"
 log_level = "info"
 shutdown_grace_s = 10
-start_timeout_s = 30
-question_timeout_s = 180
+startup_timeout_s = 30
+# 以下三项省略时由 state_dir 派生：
+# hub_db_path = "state/hub.db"
+# audit_dir = "state/audit"
+# log_dir = "state/logs"
 
-# 唯一可接受的 lead 身份；lead 不登记进 agents 表。
 [lead]
-agent_id = "lead-main"
+runtime = "dsh"              # dsh 或 claude
+lead_id = "main"             # 唯一可接受的逻辑 lead 身份
 
-# runtime 宿主多会话 ACP 入口。默认适配器支持 unix:/path/to/host.sock。
-# 宿主还需实现 host/binding，返回已有 lead session 句柄与只读 worker profile 目录。
-[runtime_host]
-acp_entry = "unix:/run/user/1000/alpaca-agent-host.sock"
-
-# 权限规则：deny 只能加严，不能放宽；lead_autonomous 是交由 lead 自治判断的类别。
 [permissions]
-allow = []
-deny = []
-lead_autonomous = []
+allow_rules = []             # 规则放行
+deny_rules = []              # 硬性拒绝；只能加严
+lead_autonomy = []           # 可由 lead 自治答复
+timeout_s = 180              # 权限 / 原生提问待决策超时
+pending_max = 8              # 每个 worker 同时挂起的待决策上限
+allow_always_max = 32        # 每个 worker 会话的 allow_always 记录上限
+
+[workspace]
+allowed_roots = ["/srv/work"]  # workspace 必须落在这些绝对根目录下
+
+[[worker_profiles]]
+name = "dsh-worker"
+runtime = "dsh"
+capabilities = ["python", "docs"]
+tools = []
+permissions = []
+env_refs = ["DEEPSEEK_API_KEY"]
+
+[worker_profiles.dsh]
+preset = "standard"
+model = "deepseek-chat"
+permissions = []
+tools = []
+
+[[worker_profiles]]
+name = "claude-worker"
+runtime = "claude"
+capabilities = ["python", "review"]
+tools = []
+permissions = []
+env_refs = ["ANTHROPIC_API_KEY"]
+
+[worker_profiles.claude]
+agent = "reviewer"
+model = "claude-sonnet-4"
+permissions = []
+sdk_options = {}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -45,6 +46,7 @@ _ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
 }
 _GOAL_LIMIT = 8 * 1024
 _ACCEPTANCE_LIMIT = 2 * 1024
+_WORKSPACE_LIMIT = 4096
 _CAUSE_LIMIT = 512
 _SUMMARY_LIMIT = 16 * 1024
 _REFS_MAX = 32
@@ -95,6 +97,16 @@ def _check_text(value: object, name: str, limit: int | None, interface: str, *, 
         raise _invalid(f"{name} 必须是非空字符串", interface)
     if limit is not None and utf8_size(value) > limit:
         raise _invalid(f"{name} 超过 {limit} 字节上限", interface)
+    return value
+
+
+def _check_workspace(value: object, interface: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise _invalid("workspace 必须是非空绝对路径", interface)
+    if utf8_size(value) > _WORKSPACE_LIMIT:
+        raise _invalid(f"workspace 超过 {_WORKSPACE_LIMIT} 字节上限", interface)
+    if not os.path.isabs(value) or any(char == "\x00" or ord(char) < 32 for char in value):
+        raise _invalid("workspace 必须是绝对路径且不含控制字符", interface)
     return value
 
 
@@ -263,6 +275,7 @@ class TaskLedger:
             goal=str(row["goal"]),
             acceptance=str(row["acceptance"]),
             deadline=str(row["deadline"]),
+            workspace=str(row["workspace"]),
             worker=str(row["worker"]),
             capabilities=_decode_json_list(row["capabilities"]),
         )
@@ -405,6 +418,7 @@ class TaskLedger:
             raise _invalid("spec 类型非法", interface)
         goal = _check_text(spec.goal, "goal", _GOAL_LIMIT, interface)
         acceptance = _check_text(spec.acceptance, "acceptance", _ACCEPTANCE_LIMIT, interface)
+        workspace = _check_workspace(spec.workspace, interface)
         worker = _check_text(spec.worker, "worker", None, interface)
         capabilities = self._validate_capabilities(spec.capabilities, interface)
         created_at = utc_now_ts() if at is None else _require_ts(at, "at", interface)
@@ -422,11 +436,21 @@ class TaskLedger:
                 cursor = conn.execute(
                     """
                     INSERT INTO tasks(
-                        user_task_id, goal, acceptance, deadline, worker, capabilities, state,
+                        user_task_id, goal, acceptance, deadline, workspace, worker, capabilities, state,
                         assignee, attempts, result_summary, result_refs, result_usage, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'queued', NULL, 0, NULL, NULL, NULL, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, 0, NULL, NULL, NULL, ?, ?)
                     """,
-                    (user_task_id, goal, acceptance, deadline, worker, capabilities_json, created_at, created_at),
+                    (
+                        user_task_id,
+                        goal,
+                        acceptance,
+                        deadline,
+                        workspace,
+                        worker,
+                        capabilities_json,
+                        created_at,
+                        created_at,
+                    ),
                 )
                 task_id = int(cursor.lastrowid)
                 event_cursor = conn.execute(
@@ -444,6 +468,7 @@ class TaskLedger:
                 goal=goal,
                 acceptance=acceptance,
                 deadline=deadline,
+                workspace=workspace,
                 worker=worker,
                 capabilities=tuple(capabilities),
             ),

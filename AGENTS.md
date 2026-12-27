@@ -40,19 +40,18 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 
 ## 目录
 
-当前 dev 代码仍是旧 ACP 宿主模型的实现，尚未迁移到本分支 `docs/` 的原生 SDK 目标；下表按目标设计列模块（`runtime/`、`lead/` 未实现），实现以 `docs/` 为准。
+本期原生 SDK worker 与 hub 侧 lead 注入实现已落地；lead 注入插件在 DSH / Claude Code 运行时侧，不在本 Python 包内。实现以 `docs/` 为准。
 
 | 路径 | 放什么 |
 | --- | --- |
-| `src/agent_hub/` | 包主体：领域模型、配置、异常、日志、命令行入口 |
-| `src/agent_hub/runtime/` | 目标设计：worker 适配器（DSH / Claude SDK，启动 / 恢复 / 结束、派活、权限与原生提问） |
-| `src/agent_hub/lead/` | 目标设计：lead 注入适配器与 `lead.sock` 桥接 |
+| `src/agent_hub/` | 包主体：领域模型、配置、异常、审计、存储、装配与命令行入口 |
+| `src/agent_hub/runtime/` | worker 适配器（DSH / Claude SDK，启动 / 恢复 / 结束、派活、权限与原生提问、共享待决策层） |
+| `src/agent_hub/lead/` | hub 侧 lead 注入适配器与 `lead.sock` 桥接 |
 | `src/agent_hub/hub/` | 编排核心：注册表、调度、任务账本、存储 |
 | `src/agent_hub/mcp_server/` | MCP 服务端与工具目录 |
-| `src/agent_hub/acp/` | 当前旧 ACP 宿主接入实现，待按新架构迁移 |
 | `tests/unit/` | 纯逻辑测试，不碰网络与真实 SDK / 子进程 |
 | `tests/integration/` | 真实进程 / SDK 测试，打 integration 标记 |
-| `configs/` | 本机配置示例（目标配置待调整）；实际配置不入库 |
+| `configs/` | 本机配置示例；实际配置不入库 |
 | `scripts/` | 开发脚本（环境引导等） |
 | `docs/` | 规格、架构、接口与组件设计文档 |
 | `.github/workflows/` | CI：lint 与单测 |
@@ -62,7 +61,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 ```bash
 bash scripts/bootstrap_env.sh   # 装 uv + Python 3.12 到 .tools/
 make check                      # lint + 单测
-make run                        # 启动 hub（默认读 configs/hub.toml；当前为旧 ACP 版本）
+make run                        # 启动 hub（默认读 configs/hub.toml）
 ```
 
 依赖只走 uv，禁 conda；密钥只放 `.env`。

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -30,6 +31,7 @@ INDEX_NAMES: frozenset[str] = frozenset(
         "ix_lead_triggers_pending",
         "ux_agents_current_task",
         "ux_agents_session_id",
+        "ix_agents_profile_workspace_state",
     }
 )
 
@@ -50,6 +52,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         goal TEXT NOT NULL,
         acceptance TEXT NOT NULL,
         deadline TEXT NOT NULL,
+        workspace TEXT NOT NULL CHECK (workspace <> ''),
         worker TEXT NOT NULL,
         capabilities TEXT NOT NULL,
         state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'blocked', 'done', 'failed', 'cancelled')),
@@ -90,17 +93,21 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     """
     CREATE TABLE agents (
-        agent_id TEXT PRIMARY KEY,
+        agent_id TEXT PRIMARY KEY NOT NULL,
         profile TEXT NOT NULL,
+        runtime TEXT NOT NULL CHECK (runtime IN ('dsh', 'claude')),
         role TEXT NOT NULL DEFAULT 'worker' CHECK (role = 'worker'),
         capabilities TEXT NOT NULL,
+        workspace TEXT NOT NULL CHECK (workspace <> ''),
         state TEXT NOT NULL DEFAULT 'idle' CHECK (state IN ('idle', 'busy', 'offline')),
+        hibernated INTEGER NOT NULL DEFAULT 0 CHECK (hibernated IN (0, 1)),
         current_task INTEGER REFERENCES tasks(task_id),
         session_id TEXT,
         updated_at TEXT NOT NULL,
         CHECK (state <> 'busy' OR (current_task IS NOT NULL AND session_id IS NOT NULL)),
         CHECK (state <> 'idle' OR (current_task IS NULL AND session_id IS NOT NULL)),
-        CHECK (state <> 'offline' OR current_task IS NULL)
+        CHECK (state <> 'offline' OR (current_task IS NULL AND hibernated = 0)),
+        CHECK (hibernated = 0 OR (state IN ('idle', 'busy') AND session_id IS NOT NULL))
     )
     """,
     "CREATE UNIQUE INDEX ux_tasks_active_assignee ON tasks(assignee) WHERE state IN ('running', 'blocked')",
@@ -112,7 +119,74 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX ix_lead_triggers_pending ON lead_triggers(seq) WHERE delivered_at IS NULL",
     "CREATE UNIQUE INDEX ux_agents_current_task ON agents(current_task) WHERE current_task IS NOT NULL",
     "CREATE UNIQUE INDEX ux_agents_session_id ON agents(session_id) WHERE session_id IS NOT NULL",
+    "CREATE INDEX ix_agents_profile_workspace_state ON agents(profile, workspace, state, hibernated)",
 )
+
+_EXPECTED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "user_tasks": ("user_task_id", "request", "state", "created_at", "updated_at"),
+    "tasks": (
+        "task_id",
+        "user_task_id",
+        "goal",
+        "acceptance",
+        "deadline",
+        "workspace",
+        "worker",
+        "capabilities",
+        "state",
+        "assignee",
+        "attempts",
+        "result_summary",
+        "result_refs",
+        "result_usage",
+        "created_at",
+        "updated_at",
+    ),
+    "task_events": ("seq", "task_id", "from_state", "to_state", "cause", "at"),
+    "lead_triggers": ("seq", "user_task_id", "task_id", "kind", "at", "delivered_at"),
+    "agents": (
+        "agent_id",
+        "profile",
+        "runtime",
+        "role",
+        "capabilities",
+        "workspace",
+        "state",
+        "hibernated",
+        "current_task",
+        "session_id",
+        "updated_at",
+    ),
+}
+
+_PRIMARY_KEYS: dict[str, str] = {
+    "user_tasks": "user_task_id",
+    "tasks": "task_id",
+    "task_events": "seq",
+    "lead_triggers": "seq",
+    "agents": "agent_id",
+}
+
+_OBJECT_RE = re.compile(r"^create\s+(table|unique\s+index|index)\s+([a-z0-9_]+)")
+
+
+def _normalize_sql(statement: str) -> str:
+    return " ".join(statement.split()).lower()
+
+
+def _build_expected_objects() -> dict[str, tuple[str, str]]:
+    objects: dict[str, tuple[str, str]] = {}
+    for statement in _SCHEMA_STATEMENTS:
+        normalized = _normalize_sql(statement)
+        match = _OBJECT_RE.match(normalized)
+        if match is None:  # pragma: no cover - 代码常量
+            raise RuntimeError("schema 语句无法解析")
+        kind = "table" if match.group(1) == "table" else "index"
+        objects[match.group(2)] = (kind, normalized)
+    return objects
+
+
+_SCHEMA_OBJECTS = _build_expected_objects()
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +325,40 @@ def _apply_pragmas(conn: sqlite3.Connection, busy_timeout_ms: int) -> None:
     conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
 
 
+def _validate_existing_schema(conn: sqlite3.Connection) -> None:
+    """校验现有库的列、主键与建表/索引定义，拒绝旧架构的半可用库。"""
+    for table_name, expected_columns in _EXPECTED_COLUMNS.items():
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        actual_columns = tuple(str(row[1]) for row in rows)
+        if actual_columns != expected_columns:
+            raise StorageError(
+                f"数据库表 {table_name} 的列与当前 schema 不一致",
+                details={"reason": "schema", "table": table_name},
+            )
+        primary_key = tuple(str(row[1]) for row in rows if int(row[5]) > 0)
+        if primary_key != (_PRIMARY_KEYS[table_name],):
+            raise StorageError(
+                f"数据库表 {table_name} 的主键与当前 schema 不一致",
+                details={"reason": "schema", "table": table_name},
+            )
+    for name, (kind, expected_sql) in _SCHEMA_OBJECTS.items():
+        object_type = "table" if kind == "table" else "index"
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = ? AND name = ?",
+            (object_type, name),
+        ).fetchone()
+        if row is None or row[0] is None:
+            raise StorageError(
+                f"数据库缺少 {object_type}：{name}",
+                details={"reason": "schema"},
+            )
+        if _normalize_sql(str(row[0])) != expected_sql:
+            raise StorageError(
+                f"数据库 {object_type} {name} 的定义与当前 schema 不一致",
+                details={"reason": "schema"},
+            )
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     tables = {
@@ -280,6 +388,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     if not INDEX_NAMES.issubset(indexes):
         missing = sorted(INDEX_NAMES - indexes)
         raise StorageError(f"数据库缺少索引：{', '.join(missing)}")
+    _validate_existing_schema(conn)
 
 
 def open_storage(config: StorageConfig) -> StorageHandle:
