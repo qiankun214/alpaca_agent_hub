@@ -267,5 +267,5 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 3. **任务与会话绑定 workspace**：`tasks.workspace` 与 `agents.workspace` 非空；`task.assign` 校验允许根目录；同 profile、同 workspace 才能复用 / 恢复，换 workspace 必须新建 worker。
 4. **lead 触发改走插件**：`lead_triggers.delivered_at` 变为“lead 注入插件接受或写入”的时间；没有忙碌冲突，accepted 后不重试；Claude Code channel 未启用时可能静默丢弃，按 accepted 记录。
 5. **hub 重启**：活动任务（`running` / `blocked`）置 `failed` 并写 lead 触发；`queued` 不自动派发；休眠 worker 与未投递触发继续保留，不自动恢复进程或 worker。
-6. **旧组件设计文档**：`docs/design/acp_client.md`、`registry.md`、`scheduler.md`、`task_ledger.md`、`assembly.md`、`p0_p1.md` 与 [proposal.md](proposal.md) 中仍按旧口径描述的部分尚未同步，属于后续任务；`agents` 相关字段以本文为准。
+6. **组件设计同步**：`docs/design/` 下的 worker 适配器、进程管理、调度核心、注册表、任务账本、MCP 工具面、装配、审计与两个 lead 注入插件设计已按新口径同步；[proposal.md](proposal.md) 只保留非本期提案。
 7. **仍留 low design 的问题**：worker 适配器的会话存储布局、凭据环境变量注入、进程上限 / 回收宽限期 / 恢复超时；DSH `tool/call` 与审批的到达顺序；Claude Code channel 预览期约束；均见 [top_design.md](top_design.md) 第 12 节。

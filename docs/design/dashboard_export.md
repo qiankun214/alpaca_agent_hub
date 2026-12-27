@@ -1,7 +1,7 @@
 # design spec：专用看板与查看器（未来设计，非本期）
 
 > 状态：**非本期提案设计**。本文对应 [proposal.md](../proposal.md) 第 3 节「专用看板与查看器」，描述将来如果恢复专用看板时的设计方向。**本文所有能力均为未来设计或拟新增，不是本期已实现、已承诺或计划内交付的功能；恢复前必须先按第 4 节修改 golden 文档。**
-> 上游依据：本期边界见 [structure.md](../structure.md)「不在本期」与 [proposal.md](../proposal.md)；SQLite 五张表与当前 worker 状态查看口径见 [datatype.md](../datatype.md)；注册表当前状态见 [registry.md](registry.md)；审计文件格式见 [top_design.md](../top_design.md) 与 [audit_log.md](audit_log.md)；MCP 工具面见 [mcp.md](../mcp.md)。
+> 上游依据：本期边界见 [structure.md](../structure.md)「不在本期」与 [proposal.md](../proposal.md)；SQLite 五张表与当前 worker 状态查看口径见 [datatype.md](../datatype.md)；注册表当前状态见 [registry.md](registry.md)；任务账本与审计文件格式见 [task_ledger.md](task_ledger.md)、[top_design.md](../top_design.md) 与 [audit_log.md](audit_log.md)；worker 运行时适配见 [runtime_adapters.md](runtime_adapters.md)，worker 进程回收、休眠与恢复见 [process_manager.md](process_manager.md)；MCP 工具面见 [mcp.md](../mcp.md)。
 > 本文只写未来设计方向、文件契约与测试边界，不含 Python 实现与 SQL 语句。
 
 ## 1. 定位与非本期声明
@@ -13,7 +13,7 @@
 - 不新增看板 MCP 工具、看板专用表或看板专用只读查询接口；
 - 不提供看板写操作（暂停、重派、重启）与审计检索页。
 
-**当前替代方案**：用任意 SQLite 只读客户端打开 `state/hub.db`，直接读 `agents` 表；需要任务详情时按 `agents.current_task = tasks.task_id` 关联 `tasks`，需要用户任务时按 `tasks.user_task_id` 关联 `user_tasks`。审计直接读 `state/audit/` 下的 JSON Lines。详见第 2.1 节。
+**当前替代方案**：用任意 SQLite 只读客户端打开 `state/hub.db`，直接读 `agents` 表（含 `runtime`、`workspace`、`hibernated` 等当前字段）；需要任务详情时按 `agents.current_task = tasks.task_id` 关联 `tasks`，需要用户任务时按 `tasks.user_task_id` 关联 `user_tasks`。审计直接读 `state/audit/` 下的 JSON Lines。详见第 2.1 节。
 
 本文后续凡写「未来」「拟新增」「恢复后」的内容，均指 proposal 第 3 节恢复后的设计，不代表本期交付物。定位上，未来的专用看板是 hub 的**只读输出端**：把当前 SQLite 与审计文件投影成可在本机直接读取的文件，不参与业务判定、不写回业务状态、不监听任何端口。
 
@@ -23,26 +23,27 @@
 
 | 查看需求 | 本期做法 | 主要数据 |
 | --- | --- | --- |
-| 当前 worker session | 任意 SQLite 只读客户端直接查 `agents` | `agent_id`、`profile`、`role`、`capabilities`、`state`、`current_task`、`session_id`、`updated_at` |
-| 当前任务与归属 | 按 `agents.current_task = tasks.task_id` 关联；需要用户任务时再按 `tasks.user_task_id` 关联 `user_tasks` | `tasks.task_id`、`state`、`goal`、`deadline`、`assignee`、`worker`、`attempts`、`updated_at` 等 |
+| 当前 worker session | 任意 SQLite 只读客户端直接查 `agents` | `agent_id`、`profile`、`runtime`、`role`、`capabilities`、`workspace`、`state`、`hibernated`、`current_task`、`session_id`、`updated_at` |
+| worker 休眠与恢复线索 | 直接读 `agents`，不推断进程是否存活 | `state`、`hibernated`、`runtime`、`workspace`、`session_id`；`state = idle` 且 `hibernated = true` 表示 runtime 进程已结束、会话可按 `session_id` 恢复；`offline` 不可恢复；`runtime` 决定恢复时使用哪个适配器 |
+| 当前任务与归属 | 按 `agents.current_task = tasks.task_id` 关联；需要用户任务时再按 `tasks.user_task_id` 关联 `user_tasks` | `tasks.task_id`、`state`、`goal`、`deadline`、`workspace`、`assignee`、`worker`、`attempts`、`updated_at` 等 |
 | 状态历史 | 只读 `task_events` | `seq`、`task_id`、`from_state`、`to_state`、`cause`、`at`；`seq` 只在本表比较 |
 | 触发与投递 | 只读 `lead_triggers` | `seq`、`user_task_id`、`task_id`、`kind`、`at`、`delivered_at` |
 | 审计 | 直接读 `state/audit/` 下的 JSON Lines | 本期不提供查询命令、过滤、校验、轮转或保留期 |
 
-本期不维护看板快照或文件协议，查看的是数据库与文件的当前值，没有额外的导出延迟。`state/hub.db` 的五张表与索引见 [datatype.md](../datatype.md)；`agents` 展示口径见其第 5 节；各追加表的 `seq` 互相独立，不能跨表比较。
+本期不维护看板快照或文件协议，查看的是数据库与文件的当前值，没有额外的导出延迟。`state/hub.db` 的五张表与索引见 [datatype.md](../datatype.md)；`agents` 展示口径见其第 5 节；任务状态与账本字段口径见 [task_ledger.md](task_ledger.md)；worker runtime 的启动、恢复与休眠见 [structure.md](../structure.md)「worker 休眠与恢复」与 [spec.md](../spec.md)「会话生命周期」；各追加表的 `seq` 互相独立，不能跨表比较。
 
 ### 2.2 本期事实与未来边界
 
 | 本期事实 | 对未来看板设计的约束 |
 | --- | --- |
-| hub 不启动、不停止、不托管 runtime 进程；worker 是 runtime 宿主中的 session。 | 未来看板不能展示进程号、进程组、stdio、重启次数等进程数据，也没有进程表数据源；只有 proposal 第 6 节恢复独立 ACP 子进程 worker 后，才按 5.7 讨论扩展。 |
-| hub 不创建 lead session；lead session 是宿主提供的已有会话，也是唯一用户接口。 | 未来看板不能创建、注入或关闭 lead session，不能成为用户入口；lead 不登记在 `agents` 中。 |
-| 本期不自动恢复在飞任务、不重建 session、不自动重派。 | 未来看板的失败只能是只读输出失败，不能触发重派、重启、session 重建或自动恢复；本文的未来基线保持只读。 |
-| 本期 SQLite 只有 `user_tasks`、`tasks`、`task_events`、`lead_triggers`、`agents` 五张表；没有模板表、进程表、进度表、外部事件表或 worker 间消息表。 | 未来看板的数据源只能是这五张表与审计 JSON Lines；不得在文档或实现中假设不存在的表、字段或时间线。 |
+| hub 按 worker profile 通过 DSH / Claude Code 原生 SDK 启动、恢复与结束 worker runtime；每个活跃 worker 一个进程，worker 会话绑定 `profile` 与 `workspace`；休眠表示 runtime 进程已结束、会话可按 `session_id` 恢复。 | 未来看板只读 `agents` 的 `state`、`hibernated`、`runtime`、`workspace`、`session_id`；不能展示进程号、进程组、stdio、重启次数或日志，也没有进程表数据源；不得据此推断进程是否存活，更不得启动、恢复或结束 worker runtime。 |
+| hub 不创建、不关闭、不托管 lead session；lead 是用户在 DSH 或 Claude Code 中打开的已有会话，也是唯一用户接口，hub 只经本机 `state/run/lead.sock` 的 lead 注入插件追加状态变化并触发下一轮。 | 未来看板不能创建、注入或关闭 lead session，不能成为用户入口；lead 不登记在 `agents` 中；看板不能借 lead 注入适配器或插件下发任何消息。 |
+| 本期不自动恢复在途任务、不自动重建会话、不自动重派；worker 休眠与恢复由 lead 点名后的调度核心按需触发。 | 未来看板的失败只能是只读输出失败，不能触发重派、启动 / 恢复 / 结束 worker runtime、会话重建或自动恢复；本文的未来基线保持只读。 |
+| 本期 SQLite 只有 `user_tasks`、`tasks`、`task_events`、`lead_triggers`、`agents` 五张表；没有模板表、进程表、进度表、外部事件表或 worker 间消息表；`agents` 已含 `runtime`、`workspace`、`hibernated` 等当前字段。 | 未来看板的数据源只能是这五张表与审计 JSON Lines；不得在文档或实现中假设不存在的表、字段或时间线。 |
 | 追加表的 `seq` 各自独立，不能跨表比较。 | 未来时间线与游标按「表名 + 本表 `seq`」处理，不按共享全局序号合并。 |
 | 本期 MCP 共 11 个工具，不含看板专用工具或看板查询接口。 | 未来看板不新增 MCP 工具；查看器只读文件，不通过 MCP 访问 hub。 |
 | 本期审计只有 JSON Lines，没有查询 CLI，也没有健康摘要文件。 | 未来审计健康必须以 proposal 第 4 节的审计运维扩展为前提；未恢复时显示未知，不伪造红色健康位。 |
-| worker profile 是 runtime 宿主预定义并只读提供的画像。 | 未来看板可以展示 `agents.profile` 与 profile 相关字段，但不得在 hub 里另建模板或解释宿主侧工具与权限。 |
+| worker profile 由 hub 配置定义并有唯一运行时类型，`agent.list` 只读展示，不在 SQLite 建表。 | 未来看板可以展示 `agents.profile` 与 `agents.runtime` 等字段，但不得在 hub 里另建 profile / 模板表，也不得解释 hub 配置里的工具与权限。 |
 
 ## 3. 未来范围（非本期）
 
@@ -65,11 +66,11 @@
 | 未来内容 | 依赖 | 本文的处理 |
 | --- | --- | --- |
 | 进度时间线 | proposal 第 2 节（恢复进度采集、进度存储与进度查询工具） | 本设计不以进度为数据源；只有进度恢复后，才按 5.7 另行扩展，不能预先假造。 |
-| 进程表与进程级展示 | proposal 第 6 节（独立 ACP 子进程 worker 模式及其进程生命周期） | 当前 worker 是 runtime 宿主中的 session，没有进程表；本设计不展示任何进程字段。 |
+| 进程表与进程级展示 | 当前没有进程表或进程级持久字段；需另立提案与数据源设计并先改 golden | worker runtime 进程由 hub 按 worker profile 与 workspace 启动、恢复和结束，但 `agents` 只有 `runtime`、`state`、`hibernated`、`session_id`；本设计不展示 pid、进程组、stdio、重启次数或日志，也不从会话状态推断进程。 |
 | 外部事件时间线 | proposal 第 1 节 | 本期与本文都不纳入；恢复后另行设计。 |
 | worker 间消息 | 其他信息模块（本项目不承担） | 不建消息表、不加入看板时间线。 |
 | 审计检索页 | proposal 第 4 节（审计运维、查询 CLI、过滤与格式化） | 不在本未来设计；本设计只保留条件性的审计健康摘要。 |
-| 看板写操作（暂停、重派、重启） | proposal 第 3 节明确不在只读看板基线内，恢复时先改 golden 并另立设计 | 本文的只读基线不包含；即使将来保留，也必须遵守 hub 不启动或停止 runtime 进程、不创建 lead session、不自动恢复的边界。 |
+| 看板写操作（暂停、重派、重启） | proposal 第 3 节明确不在只读看板基线内，恢复时先改 golden 并另立设计 | 本文的只读基线不包含；即使将来保留，也不得让看板启动、恢复或结束 worker runtime、创建或注入 lead session、或自动恢复在途任务。 |
 
 ## 4. 对 golden 的扩展点（恢复前）
 
@@ -79,7 +80,7 @@
 | --- | --- | --- | --- |
 | [structure.md](../structure.md) | 新增未来的看板只读输出部件与输出文件；从「不在本期」移出专用看板；保留只读、零端口边界 | 作为只读输出端，不改派活、记账与触发链路 | 未修改 |
 | [top_design.md](../top_design.md) | 新增未来类型（`Snapshot`、`DashboardConfig`、`DashboardEvent`、`ExportHealth`、条件性的 `AuditHealth`）与未来接口 | 接口只服务只读输出，不暴露 MCP 工具 | 未修改 |
-| [datatype.md](../datatype.md) | 不新增持久化表；只读现有五张表 | 看板自身的事件流是文件而非 SQLite 表；进度表只有在 proposal 第 2 节恢复后才另行增加 | 未修改 |
+| [datatype.md](../datatype.md) | 不新增持久化表；只读现有五张表 | 看板自身的事件流是文件而非 SQLite 表；只读 `agents` 的 `runtime`、`workspace`、`hibernated` 等当前字段；进度表只有在 proposal 第 2 节恢复后才另行增加 | 未修改 |
 | [mcp.md](../mcp.md) | 不新增工具 | 看板写操作如需存在，另立提案，不并入当前 11 个工具 | 未修改 |
 | 配置 | 新增未来的 `[dashboard]` 配置节（目录、周期、配额等） | 本期没有看板配置项 | 未修改 |
 | CLI | 新增未来的 `dashboard` 子命令（如 `--text`、一次性导出、桌面窗口） | 本期 CLI 只保留 `run` 与 `mcp --stdio` | 未修改 |
@@ -104,16 +105,17 @@ close(timeout_s: int = 5) -> None
 
 | 未来快照块（拟新增） | 数据源 | 读取字段与口径 |
 | --- | --- | --- |
-| Worker session 卡片 | `agents` | `agent_id`、`profile`、`role`、`capabilities`、`state`、`current_task`、`session_id`、`updated_at`；不读取任何进程字段 |
-| 任务板 | `tasks` | `task_id`、`user_task_id`、`goal`、`acceptance`、`deadline`、`worker`、`capabilities`、`state`、`assignee`、`attempts`、`created_at`、`updated_at`；完整结果正文不放进快照 |
+| Worker session 卡片 | `agents` | `agent_id`、`profile`、`runtime`、`role`、`capabilities`、`workspace`、`state`、`hibernated`、`current_task`、`session_id`、`updated_at`；`state` 与 `hibernated` 正交；不读取任何进程字段 |
+| 任务板 | `tasks` | `task_id`、`user_task_id`、`goal`、`acceptance`、`deadline`、`workspace`、`worker`、`capabilities`、`state`、`assignee`、`attempts`、`created_at`、`updated_at`；完整结果正文不放进快照 |
 | 时间线 | `task_events` | `seq`、`task_id`、`from_state`、`to_state`、`cause`、`at`；首轮只取该表尾部 200 条 |
 | 触发摘要 | `lead_triggers` | 待投递与已投递计数，字段来自 `seq`、`user_task_id`、`task_id`、`kind`、`at`、`delivered_at`；`seq` 只在本表比较 |
 | 用户任务摘要 | `user_tasks` | `user_task_id`、`state` 与计数；默认不导出 `request` 全文 |
 | 审计健康（条件） | 未来审计健康摘要 | 仅在 proposal 第 4 节恢复后读取；本期没有该文件，未恢复时显示未知，不判红 |
 
-- 未来看板只开只读 SQLite 连接（`mode=ro`），直接读上述五张表，读取的是最近一次已提交状态；不经过任务账本或注册表的写接口，不写业务表，也不占用业务连接池。
+- 未来看板只开只读 SQLite 连接（`mode=ro`），直接读上述五张表，读取的是最近一次已提交状态；不经过任务账本或注册表的写接口，也不经过 worker 适配器或 lead 注入适配器，不写业务表，也不占用业务连接池。
 - 未来快照不内嵌 `user_tasks.request` 全文与完整的 `tasks.result_summary`；任务正文中的 `goal`（≤ 8 KiB）与 `acceptance`（≤ 2 KiB）可按需展示，完整内容仍由 SQLite 只读客户端直接查询。这是针对敏感内容与快照大小的建议，见 9.2。
 - 未来看板不读取进度、进程、外部事件或 worker 间消息；它们的依赖关系见 3.2 与 5.7。
+- 未来看板把 `hibernated` 当作与 `state` 正交的快照字段：`state = idle` 且 `hibernated = true` 只表示该 worker 会话可从 `session_id` 恢复，不表示进程仍在运行、也不表示看板会触发恢复；`offline` 行按不可恢复展示。
 - 未来看板不扫描审计卷、不重建哈希链；审计的当前替代是直接读 JSON Lines，未来导出链路只读取条件性的健康摘要，见第 7 节。
 
 ### 5.2 未来设计结构
@@ -187,7 +189,7 @@ flowchart TB
     F_EV -- "读取" --> DESK
 ```
 
-未来数据流只有只读 SQLite 与文件，不经过 runtime 宿主、ACP 或 MCP 工具面。`mark_dirty` 是可选优化：没有它时，周期轮询仍会重新读取 SQLite 并导出。
+未来数据流只有只读 SQLite 与文件，不经过 worker 适配器、lead 注入适配器、lead 注入插件或 MCP 工具面。`mark_dirty` 是可选优化：没有它时，周期轮询仍会重新读取 SQLite 并导出。
 
 ### 5.3 快照、裁剪与配额
 
@@ -200,7 +202,9 @@ flowchart TB
 | `tasks` | `tuple[Task, ...]` | 来自 `tasks` 表、经裁剪的当前任务 | `()` |
 | `counters` | `dict[str, int]` | 计数与导出状态位，见下表 | `{}` |
 
-未来 `state.js` 的事件尾部单独生成，不放进 `Snapshot` 的 JSON 主体。未来 `DashboardEvent` 是看板自身的事件行（内部结构，不跨进程、不落 SQLite），字段建议为 `seq`、`key`、`at`、`kind`、`task_id`、`agent_id`、`from_state`、`to_state`、`summary`；其中 `kind` 只来自 `task.state`、`agent.state` 与 `dashboard.start`，进度与进程相关取值只有 5.7 的依赖恢复后才讨论。`task_events.seq` 与 `lead_triggers.seq` 不共享序号；看板事件的 `seq` 来自自身文件尾部，不能与账本表序号比较。
+未来 `agents` 投影沿用当前 `AgentDescriptor`，包含 `runtime`、`workspace` 与 `hibernated`；其中 `hibernated` 与 `state` 正交，只表示会话可恢复，不表示进程存活或看板会触发恢复。
+
+未来 `state.js` 的事件尾部单独生成，不放进 `Snapshot` 的 JSON 主体。未来 `DashboardEvent` 是看板自身的事件行（内部结构，不跨进程、不落 SQLite），字段建议为 `seq`、`key`、`at`、`kind`、`task_id`、`agent_id`、`from_state`、`to_state`、`summary`；其中 `kind` 只来自 `task.state`、`agent.state` 与 `dashboard.start`；worker 的 `hibernated` 只作为快照字段展示，不单独生成事件；进度相关取值只有 5.7 的依赖恢复后才讨论，进程级数据不在本设计范围。`task_events.seq` 与 `lead_triggers.seq` 不共享序号；看板事件的 `seq` 来自自身文件尾部，不能与账本表序号比较。
 
 任务超过上限时按状态优先级裁剪：
 
@@ -214,8 +218,8 @@ flowchart TB
 | 6 | `cancelled` | 100 | 同上 | 最近取消 |
 
 - 任务总数上限 `max_tasks = 500`；按优先级依次填，同一状态超过每态上限时丢弃更旧条目并把 `counters.tasks_truncated` 置 `1`。这些数值是未来建议值，不是本期配额。
-- `counters` 建议保留：`schema_version`（固定 `1`）、`agents_online` / `agents_idle` / `agents_busy` / `agents_offline`、`tasks_queued` / `tasks_running` / `tasks_blocked` / `tasks_done` / `tasks_failed` / `tasks_cancelled`、`tasks_exported`、`tasks_truncated`、`user_tasks_open` / `user_tasks_done` / `user_tasks_cancelled`、`lead_triggers_pending` / `lead_triggers_delivered`、`events_tail`、`export_ok` / `export_failed_at` / `export_last_ok_at`、`stale_after_s`。
-- 不设置 `processes_*` 与进度类计数；审计健康计数 `audit_backpressure`、`audit_degraded`、`audit_last_ok_at` 只在 proposal 第 4 节恢复并存在健康摘要契约后加入，缺省时查看器显示未知，不以 `0` 冒充健康。
+- `counters` 建议保留：`schema_version`（固定 `1`）、`agents_online` / `agents_idle` / `agents_busy` / `agents_offline` / `agents_hibernated`、`tasks_queued` / `tasks_running` / `tasks_blocked` / `tasks_done` / `tasks_failed` / `tasks_cancelled`、`tasks_exported`、`tasks_truncated`、`user_tasks_open` / `user_tasks_done` / `user_tasks_cancelled`、`lead_triggers_pending` / `lead_triggers_delivered`、`events_tail`、`export_ok` / `export_failed_at` / `export_last_ok_at`、`stale_after_s`；`agents_hibernated` 与 `agents_idle` / `agents_busy` 正交，对应 `hibernated = true` 的会话数。
+- 不设置 `processes_*`、进程存活或进度类计数；审计健康计数 `audit_backpressure`、`audit_degraded`、`audit_last_ok_at` 只在 proposal 第 4 节恢复并存在健康摘要契约后加入，缺省时查看器显示未知，不以 `0` 冒充健康。
 - `events.jsonl` 只保留尾部 `events_tail = 200` 条给 `state.js`；文件超过 `events_max_bytes = 8 MiB` 时滚动到 `events_keep_lines = 2000` 行。被裁掉的任务与更早历史仍在 SQLite 或审计文件中，可用只读客户端查询。
 - 快照不设单字段字节上限之外的额外目标限制；完整任务原文与结果正文不进入快照，避免看板文件随用户任务变大。
 
@@ -324,7 +328,7 @@ sequenceDiagram
 - 未来 `state.js` 与 `state.json` 必须来自同一份快照；任一写失败时保留旧文件，不把一个文件的新内容与另一个文件的旧内容宣布为成功。
 - 未来审计健康摘要不可读或不存在时，若 proposal 第 4 节尚未恢复健康契约，显示未知并继续导出；若契约已存在但摘要损坏，同样只标未知或降级，不让整次导出失败。不能把「审计健康摘要不存在」直接等同于审计写盘失败。
 - 未来事件追加失败时不替换状态文件：宁可让时间线落后一轮，也不让查看器看到指向未落盘事件的状态。
-- 未来失败不重放业务请求、不重建 session、不重派任务、不启动或停止 runtime 进程；重试只针对本轮读取、序列化或写文件。
+- 未来失败不重放业务请求、不重建会话、不重派任务、不启动或结束 worker runtime、不创建或注入 lead session；重试只针对本轮读取、序列化或写文件。
 - 未来下一轮成功时把 `export_ok` 写回 `1`，并保留 `export_failed_at` 供查看器显示；若审计契约支持，可写一条恢复记录为失败窗口收尾。
 
 下图是一次未来读取失败与降级发布的拟新增时序（非本期；图中箭头计数与下方编号一一对应）：
@@ -372,10 +376,10 @@ sequenceDiagram
 ### 5.7 未来扩展与依赖
 
 - **进度**：只有 proposal 第 2 节恢复进度采集、进度表与进度查询工具后，未来看板才可以增加进度时间线。届时应按 `at` 与表名、本表 `seq` 处理事件，不能假设与 `task_events` 共享序号；进度节流与查询配额由恢复进度时的设计决定，本设计不预置。
-- **进程**：只有 proposal 第 6 节恢复独立 ACP 子进程 worker 后，才可能由 hub 拥有进程生命周期并给看板提供进程数据；在此之前，未来看板不显示进程表，也不从 runtime session 推断进程状态。
+- **进程**：worker runtime 进程由 hub 的 worker 适配器（[runtime_adapters.md](runtime_adapters.md)）按 worker profile 与 workspace 启动、恢复和结束，进程回收与休眠恢复见 [process_manager.md](process_manager.md)，但当前没有进程表，`agents` 只有 `runtime`、`state`、`hibernated`、`session_id`；本设计不显示 pid、进程组、stdio、重启次数与日志，也不从会话状态推断进程状态。若未来要看板展示进程级数据，需另立提案与数据源设计并先改 golden。
 - **worker 间消息与外部事件**：不属于本项目本期范围；未来若由其他信息模块或 proposal 第 1 节提供，也必须先改 golden，本文不把它们加入当前时间线。
 - **审计检索**：proposal 第 4 节的审计查询能力可以独立于看板实现；本设计最多提供未来的审计健康摘要，不包含查询页、过滤或链校验。
-- **写操作**：暂停、重派、重启若要在未来存在，需要独立的提案与权限、审计设计，并显式修改 golden；即使存在，也不得让 hub 变成 runtime 进程管理者、lead session 创建者或自动恢复执行者。
+- **写操作**：暂停、重派、重启若要在未来存在，需要独立的提案与权限、审计设计，并显式修改 golden；即使存在，也不得让看板启动、恢复或结束 worker runtime、创建或注入 lead session，或触发自动恢复。
 
 ## 6. 依赖与调用方向（未来）
 
@@ -390,7 +394,7 @@ sequenceDiagram
 | 未来浏览器页 / 桌面窗口 / `dashboard --text` | `index.html`、`state.js`、`state.json`、`events.jsonl` | 只读消费 | 不经过接口；不建端口、不调用 hub |
 | 未来 `dashboard` CLI | 未来导出或文件 | 未来调用 | 本期 CLI 只有 `run` 与 `mcp --stdio` |
 
-依赖方向：未来看板依赖标准库的 SQLite、文件系统与线程（若采用后台线程），以及现有 `domain` / `errors` 的类型与错误码；它**不依赖** ACP 客户端、MCP 工具面、runtime 宿主、调度核心或任务账本的写接口，不 import 协议层与 `hub` 的具体实现。数据源只有只读 SQLite 与文件系统；`mark_dirty` 是装配层对内部只读输出的可选唤醒，不是业务依赖。未来看板不启动、不停止 runtime 进程，不创建 lead session，也不触发自动恢复。
+依赖方向：未来看板依赖标准库的 SQLite、文件系统与线程（若采用后台线程），以及现有 `domain` / `errors` 的类型与错误码；它**不依赖** worker 适配器、lead 注入适配器、MCP 工具面、调度核心或任务账本的写接口，不 import 协议层与 `hub` 的具体实现。数据源只有只读 SQLite 与文件系统；`mark_dirty` 是装配层对内部只读输出的可选唤醒，不是业务依赖。未来看板不启动、恢复或结束 worker runtime，不创建或注入 lead session，也不触发自动恢复。
 
 ## 7. 审计与健康（未来）
 
@@ -413,9 +417,9 @@ sequenceDiagram
 
 | 层次 | 用例 |
 | --- | --- |
-| 边界回归 | 不新增看板 MCP 工具、不新增持久化表；不出现进程、进度、外部事件或 worker 间消息字段；不调用 runtime 宿主、不创建 lead session、不启动或停止 runtime 进程、不自动恢复 |
-| 数据源 | 只以 `mode=ro` 读 `user_tasks`、`tasks`、`task_events`、`lead_triggers`、`agents`；不写业务库；各表 `seq` 独立，不跨表比较；`offline` 的 worker session 保留展示 |
-| 快照 | `agents` 按 `agent_id` 升序；任务按状态优先级与 `updated_at` / `task_id` 降序；时间线只用 `task_events`；首轮最多取尾部 200 条；不出现进程或进度块 |
+| 边界回归 | 不新增看板 MCP 工具、不新增持久化表；不出现进程、进度、外部事件或 worker 间消息字段；不调用 worker 适配器或 lead 注入插件、不创建或注入 lead session、不启动 / 恢复 / 结束 worker runtime、不自动恢复 |
+| 数据源 | 只以 `mode=ro` 读 `user_tasks`、`tasks`、`task_events`、`lead_triggers`、`agents`；不写业务库；各表 `seq` 独立，不跨表比较；`agents` 的 `runtime`、`workspace`、`hibernated` 原样展示；`offline` 与 `hibernated = true` 的 worker session 保留展示 |
+| 快照 | `agents` 按 `agent_id` 升序，`state` 与 `hibernated` 分列展示；任务按状态优先级与 `updated_at` / `task_id` 降序；时间线只用 `task_events`；首轮最多取尾部 200 条；不出现进程或进度块 |
 | 裁剪 | 501 条任务时只导出 500 条；`running` 优先；终态每态最多 100 条；`tasks_truncated = 1`；被裁任务仍能用 SQLite 只读客户端查到 |
 | 格式 | `state.json` 可被 JSON 解析；`state.js` 的两个全局可被 JS 解析；中文不被转义；日期为 UTC 毫秒；末尾换行符合约定；`events.jsonl` 每行一个完整对象 |
 | 原子写 | 在 `rename` 前中断时旧文件仍可解析；临时文件不残留；`state.json` 写失败时 `state.js` 不单独宣布成功；`index.html` 已存在时不覆盖 |
@@ -426,8 +430,8 @@ sequenceDiagram
 | 查看器契约 | 浏览器用 `file://` 打开并读取 `state.js`；桌面读取 `state.json` 与 `events.jsonl`；`export_ok = 0` 或审计健康异常（条件）时显示警示，`generated_at` 陈旧时显示陈旧 |
 | 零端口 | 未来导出与查看器路径不创建 TCP、UDP 或 Unix socket；测试期间没有 `listen`；浏览器只走 `file://` |
 | 并发与关闭 | 手动导出与后台调度串行写同一目录；`close` 超时不阻塞 hub；关闭后不再接受导出 |
-| 依赖隔离 | 未来看板不 import ACP、MCP 工具面或 `hub` 具体实现；只用标准库只读 SQLite；不依赖注册表、任务账本或进程管理的写接口 |
-| 扩展依赖 | 进度相关测试只在 proposal 第 2 节恢复后出现；进程相关测试只在 proposal 第 6 节恢复后出现；二者不得作为本期或本设计的默认验收项 |
+| 依赖隔离 | 未来看板不 import worker 适配器、lead 注入适配器、MCP 工具面或 `hub` 具体实现；只用标准库只读 SQLite；不依赖注册表、任务账本、worker 适配器或进程管理的写接口 |
+| 扩展依赖 | 进度相关测试只在 proposal 第 2 节恢复后出现；进程级展示没有持久化数据源，若另立提案后再补对应测试；二者不得作为本期或本设计的默认验收项 |
 
 ## 9. 未决问题
 
@@ -435,8 +439,8 @@ sequenceDiagram
 
 - **非本期与当前替代（按 proposal 第 3 节）**：本期不内建导出、浏览器页、桌面窗口与 `dashboard` 命令；当前替代是 SQLite 只读客户端与审计 JSON Lines 直读。未来看板恢复前必须先改 golden。
 - **只读 SQLite 直读**：未来导出自己用 `mode=ro` 读取五张表，不新增 `snapshot_provider` 或注册表、账本的取数接口。理由是与 proposal 的「优先只读消费 SQLite」一致，避免业务部件反向依赖看板；代价是查询会随 schema 变化而需要同步调整。
-- **只读基线**：本未来设计不包含暂停、重派、重启等写操作；它们如要恢复，必须先在 proposal 与 golden 中补充范围，再另立设计，且不能违反当前不启动或停止 runtime 进程、不创建 lead session、不自动恢复的边界。
-- **进度与进程按依赖后置**：没有 proposal 第 2、6 节的恢复，就不显示进度时间线或进程表；不能从 `task_events` 之外的推测数据补造。
+- **只读基线**：本未来设计不包含暂停、重派、重启等写操作；它们如要恢复，必须先在 proposal 与 golden 中补充范围，再另立设计，且不得启动、恢复或结束 worker runtime、创建或注入 lead session、或自动恢复在途任务。
+- **进度与进程按依赖后置**：没有 proposal 第 2 节的恢复，就不显示进度时间线；进程级展示没有进程表或进程级持久字段，需另立提案并先改 golden；不能从 `task_events` 或会话状态之外的推测数据补造。
 - **文件协议与原子写**：未来保留 `state/dashboard/` 四文件、`file://` 浏览器页、桌面窗口与 `dashboard --text`，并采用同目录临时文件、`fsync`、`rename` 的原子替换；查看器只读，不开端口。
 - **审计健康条件化**：不把本期不存在的 `state/audit/status.json` 当作事实；只有 proposal 第 4 节恢复审计健康契约后才展示健康位，未恢复时显示未知。
 - **不导出完整敏感正文**：未来默认不把 `user_tasks.request` 全文与完整 `tasks.result_summary` 放进快照；保留任务目标、验收标准与短时间线摘要，完整内容由 SQLite 只读客户端查询。
@@ -449,7 +453,7 @@ sequenceDiagram
 - **`lead_triggers` 的展示范围**：未来只显示待投递与已投递计数，还是把触发时间线加入 `events.jsonl`？若加入，需要定义事件去重、排序与敏感字段。
 - **事件文件边界与陈旧判定**：`events.jsonl` 按 8 MiB 滚动还是按天保留；无变更时 `generated_at` 不更新，是否需要单独心跳；多 hub 或多状态目录如何隔离。
 - **未来进度扩展**：若 proposal 第 2 节恢复，进度如何与任务状态时间线合并、是否单独配额、是否会被高频进度淹没；这些需要与提案 2 一起定。
-- **未来进程扩展**：若 proposal 第 6 节恢复独立 ACP 子进程 worker，看板需要哪些进程字段、如何避免把进程状态重新变成业务依赖；当前不做假设。
+- **未来进程扩展**：worker runtime 进程由 hub 按 worker profile 与 workspace 启动、恢复和结束，但当前没有进程表或进程级持久字段；若未来要看板显示 pid、重启次数、日志等，需要另立提案与数据源设计，并避免把进程状态重新变成业务依赖；当前不做假设。
 - **未来写操作**：暂停、重派、重启的权限、审批、审计与失败语义；是否值得提供，以及如何在不破坏 hub 边界的前提下表达。
 - **未来 CLI 与桌面形态**：`dashboard --text`、一次性导出、桌面窗口的命令名、参数与实现技术（原设计方向为 Tkinter）尚未定；本期只保留 `run` 与 `mcp --stdio`。
 - **schema 版本守卫**：未来看板读取 SQLite 时若遇到不兼容 schema，是拒绝读取还是依赖未来的迁移能力？本期不实现迁移，恢复看板时需与 proposal 第 4 节一起确定。

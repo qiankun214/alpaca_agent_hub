@@ -361,7 +361,7 @@ flowchart TD
 
 - 本设计按新的 worker SDK + lead 插件架构编写；插件只处理 `LeadInjection`，不处理 worker。
 - hub 的 `delivered_at` 以插件 accepted 为准；插件不保证 lead 已处理，且 Claude Code channel 的同类语义更弱（无逐条确认），本插件仍提供显式回执。
-- 旧 `docs/design/acp_client.md` 中关于已有 lead session 注入的规则不再适用；该文档的 lead 注入部分由本文与 [claude_channel_plugin.md](claude_channel_plugin.md) 取代。
+- hub 侧运行时与 lead 注入适配器的规则见 [runtime_adapters.md](runtime_adapters.md)；DSH lead 注入由本文与 [claude_channel_plugin.md](claude_channel_plugin.md) 定义。
 
 ## 13. 未决问题
 

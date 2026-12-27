@@ -301,8 +301,6 @@ domain + errors
 - MCP `tools/list` 的 schema 生成、stdio shim 的背压、断线重连与多连接上限。
 - 审计写盘失败时的显式报错 / 降级接口，以及审计的只读查询方式（直接读 JSON Lines 还是后续 CLI）、轮转、保留期与完整性校验。
 - 用户任务原文不截断时，传输与 SQLite 层的错误如何映射为 `invalid_argument` / `unavailable`，禁止静默裁剪。
-- 旧组件级设计文档（如 `acp_client.md` 等）与 [proposal.md](proposal.md) 中仍按旧口径描述的部分，需要后续任务同步。
-
 ## 工程约定
 
 这一节约束「怎么改这个仓库」，与上面的系统规格同等重要。

@@ -403,7 +403,7 @@ flowchart TD
 
 - 本设计按新的 worker SDK + lead 插件架构编写；Claude Code lead 的注入走 channel 事件。
 - Claude Code channel 的通知无处理确认；`delivered_at` 只表示写入传输层。hub 保留“已接受后不重试”的语义，但无法保证 lead 已读；DSH lead 插件另有显式 accepted 回执。
-- 旧 `docs/design/acp_client.md` 中关于 lead 注入的规则不再适用；Claude Code lead 注入由本文与 [dsh_lead_plugin.md](dsh_lead_plugin.md) 取代。
+- hub 侧运行时与 lead 注入适配器的规则见 [runtime_adapters.md](runtime_adapters.md)；Claude Code lead 注入由本文与 [dsh_lead_plugin.md](dsh_lead_plugin.md) 定义。
 
 ## 13. 未决问题
 

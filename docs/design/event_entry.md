@@ -2,7 +2,7 @@
 
 > 定位：本文对应 [proposal.md](../proposal.md) 第 1 节「外部事件输入」，描述的是**非本期**的未来设计，不是本期已实现或已承诺的能力。
 > 当前 golden 口径：[structure.md](../structure.md)、[top_design.md](../top_design.md)、[mcp.md](../mcp.md)、[datatype.md](../datatype.md) 中没有事件入口，没有 `external_events` / `agent_event_cursors` 表，没有 `event.*` 工具。恢复这项能力时，先修改这四份 golden，再实现本文。
-> 本期替代：外部世界有变化时，由用户或 lead session 把它转成一次 `task.assign`（见 [proposal.md](../proposal.md) 第 1 节）。
+> 本期替代：外部世界有变化时，由用户或 lead session 把它转成一次带 `workspace` 的 `task.assign`；worker 的选择、恢复与休眠由调度核心处理，事件入口不在本期（见 [proposal.md](../proposal.md) 第 1 节）。
 > 本文所有「拟新增」「未来设计」都属于 proposal 第 1 节，不是本期已实现或已承诺能力；与 golden 冲突时以 golden 为准。
 
 ## 1. 定位与非本期声明
@@ -14,7 +14,7 @@
 | 事件入口（socket / 命令行 / 定时器 / 文件监视） | [structure.md](../structure.md) 与 [top_design.md](../top_design.md) 没有该部件；[proposal.md](../proposal.md) 第 1 节列为非本期 |
 | `external_events` / `agent_event_cursors` 表 | [datatype.md](../datatype.md) 明确本期不建（D8、1.1）；当前只有 `user_tasks`、`tasks`、`task_events`、`lead_triggers`、`agents` 五张表 |
 | `event.inbox` / `event.list` 工具 | [mcp.md](../mcp.md) 本期 11 个工具不含；本期限制写明不提供 `event.*` |
-| 审计 `event` 层 | [top_design.md](../top_design.md) 5.23 的 `AuditRecord.layer` 当前只有 `acp` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub` |
+| 审计 `event` 层 | [top_design.md](../top_design.md) 5.23 的 `AuditRecord.layer` 当前只有 `worker` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub` |
 | 事件配额与归档 | [top_design.md](../top_design.md) 9 与 [structure.md](../structure.md) 当前不提供事件配额、事件归档目录 |
 
 **恢复前置条件**：恢复外部事件输入时，先按 [proposal.md](../proposal.md) 的约定修改 [structure.md](../structure.md)（部件、通道、权限、审计与零端口边界），再修改 [top_design.md](../top_design.md)（类型、接口、配额、审计层取值）、[datatype.md](../datatype.md)（新增表与索引）与 [mcp.md](../mcp.md)（新增两个工具）；四份 golden 对齐后，再按本文实现。**本期不修改这些 golden，也不实现本文。**
@@ -25,11 +25,11 @@
 
 本期没有自动的外部事件入口。外部世界发生变化时，只有以下路径：
 
-- 用户与 lead session 对话，lead 通过 `user_task.open(request)` 保存完整用户任务原文，再按需用 `task.assign` 把外部变化转成一次（或多次）task 派给 worker session；这是 proposal 第 1 节写明的本期替代。
-- worker task 进入终态或出现待决策时，调度核心写 `lead_triggers`，ACP 客户端向宿主提供的已有 lead session 发 `session/prompt` 注入状态变化；这是 hub 内部的状态变化，不属于外部事件。
+- 用户与 lead session 对话，lead 通过 `user_task.open(request)` 保存完整用户任务原文，再按需用带 `workspace` 的 `task.assign` 把外部变化转成一次（或多次）task 派给 worker session；点名 profile 时由调度核心复用同 profile、同 workspace 的空闲或休眠 worker，没有才通过 [worker 适配器](runtime_adapters.md) 拉起新 worker runtime。这是 proposal 第 1 节写明的本期替代。
+- worker task 进入终态或出现待决策时，调度核心写 `lead_triggers`，由 lead 注入适配器经本机 `state/run/lead.sock` 交给 DSH lead 插件或 Claude Code channel 插件写进已有 lead session；这是 hub 内部的状态变化，不属于外部事件。
 - worker 之间的通信不在本项目范围，由独立信息模块处理（proposal 第 8 节）。
 
-未来事件入口会提供新的输入源，但不能改变本期这条闭环；恢复时不得绕过 `user_task.open` / `task.assign` 的任务归属规则。
+事件入口与 worker 生命周期解耦：本期与未来事件入口都不直接派发任务、不直接写 `lead_triggers`、不启动 / 恢复 / 休眠 worker runtime；worker 的休眠与恢复只由调度核心按任务占用与 lead 点名触发（进程回收与休眠见 [process_manager.md](process_manager.md)）。未来事件入口会提供新的输入源，但不能改变本期这条闭环；恢复时不得绕过 `user_task.open` / `task.assign` 的任务归属规则。
 
 ### 2.2 本期明确不提供
 
@@ -37,7 +37,7 @@
 - 不新增 `external_events` / `agent_event_cursors` 表，不建立事件游标。
 - 不提供 `event.*` 工具，不支持事件长轮询与过滤。
 - 不新增审计 `event` 层，不实现事件归档目录与清理。
-- 不把外部变化自动转成 lead trigger；本期的 lead trigger 只由 worker task 终态与待决策产生。
+- 不把外部变化自动转成 lead trigger；本期的 lead trigger 只由 worker task 终态与待决策产生，也不自动派发、恢复或休眠 worker。
 
 ## 3. 未来范围
 
@@ -61,12 +61,12 @@
 | `external_events` / `agent_event_cursors` | 持久化表 | 见 5.4 的表字段、索引与约束 | [datatype.md](../datatype.md)、[top_design.md](../top_design.md) |
 | `EventType` / `RawEvent` / `ExternalEvent` / `EventQuery` / `EventPage` | 数据类型 | 事件枚举、原始输入、落库事件与查询 / 页类型 | [top_design.md](../top_design.md)（第 4、5 节）、[datatype.md](../datatype.md) |
 | `event.inbox` / `event.list` | MCP 工具 | 长轮询、分页查询、过滤与错误契约 | [mcp.md](../mcp.md)、[top_design.md](../top_design.md) 6.1 |
-| `on_event` 回调 | 部件间接口 | 事件入口落库后把事件交给 MCP 挂起表 | [top_design.md](../top_design.md) 6.1 / 6.5 / 6.7、[structure.md](../structure.md) |
+| `on_event` 回调 | 部件间接口 | 事件入口落库后把事件交给 MCP 挂起表 | [top_design.md](../top_design.md) 6.1 / 6.8、[structure.md](../structure.md) |
 | 事件入口组件 | 部件 | socket / CLI / 定时器 / 文件监视、队列、`ingest`、`wake` | [structure.md](../structure.md)（部件、通道、权限、审计、零端口） |
 | `append_event` / `event_page` | 账本接口 | 写事件、读事件页 | [top_design.md](../top_design.md) 6.4、[datatype.md](../datatype.md) |
 | 审计 `event` 层 | 审计扩展 | 新增 layer 取值与事件成功 / 拒绝记录字段 | [structure.md](../structure.md)（审计表）、[top_design.md](../top_design.md) 5.23 |
-| `alpaca_agent_hub event` | CLI 子命令 | 向 socket 投递一行 JSON 并映射退出码 | [structure.md](../structure.md)、[top_design.md](../top_design.md) 6.7 |
-| 配置 `[events]` | 配置 | socket 路径、来源白名单、定时器与监视项 | [structure.md](../structure.md)（配置与存储）、[top_design.md](../top_design.md) 6.7 |
+| `alpaca_agent_hub event` | CLI 子命令 | 向 socket 投递一行 JSON 并映射退出码 | [structure.md](../structure.md)、[top_design.md](../top_design.md) 6.8 |
+| 配置 `[events]` | 配置 | socket 路径、来源白名单、定时器与监视项 | [structure.md](../structure.md)（配置与存储）、[top_design.md](../top_design.md) 6.8 |
 | 事件配额 | top design 配额 | 帧、载荷、连接、队列、去重、定时器与监视上限 | [top_design.md](../top_design.md) 9 |
 
 ### 4.2 恢复时的修改顺序
@@ -84,7 +84,7 @@
 | golden 文件 | 当前口径 | 恢复本文时需做的变化（非本期） |
 | --- | --- | --- |
 | [structure.md](../structure.md) | 事件入口在 [proposal.md](../proposal.md)；CLI 只有 `run` 与 `mcp --stdio`；审计层不含 `event` | 新增事件入口部件与通道（socket / 定时器 / 文件监视），新增 `event` 审计层，新增 `event` 子命令，扩展零端口与权限说明 |
-| [top_design.md](../top_design.md) | 无事件类型、无 `event.*` 工具、无 `on_event`、账本不实现外部事件、9 不提供事件配额 | 新增类型与枚举、6.1 的两个工具与 `on_event` 回调、6.4 的 `append_event` / `event_page`、6.7 的注入与 CLI、5.23 的 `event` 层、9 的事件配额 |
+| [top_design.md](../top_design.md) | 无事件类型、无 `event.*` 工具、无 `on_event`、账本不实现外部事件、9 不提供事件配额 | 新增类型与枚举、6.1 的两个工具与 `on_event` 回调、6.4 的 `append_event` / `event_page`、6.8 的装配与 CLI、5.23 的 `event` 层、9 的事件配额 |
 | [datatype.md](../datatype.md) | 只有五张表，D8 明确不建 `external_events` / `agent_event_cursors` | 新增两张表与索引，更新表清单、D8 与版本说明 |
 | [mcp.md](../mcp.md) | 只有 11 个工具，不提供 `event.*` | 新增 `event.inbox` / `event.list` 的输入、返回与错误处理；更新「本期限制」 |
 
@@ -153,7 +153,7 @@ flowchart TB
 
 未来事件入口（拟新增）包含四类来源：
 
-- **本机 Unix socket**：拟新增 `state/run/events.sock`，目录 `0700`、文件 `0600`，只接受与 hub 同 uid 的连接；一连接一帧，单行上限 64 KiB；不监听 TCP。该 socket 与本期 MCP 的 `state/run/mcp.sock` 是两个不同入口，本期没有前者。
+- **本机 Unix socket**：拟新增 `state/run/events.sock`，目录 `0700`、文件 `0600`，只接受与 hub 同 uid 的连接；一连接一帧，单行上限 64 KiB；不监听 TCP。该 socket 与本期 MCP 的 `state/run/mcp.sock`、lead 注入的 `state/run/lead.sock` 是不同入口，本期没有前者。
 - **命令行**：拟新增 `alpaca_agent_hub event` 子命令，向 socket 投递一行 JSON；本期 CLI 只有 `run` 与 `mcp --stdio`。socket 发现顺序建议为 `--socket` > 环境变量 > 配置 > 默认路径；连接不上按不可达处理，不靠陈旧的进程信息判断实例。
 - **定时器**：拟新增配置项 `[events].timers`；`timer_loop` 按单调时钟固定频率触发，错过的拍用 `missed` 合并到下一次触发，启动时不补发。
 - **文件监视**：拟新增配置项 `[events].watches`；`watch_loop` 轮询 `(mtime_ns, size, inode)` 签名，`debounce_ms` 去抖，启动首轮只建基线，大于 1 MiB 不读内容。
@@ -370,7 +370,7 @@ sequenceDiagram
 | 事件入口 | 配置 | 读 `[events]` | 启动时一次 | 运行期不热重载（见 9.2） |
 
 - 事件入口只依赖标准库 socket / threading / queue / 文件系统、账本事件接口、审计 `emit`、装配层注入的 `on_event`，以及类型与错误码。
-- 事件入口不 import 调度核心、注册表或 ACP 客户端，也不直接写 `lead_triggers`；本期的 lead trigger 只由 worker task 终态与待决策产生。未来是否让事件与 lead trigger 联动，先改 golden 再实现（见 9.2）。
+- 事件入口不 import 调度核心、注册表、worker 适配器或 lead 注入适配器，也不直接写 `lead_triggers`、不派发任务、不启动 / 恢复 / 休眠 worker runtime；本期的 lead trigger 只由 worker task 终态与待决策产生。未来是否让事件与 lead trigger 或 worker 生命周期联动，先改 golden 再实现（见 9.2）。
 - 装配层负责把 `on_event` 注入为 `wake` 回调；入口不要求 MCP 提供额外的注册接口，也不 import `mcp_server`。
 
 ## 7. 审计与失败处理
@@ -457,6 +457,7 @@ sequenceDiagram
 | 文件监视 | `created` / `modified` / `deleted` 三种变化；连续写入去抖成一条；重启首轮只建基线；大于 1 MiB 不读内容、`content_hash = null` |
 | 并发 | 多个连接并发投递，`seq` 无重复、无空洞；超过连接上限的连接被拒；队列满时外部拒绝、内部阻塞 |
 | 唤醒 | 有匹配、无匹配、多个等待者不同过滤、挂起表为空、回调未注入、回调抛异常、回调故意慢；每种情况下事件入口都返回成功且审计有 `wake_result` |
+| worker 关系 | 事件入口不派发 task、不写 `lead_triggers`、不启动 / 恢复 / 休眠 / 结束 worker runtime；worker 的触发与休眠恢复只由调度核心按任务与 lead 点名处理 |
 | 审计 | 成功恰好一条 `event.ingest`；拒绝恰好一条 `event.rejected`；去重命中零条；`trace_id` 与回执一致；`args` 不含正文；`duration_ms` 非负 |
 | 生命周期 | socket 文件 `0600`、目录 `0700`；残留死 socket 被清理、活 socket 拒绝启动、普通文件不删；关闭时队列排空、未处理请求返回 `unavailable`；启动失败不留线程与文件 |
 | 契约 | 回执字段与本文一致；`event_id = evt-{seq}`；`received_at` 存在且不早于 `occurred_at`；错误码只来自现有集合；CLI 退出码映射符合恢复后的 golden 契约 |
@@ -487,7 +488,8 @@ sequenceDiagram
 
 ### 9.2 仍未决
 
-- **与 lead trigger 的关系**：未来事件到达后是否应写入 `lead_triggers`、是否经 ACP `session/prompt` 注入 lead session，还是只通过 `event.inbox` 由 lead / worker 主动读取？本期 lead trigger 只由 worker task 终态与待决策产生；若未来让事件触发 lead，必须定义与 user task / task 的归属、幂等、顺序与重复触发规则。当前倾向上只产生事件、由 lead 决定是否 `task.assign`，不直接写 lead trigger。
+- **与 lead trigger 的关系**：未来事件到达后是否应写入 `lead_triggers`、是否经 lead 注入适配器与对应插件（DSH lead 插件或 Claude Code channel 插件）注入 lead session，还是只通过 `event.inbox` 由 lead / worker 主动读取？本期 lead trigger 只由 worker task 终态与待决策产生；若未来让事件触发 lead，必须定义与 user task / task 的归属、幂等、顺序与重复触发规则。当前倾向上只产生事件、由 lead 决定是否 `task.assign`，不直接写 lead trigger。
+- **与 worker 触发 / 休眠 / 恢复的关系**：未来事件入口只负责接收、落库与唤醒读取，不直接派发任务、不写 `lead_triggers`、不启动 / 恢复 / 休眠 / 结束 worker runtime；worker 的占用、休眠与恢复仍由调度核心按任务与 `task.assign` 决定。若将来要让事件直接触发 worker 或影响休眠恢复，必须先改 golden 并定义归属、幂等与顺序。
 - **事件订阅原子性**：`event.inbox` 读取事件页与推进 `agent_event_cursors` 是否同一事务？一次返回多条时游标推进到哪条？多个订阅方是否共用 `agent_id` 游标？崩溃后是重复投递还是丢事件？当前倾向至少一次投递，但未定。
 - **保留期**：`external_events` 的保留期、超限归档文件清理、`agent_event_cursors` 指向已清理事件时如何重置；是否与 `tasks` / `user_tasks` 生命周期联动？当前归档清理与账本清理可能不同步。
 - **权限**：lead session 与 worker session 哪些角色可调 `event.inbox` / `event.list`？worker 能否读取其他 task / user_task 的事件？`source` 白名单只表示配置接受，不是身份认证；socket 同 uid 是投递边界。恢复时需把角色与可见范围写进 mcp.md 与 structure.md。

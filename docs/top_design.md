@@ -471,6 +471,7 @@ lead 的答复，`ask.answer` 的请求体。
 | --- | --- | --- | --- |
 | `user_task_id` | `UserTaskId` | 所属用户任务 | 无 |
 | `task_id` | `TaskId` | 触发所属 worker 子任务 | 无 |
+| `trigger_seq` | `Seq` | 生成该消息的 `lead_triggers.seq`，用于去重与插件回执关联 | 无 |
 | `kind` | `LeadTriggerKind` | 触发种类 | 无 |
 | `task_state` | `TaskState` | worker 子任务当前状态 | 无 |
 | `request` | `str` | 用户任务完整原文，不带摘要、不截断 | 无 |
@@ -710,6 +711,8 @@ def on_question_timeout(question_id: QuestionId) -> None
 
 `open_worker` / `resume_worker` 由 DSH worker 适配器与 Claude Code worker 适配器分别实现：DSH 通过 `deepseek-harness-sdk` 为每个 worker 启动一个 runtime 并以 per-launch patch 设置 preset、模型 / 权限与 hub MCP shim；Claude Code 通过 `claude-agent-sdk` 为每个 worker 启动一个子进程，传入按会话的 `mcp_servers`、权限回调、agent 定义与模型选项。两个适配器由装配层注入各自的运行时配置映射，按 `ProfileName` 解析模型、凭据环境变量引用与 SDK 选项；profile 的 `WorkerProfile` 视图只供 `agent.list` 与能力校验。`prompt` 只提交一轮并返回 `PromptTicket`，提交成功不等于轮次完成；`stop_worker` 结束当前 worker 的 runtime 进程，供休眠回收、取消、超时与失败路径调用，会话历史保留；DSH 没有 `cancel` / `close`，因此取消 / 关闭 / 超时都以 `stop_worker` 实现，Claude 适配器可在结束前先调用 SDK 中断。`pending` / `resolve` 与四档规则由两个适配器共享的待决策层提供，`resolve` 把 `DecisionAnswer` 映射为对应运行时的权限或提问答案，`track_question` / `on_question_timeout` 与调度核心对接。`on_round_finished`、`on_worker_idle` 与 `on_worker_lost` 由适配器根据 SDK 回调生成：`on_worker_lost` 报告进程 / 会话丢失及是否仍可恢复；适配器不写任务账本、不选人、不判定任务完成。
 
+低层设计见 [runtime_adapters.md](design/runtime_adapters.md) 与 [process_manager.md](design/process_manager.md)。
+
 ### 6.6 lead 注入适配器
 
 ```python
@@ -720,7 +723,7 @@ async notify_lead(notice: LeadNotice, meta: RequestMeta) -> LeadDelivery
 # hub → 插件 发送 lead/inject(LeadInjection) -> LeadDelivery
 ```
 
-hub 在 `state/run/lead.sock` 上监听本地 IPC，只接受与配置的 `lead.runtime`、`lead_id` 匹配的插件连接，且同一时刻只保留一个 lead 连接。`bind_plugin` 校验 `LeadHello` 并绑定该连接；`notify_lead` 把 `LeadNotice` 渲染成 `LeadInjection`（正文包含原始用户任务与任务结果，不截断；`meta` 为 `user_task_id`、`task_id`、`kind`、`trigger_seq`），经 `lead/inject` 发给插件并等待 `LeadDelivery`。`LeadDelivery.status = accepted` 表示 DSH 插件已把消息排入 lead session 下一轮队列，或 Claude Code channel 插件已把通知写入传输层；`unavailable` 表示插件未连接、握手不匹配或写入失败，调度核心保留触发。调度核心按 `lead_triggers.seq` 顺序串行调用，同一连接同一时刻至多一个在途 `lead/inject`。没有忙碌冲突语义，也不等待模型处理；accepted 后不再重试，插件断连不丢已入队触发。
+hub 在 `state/run/lead.sock` 上监听本地 IPC，只接受与配置的 `lead.runtime`、`lead_id` 匹配的插件连接，且同一时刻只保留一个 lead 连接。`bind_plugin` 校验 `LeadHello` 并绑定该连接；`notify_lead` 把 `LeadNotice` 渲染成 `LeadInjection`（正文包含原始用户任务与任务结果，不截断；`meta` 为 `user_task_id`、`task_id`、`kind`、`trigger_seq`，其中 `trigger_seq` 取自 `LeadNotice.trigger_seq`），经 `lead/inject` 发给插件并等待 `LeadDelivery`。`LeadDelivery.status = accepted` 表示 DSH 插件已把消息排入 lead session 下一轮队列，或 Claude Code channel 插件已把通知写入传输层；`unavailable` 表示插件未连接、握手不匹配或写入失败，调度核心保留触发。调度核心按 `lead_triggers.seq` 顺序串行调用，同一连接同一时刻至多一个在途 `lead/inject`。没有忙碌冲突语义，也不等待模型处理；accepted 后不再重试，插件断连不丢已入队触发。
 
 - **DSH lead 的实现**：装在承载 lead 的 DSH runtime 内，用 DSH 原生 Agent 接口把注入排入目标 lead session 的下一轮队列；配置里有目标 lead session。详细契约见 [DSH lead 插件设计](design/dsh_lead_plugin.md)。
 - **Claude Code lead 的实现**：作为 Claude Code 插件里的 MCP server 运行，声明 `claude/channel` capability，收到注入后发 `notifications/claude/channel`；用户在交互式会话中以 `--channels` 启用。详细契约见 [Claude Code channel 插件设计](design/claude_channel_plugin.md)。
@@ -1061,7 +1064,7 @@ sequenceDiagram
 
 ## 12. 留给 low design 的问题
 
-本 top design 已与 [structure.md](structure.md) 同步；`docs/design/` 中本次新增的 [DSH lead 插件设计](design/dsh_lead_plugin.md) 与 [Claude Code channel 插件设计](design/claude_channel_plugin.md) 按本文实现，其余旧组件设计仍需后续任务同步。本期数据、接口与工具契约分别以 [datatype.md](datatype.md)、本文和 [mcp.md](mcp.md) 为准。
+本 top design 已与 [structure.md](structure.md) 同步；`docs/design/` 下的组件设计（[runtime_adapters.md](design/runtime_adapters.md)、[process_manager.md](design/process_manager.md)、[DSH lead 插件设计](design/dsh_lead_plugin.md)、[Claude Code channel 插件设计](design/claude_channel_plugin.md) 等）已按本文与新口径同步。本期数据、接口与工具契约分别以 [datatype.md](datatype.md)、本文和 [mcp.md](mcp.md) 为准。
 
 仍未决、留给 low design 或后续迭代：
 
@@ -1076,4 +1079,3 @@ sequenceDiagram
 - worker 休眠回收的定时与并发控制、恢复失败与 `blocked` 任务占用的交互、hub 重启时旧 `queued` 任务的后续处理。
 - 用户任务原文不截断时，传输与 SQLite 层的错误如何映射为 `invalid_argument` / `unavailable`，不能静默裁剪。
 - 审计日志的只读查看方式（直接读 JSON Lines 还是后续 CLI）、过滤、校验与保留期；这些不影响本期运行。
-- 旧组件设计文档（如 `acp_client.md`、`scheduler.md`、`assembly.md` 等）与 [proposal.md](proposal.md) 仍按旧口径描述，需要后续同步。

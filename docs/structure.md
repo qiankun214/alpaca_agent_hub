@@ -269,7 +269,7 @@ worker 的权限请求由 hub 的 worker 适配器接收并套用四档流程；
 | 层面 | 传递 | 记录内容 |
 | --- | --- | --- |
 | worker | 对应 SDK 的进程启动、prompt、resume、stop，轮次 / 空闲 / 丢失事件，`approval/request`、`user-question/ask` 与 `can_use_tool` | 运行时、会话、任务、方向、参数摘要、结果与耗时；prompt 正文只记哈希与长度 |
-| lead | 插件握手、`lead/inject` 请求与 `LeadDelivery`，触发写入与投递 | lead 运行时、lead_id、user_task_id、task_id、kind、accepted / unavailable |
+| lead | 插件握手、`lead/inject` 请求与 `LeadDelivery`，触发写入与投递 | lead 运行时、lead_id、user_task_id、task_id、kind、trigger_seq、accepted / unavailable |
 | MCP 工具面 | `tools/list`、`tools/call`（11 个工具） | 调用方身份、工具名、脱敏参数、返回状态、耗时 |
 | 调度核心 | worker 复用 / 恢复 / 创建请求、任务入队、占用、下发、回收、休眠、超时 | 任务号、agent_id、profile、workspace、状态、原因 |
 | 任务账本 | 用户任务与子任务的状态迁移、结果 | 任务号 / user_task_id、前后状态、原因 |
@@ -283,6 +283,8 @@ worker 的权限请求由 hub 的 worker 适配器接收并套用四档流程；
 ## 运行时适配面
 
 hub 内有两类适配器：worker 适配器（DSH / Claude Code）与 lead 注入适配器（DSH / Claude Code）。它们都只依赖本地 SDK / 本地 IPC，不开 TCP。
+
+适配器与进程 / 休眠管理的低层设计见 [runtime_adapters.md](design/runtime_adapters.md) 与 [process_manager.md](design/process_manager.md)。
 
 | 适配器 | 依赖 | 负责 | 明确不做 |
 | --- | --- | --- | --- |

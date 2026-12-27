@@ -1,721 +1,922 @@
-# design spec：独立 ACP 子进程 worker（非本期提案设计）
+# design spec：worker 运行时进程与休眠管理
 
-> **状态：非本期提案设计，不是本期已实现或已承诺能力。** 本文对应 [proposal.md](../proposal.md) 第 6 节「独立 ACP 子进程 worker」。本期 worker 是 runtime 宿主中的 worker session：hub 不启动、不停止、不管理 runtime 进程，不持有 `command` / `args` / `cwd` / `env`，也不保存 worker 启动模板。当前替代方案见 [proposal.md](../proposal.md) 第 6 节与 [structure.md](../structure.md)。
-> 本文除对本期事实的转述外，所有进程、启动模板、进程生命周期、进程号、重启、日志与孤儿清理内容都是**未来设计/拟新增**，不构成当前实现、配置或接口契约。
-> 恢复独立子进程模式前，必须先改 [structure.md](../structure.md)、[top_design.md](../top_design.md)、[datatype.md](../datatype.md)、[mcp.md](../mcp.md)，再同步 [scheduler.md](scheduler.md)、[acp_client.md](acp_client.md)、[assembly.md](assembly.md)、[registry.md](registry.md) 等组件设计文档；本文不反向修改 golden 文档。
+> 组件级低层设计：把 [top_design.md](../top_design.md) 6.5 的 worker 适配器背后「一个活跃 worker 一个 runtime 进程如何启动、恢复、结束、休眠与回收」，以及 6.2 调度核心的 worker 回收、恢复前提细化到可实现的进程生命周期契约。
+> 上游依据：[structure.md](../structure.md) 的「worker 休眠与恢复」「运行时适配面」「状态、持久化与失败模式」；类型与接口见 [top_design.md](../top_design.md) 5.4–5.7、5.29–5.31、6.2、6.3、6.5、6.8；工具契约见 [mcp.md](../mcp.md)；持久化字段见 [datatype.md](../datatype.md)；回收时机与占用判定见 [scheduler.md](scheduler.md)，休眠行与启动复位见 [registry.md](registry.md)。SDK 调用、profile / workspace 映射与 SDK 事件翻译由 [runtime_adapters.md](runtime_adapters.md) 负责；本文只写进程生命周期、空闲判定、休眠回收、会话恢复前提、孤儿清理、并发上限与失败策略。
+> 本文只写设计契约，不含 Python 实现、SQL、SDK 版本细节与性能优化。术语：worker runtime 进程是 DSH SDK runtime 或 `claude` 子进程；worker session 是它承载、由注册表登记的会话。
 
-## 1. 定位与非本期声明
+## 1. 职责与边界
 
-### 1.1 本文要回答的问题
+`WorkerProcessManager`（下称进程管理）是 hub 进程内、由 DSH worker 适配器与 Claude Code worker 适配器共用的低层部件。它把「每个活跃 worker 一个 runtime 进程」落成可管理的进程生命周期：启动、按同一 `session_id` 恢复、结束并保留会话、轮次空闲判定、休眠回收执行、全局进程上限、pid 戳与孤儿清理、启动恢复配合与关闭清理。它不创建或关闭 lead session，不解析 SDK 协议，不写任务账本或注册表。
 
-本文只处理 [proposal.md](../proposal.md) 第 6 节：如果将来把 worker 从 runtime 宿主中的 session 扩展为 hub 自己拉起的独立 ACP 子进程，hub 侧需要哪些启动配置、字段、进程生命周期、通道、日志、配额与测试。它不是本期实现说明，也不把任何未来对象写入本期的配置、MCP 返回或 SQLite 结构。
+负责：
 
-本期事实是：worker session 由 runtime 宿主承载，hub 只通过 ACP 客户端连接宿主的多会话入口，按宿主预定义的只读 worker profile 请求创建或复用 worker session；hub 不启动、不停止、不管理 runtime 进程，也不保存 worker 启动模板。本期的完整口径见 [structure.md](../structure.md)、[top_design.md](../top_design.md)、[datatype.md](../datatype.md)、[mcp.md](../mcp.md) 与 [proposal.md](../proposal.md)。
+- **进程启动与恢复**：按 `ProfileName`、`RuntimeKind`、`WorkspacePath` 与恢复时的 `SessionId`，经适配器注入的 `RuntimeProcessDriver` 拉起或恢复 runtime；启动前检查容量与一个 `agent_id` 一个存活进程，启动后记录进程身份与 SDK 会话号。
+- **进程结束与会话保留**：执行调度核心经适配器下发的停止请求，覆盖休眠、取消、超时、权限 / 提问超时、回滚与关闭；成功结束只代表 runtime 进程退出且会话仍可恢复，不代表删除会话。
+- **轮次空闲判定**：跟踪每个进程尚未结束的轮次与 SDK 空闲信号，在确有零在飞轮次且会话空闲时计算 `idle_at`，经注入的 `ProcessEventSink` 向适配器发出唯一一次 `on_idle`。
+- **休眠回收执行**：调度核心掌握占用与宽限计时；宽限期到达且没有新任务时调用 `stop_worker(handle, "hibernate", meta)`，适配器转调本部件执行停止与会话落盘确认。本部件不自行判断任务占用，也不主动计时休眠。
+- **容量与进程身份**：全局 `max_processes` 限制同时存活的 worker runtime 进程数；以 `process_token`、pid 戳（`state/run/agents/<agent_id>.pid`）与 `/proc` 校验识别自己拉起的进程。
+- **异常与恢复判定**：接收适配器报告的进程退出 / 会话丢失，清理进程记录与 pid 戳，并按会话是否仍可恢复给出 `recoverable`；结果经 sink 交给适配器转成 `on_worker_lost`。
+- **hub 重启与关闭**：启动时在被管进程接受 `start` / `resume` 前执行 `sweep_orphans()`，只回收上一代自己拉起且校验通过进程组；关闭时 `shutdown_all()` 终止受管 worker 进程，不自动恢复或重建运行时。
 
-### 1.2 本期事实与未来模式的对照
+不负责：
 
-| 维度 | 本期 golden 口径（当前事实） | 未来独立子进程模式（拟新增，非本期） |
-| --- | --- | --- |
-| worker 归属 | worker session 在 runtime 宿主中；hub 不启动、不停止、不管理 runtime 进程 | hub 按启动模板拉起独立 ACP 子进程，并持有其进程生命周期 |
-| 启动信息 | hub 只传 worker profile 名与 MCP 连接配置；不持有 `command` / `args` / `cwd` / `env`，不保存 worker 启动模板 | hub 配置保存启动模板，模板含 `command` / `args` / `cwd` / `env` / `role` / `spawn` |
-| 会话来源 | 全部来自 runtime 宿主多会话 ACP 入口的 `session/new(profile)` | 来自宿主，或来自 hub 拉起的独立 ACP 子进程（未来新增） |
-| worker 命名 | `agent_id` 由 hub 分配逻辑名，如 `worker-A` | 拟按启动模板生成实例名 `模板名#n`，模板名不得含 `#` |
-| `agents` 字段 | `agent_id` / `profile` / `role` / `capabilities` / `state` / `current_task` / `session_id` / `updated_at` | 拟新增 `source` / `template` / `pid` / `started_at` 等扩展列，见 4.2 |
-| 默认模式 | 宿主 worker session 是唯一模式 | 与本期宿主 session 模式并存；默认仍是宿主 session 模式，显式启用后才使用受管子进程 |
-| 失败语义 | worker session 丢失或关闭时任务置 `failed` 并写 lead 触发；不自动重建 session、不自动重派 | ACP 会话断开仍走同一回调与任务语义；进程级重启只恢复进程，不恢复会话或任务、不自动重派，见 5.8 与 9.2 |
+- **不调用 DSH / Claude SDK**：SDK 启动、resume、结束、prompt、权限与原生提问事件均由 [runtime_adapters.md](runtime_adapters.md) 的 worker 适配器实现；本部件只定义驱动端口的进程语义，由适配器注入具体实现。
+- **不选人、不派单、不推进任务状态**：不读 `tasks`、不判断完成、不选 profile / workspace、不写 `tasks` / `task_events` / `lead_triggers` / `agents`；`task.complete`、`mark_hibernated`、`mark_offline`、`release` 的调用归调度核心、MCP 工具面与注册表。
+- **不创建、关闭、恢复或托管 lead session**：lead 始终由用户已有运行时承载，hub 只管理通过 SDK 拉起的 worker runtime。
+- **不决定宽限期与占用**：宽限时长、「没有新任务」与「是否占用」由调度核心按注册表与 hub 配置判断；本部件只提供 `idle_at` 与停止执行。
+- **不管理权限与人工决策**：权限四档、`ask.pending` / `ask.answer`、超时判定属于适配器的待决策层；本部件只在调度核心经适配器请求停止时结束进程。
+- **不解析协议与日志内容**：不读 SDK 的 stdout / JSON-RPC 帧、不解析 prompt、不写 stderr 日志轮转或进程日志配额；运行时日志与运维属于 [proposal.md](../proposal.md)。
+- **不提供 MCP 工具、不新增任务状态、不新增持久化表或错误码**：不新增 SQLite 表，不新增审计层；pid 戳是运行期文件，不是持久化表。
 
-未来模式与本期模式的关系是**并存、可选、默认宿主模式**；它不是对本期宿主 worker session 模式的替代。是否允许同一个 hub 同时混用两种模式、按全局配置还是按模板选择，见 9.2。
+硬约束：**任何 `start` / `resume` 必须先拿到容量名额与 `process_token`，再写 pending pid 戳并调用驱动；任何正常停止只有在进程退出且会话落盘确认后才返回 `Ack(ok=true)`；一个 `agent_id` 同时最多一个存活 worker runtime 进程；进程管理不把任务状态或 worker 忙闲写进 SQLite。**
 
-### 1.3 本文术语
-
-- **受管 worker 进程**：未来模式中由 hub 按启动模板拉起的独立 ACP 子进程；进程内部承载一个 ACP 会话，但「进程」与「worker session」是两个层次。
-- **启动模板 `AgentTemplate`**：未来 hub 侧配置，记录 `command` / `args` / `cwd` / `env` / `role` / `spawn` 等；它不是本期 runtime 宿主提供的只读 `WorkerProfile`，两者关系见 9.2。
-- **进程管理**：未来 hub 内新增的部件，只负责进程生命周期、stdio 通道、pid 文件与 stderr 日志，不解析 ACP、不判定任务、不管理会话。
-
-## 2. 本期替代与边界
-
-### 2.1 当前替代方案
-
-本期 worker 是 runtime 宿主中的 worker session。hub 通过 ACP 客户端连接宿主多会话入口：lead session 由宿主提供；worker session 由 hub 按宿主预定义的只读 worker profile 请求 `session/new(profile, mcpServers=hub shim)` 创建或复用；hub 只传 profile 名与 MCP 连接配置，不传也不持有 `command` / `args` / `cwd` / `env`，不管理 runtime 进程。`agent.list` 同时返回在册 worker session 与宿主 worker profile；`task.assign` 的 `worker` 只能点名在册 worker session 名或宿主 profile 名。权威口径见 [structure.md](../structure.md)、[top_design.md](../top_design.md)、[mcp.md](../mcp.md) 与 [datatype.md](../datatype.md)。
-
-### 2.2 恢复后仍保持不变的本期契约
-
-| 契约 | 未来模式下的保持方式 |
-| --- | --- |
-| MCP 工具面 | 仍由同一个 MCP 工具面提供本期 11 个工具：`agent.list`、`user_task.open`、`task.assign`、`task.status`、`task.list`、`task.complete`、`task.cancel`、`task.wait`、`user_task.finish`、`ask.pending`、`ask.answer`；不新增工具、不改变工具名。若未来模式要暴露模板或进程字段，只能作为现有工具的可选字段或取值扩展，且先改 [mcp.md](../mcp.md)。 |
-| 任务与用户任务 | worker 子任务六态、用户任务三态、`task.complete` 为唯一完成入口、`user_task.finish` 的约束、一个 worker 同时至多持有一个活动任务等不变。 |
-| lead 触发与任务账本 | `lead_triggers` 四种 kind、按 `seq` 顺序投递、`delivered_at` 语义、用户任务结束后未投递触发不再投递等不变；账本仍是 `user_tasks` / `tasks` / `task_events` / `lead_triggers` 四张任务相关表，不新增任务表。 |
-| 注册表 | `register` / `occupy` / `release` / `mark_offline` / `get` / `page` 的当前语义不变，只按 4.2 扩展字段；hub 启动仍把旧行置 `offline` 并清空占用与 `session_id`；worker session 仍只能在 ACP 会话建立后登记。 |
-| 审计 | JSON Lines、`prev_hash` / `hash` 哈希链、脱敏、成功变更才写、写入不参与业务判定等基本语义不变；未来进程事件只扩展 `layer` / `kind`，见 4.5 与 7.1。 |
-| lead session 与权限 | lead session 仍由宿主提供，hub 不创建、不关闭、不托管；权限四档、`ask.pending` / `ask.answer`、权限或 elicitation 无人应答时按拒绝并 `session/cancel`、任务置 `blocked` 的语义不变；受管子进程的权限与 elicitation 仍由 hub 的 ACP 客户端按同一套流程处理。 |
-| ACP 客户端 | 保留连接宿主多会话入口及 `new_worker_session` / `prompt` / `cancel` / `close` 的当前路径；未来只增加「连接 hub 自己拉起的独立 ACP 子进程」的路径。`close` 仍只关闭 worker session，不停止进程；进程回收由进程管理按约定执行。 |
-| 传输与持久化 | MCP 仍走本机 Unix socket 与 `alpaca_agent_hub mcp --stdio` shim；SQLite 仍只有 `user_tasks` / `tasks` / `task_events` / `lead_triggers` / `agents` 五张表；未来进程管理运行期记录用内存与文件（pid 文件、stderr 日志），不新增 SQLite 表。 |
-| 错误码 | 仍只用 `invalid_argument` / `not_found` / `conflict` / `unavailable` / `timeout` / `denied` / `internal`；进程管理不新增错误码，停止等待超时映射为 `unavailable`。 |
-| 默认行为 | 未显式启用独立子进程模式时，hub 行为与本期的宿主 worker session 模式完全一致。 |
-
-### 2.3 本文不覆盖的非本期项
-
-外部事件输入、进度、专用查看器与导出、审计轮转 / 保留 / 查询、除独立子进程进程重启与孤儿清理外的其他容灾恢复、可选传输与部署形态分别属于 [proposal.md](../proposal.md) 的其他条目；worker 之间通信不在本项目范围；hub 托管 lead 与用户入口不在本期边界（lead session 由宿主提供）。本文不展开这些内容，也不把它们写成本期能力；本文只处理 proposal 第 6 节的独立 ACP 子进程 worker。
-
-## 3. 未来范围（非本期）
-
-### 3.1 未来模式包含的能力
-
-| 能力 | 未来设计要点 |
-| --- | --- |
-| hub 侧启动模板 | hub 配置保存每类 worker 的启动模板，至少含 `command` / `args` / `cwd` / `env` / `role` / `spawn` / `capabilities`；模板不来自 runtime 宿主。 |
-| 模板展开与凭据 | 将模板展开成可执行 argv、工作目录与环境；凭据只从 hub 宿主环境读取，配置只出现键名，值不落配置、日志、审计、pid 文件或打码前的命令行。 |
-| 拉起与实例命名 | hub 按模板拉起独立 ACP 子进程；实例名拟为 `模板名#n`，模板名不得含 `#`；同一模板可有多个实例。 |
-| 每进程独立 stdio 与生命周期 | 每个受管进程有自己的 stdin/stdout 通道、进程组、监督与退出收尾；一个 `agent_id` 同时最多一个存活进程组。 |
-| 进程组与回收 | 独立进程组，停止与清理对进程组发 `SIGTERM`，宽限后升级 `SIGKILL`；子进程的孙进程随组回收。 |
-| stderr 日志 | stderr 写入 `state/logs/<agent_id>.log`，不进入 ACP 的 stdout，也不继承 hub 的标准错误；未来支持按大小轮转与保留份数。 |
-| 全局进程上限与配额 | 全局同时存活进程数上限，默认 32；模板字段、环境键名、日志、重启次数与停止等待都有上限，超限映射到现有错误码。 |
-| 异常退出与重启 | 仅对非主动停止、非关闭、非回滚的异常退出按退避重启，次数有上限；重启只换进程，不恢复 ACP 会话与任务。 |
-| 启动 pid 文件扫描与孤儿清理 | hub 启动时扫描自己的 pid 文件，用 boot_id、pid、pgid、进程启动时间、argv 摘要五重校验后，只回收确属上一代 hub 的进程组。 |
-| 模板热重载 | 可选的未来能力：配置变更后重新校验模板；在飞进程继续使用旧模板，新拉起使用新模板；非法重载保留上一套模板。 |
-| 测试口径 | 覆盖模板、凭据、并发、进程组、stdio、日志、退出码、幂等、停止、重启、孤儿清理、关闭、审计以及本期契约不变的回归测试。 |
-
-### 3.2 恢复前置
-
-1. 先改 [structure.md](../structure.md)：补进程管理部件、受管子进程的通道与生命周期、失败模式与审计层。
-2. 再改 [top_design.md](../top_design.md)：补启动模板、扩展后的 `AgentDescriptor`、进程管理与 ACP 客户端的新接口、审计层与新增错误使用方式。
-3. 再改 [datatype.md](../datatype.md)：补 `agents` 表扩展列及其约束、启动复位与离线时的清理；是否新增表或迁移按运维提案决定。
-4. 再改 [mcp.md](../mcp.md)：11 个工具名称与任务语义不变，补 `agent.list` 的可选字段、`task.assign` 对启动模板的扩展取值。
-5. 最后同步 [scheduler.md](scheduler.md)、[acp_client.md](acp_client.md)、[assembly.md](assembly.md)、[registry.md](registry.md) 等组件设计，再进入实现。
-
-以上五步之前，本文内容不进入代码、配置或数据库 schema。
-
-### 3.3 未来模式仍不做的事
-
-- **不托管 lead session**：lead session 仍由 runtime 宿主提供；`role = lead` 与 `spawn = false` 的模板不由此模式拉起，hub 托管 lead 不在本期与本文范围。
-- **不判定任务状态**：进程管理不读 `tasks`、不改任务状态、不写 lead 触发；ACP 会话断开后仍由 ACP 客户端回调调度核心，按本期语义把 worker 置 offline、活动任务置 failed 并写 lead 触发。
-- **不自动重派、不恢复会话**：进程级重启不重建 ACP 会话、不重放轮次、不重发 prompt、不把失败任务重新入队；是否重试仍由 lead 决定。
-- **不新增工具、状态、错误码或表**：不新增 MCP 工具、任务状态、错误码；不新增 SQLite 表，启动模板不落库，运行期进程记录不落库。
-- **不做其他提案**：外部事件、进度、专用查看器、审计运维、其他容灾恢复、可选传输、worker 间通信均不在本文范围；hub 托管 lead 与用户入口不在本期边界。
-
-## 4. 对 golden 的扩展点（非本期）
-
-### 4.1 配置与启动模板
-
-本期 hub 配置只给 lead 身份、权限规则、runtime host ACP 入口与 hub 自身设置；worker profile 由宿主预定义，hub 只读取与传递。未来恢复独立子进程模式时，拟先扩展 hub 配置：
-
-- **启动模板列表**：每项是未来 `AgentTemplate`（字段见 5.1）；只接受 `role = worker && spawn = true` 的模板作为可拉起模板；`role = lead` 或 `spawn = false` 的模板不得拉起。lead session 仍由宿主提供，hub 托管 lead 不在此列。
-- **进程配置**：`max_processes`、`stop_grace_s`、`kill_wait_s`、重启退避与次数、stderr 日志轮转阈值与保留份数；默认值见 5.9。
-- **模板环境用引用**：模板 `env` 把变量名映射到 `"${宿主变量名}"` 形式的引用（如 `API_KEY = "${ANTHROPIC_API_KEY}"`），实际值在启动时从 hub 进程的宿主环境读取；非敏感常量可写字面值，凭据值必须走引用，不能写进配置。缺引用变量即启动失败，不静默降级；日志与审计只记键名。
-- **模板的存放**：启动模板仍由 hub 配置装载，不把启动模板作为新的 SQLite 表；未来是否落库或是否允许运行期重载见 5.10 与 9.2。
-
-### 4.2 `AgentDescriptor` 与 `agents` 表的扩展点
-
-| 字段 | 当前 golden | 未来拟修改/新增 | 说明 |
-| --- | --- | --- | --- |
-| `source` | 无 | 新增 `WorkerSource`：`host_session` / `managed_process`，默认 `host_session` | 区分会话来源；旧行按 `host_session` 读取。当前 `AgentDescriptor` 没有该字段。 |
-| `template` | 无 | 新增模板名，可空 | 仅 `managed_process` 填写；`host_session` 为 `None`。模板名规则见 5.3。 |
-| `pid` | 无 | 新增整数，可空 | 受管进程当前进程号；`host_session` 为 `None`；未来启动复位与 `mark_offline` 时清空；自动重启后由谁更新见 9.2。 |
-| `started_at` | 无 | 新增 `Timestamp`，可空 | 受管进程当前代启动时间，与 `pid` 同生命周期。 |
-| `profile` | 必填，宿主 worker profile 名 | 保留；受管进程是否必须有对应 profile 待定 | `host_session` 仍必填；受管模式若模板不对应宿主 profile，可能需要允许为空或增加映射规则；见 9.2。 |
-| `session_id` | 宿主 worker session 的 ACP 会话号 | 语义扩展为「worker session 的 ACP 会话号」，来源由 `source` 区分 | 仍要求 `idle` / `busy` 时非空、`offline` 可空；受管进程先建立 ACP 会话，再登记。 |
-
-**`WorkerSource`（未来拟新增的枚举）**
+### 1.1 本期范围
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `HOST_SESSION` | `str` | worker session 来自 runtime 宿主的多会话 ACP 入口 | `"host_session"` |
-| `MANAGED_PROCESS` | `str` | worker session 来自 hub 按启动模板拉起的独立 ACP 子进程 | `"managed_process"` |
+| 进程启动 | 接口 | `start`：容量检查、写进程记录、pending / active pid 戳、调用 driver 拉起新 runtime | 5.1、8.1 |
+| 进程恢复 | 接口 | `resume`：校验同一 `session_id` / profile / workspace，按需恢复会话并记录新进程代 | 5.3、8.2 |
+| 进程结束 | 接口 | `stop`：休眠、取消、超时、权限 / 提问超时、回滚、关闭统一结束 runtime 并保留会话 | 5.4、5.5、8.3 |
+| 轮次空闲判定 | 机制 | 以未完成轮次与 SDK 空闲信号判定空闲，向适配器发出 `on_idle` | 5.2、8.3 |
+| 休眠回收执行 | 机制 | 接受调度核心宽限期后的 `stop_worker("hibernate")`；不自行计时、不判断占用 | 5.4、8.3 |
+| 全局进程上限 | 机制 | `max_processes` 容量预留与释放；超限返回 `unavailable`，不驱逐已有 worker | 5.6 |
+| 进程退出 / 丢失 | 回调 | `note_process_exit` 清理记录与 pid 戳，计算 `recoverable`，经 sink 上报 `on_lost` | 5.5、8.4 |
+| hub 重启与孤儿清理 | 机制 | 启动时 `sweep_orphans()` 只回收上一代校验通过的进程组；不自动 resume / 重建 | 5.7、8.5 |
+| hub 关闭 | 接口 | `shutdown_all()` 终止受管 worker 运行时，不自动恢复、不改注册表 | 5.8、9.3 |
+| 审计与测试 | 机制 | 复用 `worker` / `hub` 审计层；用假 driver、假 sink 与假 `/proc` 验证 | 10、11 |
 
-- 新增列必须有默认值或可空，使旧行能按 `host_session` 读取；先改 [datatype.md](../datatype.md) 4.5 / 4.6 与 [top_design.md](../top_design.md) 5.5，再改 [registry.md](registry.md) 与 [mcp.md](../mcp.md)。本期 datatype 不做 schema 迁移；恢复时的迁移按运维提案处理。
-- 注册表接口不因未来模式而改变：`register` 仍由调度核心在 ACP 会话建立后调用；进程管理不直接写 `agents`。启动复位与 `mark_offline` 在清空 `current_task`、`session_id` 之外，未来一并清空 `pid` / `started_at`。
+### 1.2 非本期与提案
 
-### 4.3 会话来源、目标点名与工具面
+- **自动恢复与自动重建**：worker 会话丢失或恢复失败后的自动重建、自动 resume、自动重派、跨重启恢复队列任务与自动补投触发属于 [proposal.md](../proposal.md) 的容灾范围；本期恢复失败由 lead 决定新建或改派。
+- **进程自动重启**：runtime 进程异常退出只上报 `on_worker_lost`，不自动重启、不重放轮次、不重派任务；是否恢复由 lead 点名后经调度核心 `resume_worker` 决定。
+- **进程运维**：stderr 日志轮转、进程 / 日志配额、配置热重载、进程资源监控与专用看板属于 [proposal.md](../proposal.md) 的 worker 运行时运维；本期只处理进程生命周期与进程休眠，不处理日志轮转与进程监控。
+- **远程与多机部署**：本期进程管理与 worker runtime 只支持同机同容器、同 uid 的本地环境；跨机、跨容器共享状态目录与 TCP 传输不在本期。
+- **进程管理不引入新契约**：不新增 MCP 工具、任务状态、SQLite 表、错误码或审计层；能力不足时按现有错误码显式失败，不静默降级。
+- **旧模式**：旧的独立 ACP 子进程 worker 提案已不适用；当前 worker 由 hub 通过 DSH / Claude SDK 启动。SDK 适配与接口翻译不在本文，见 [runtime_adapters.md](runtime_adapters.md)。
 
-- 未来新增 `WorkerSource`（`host_session` / `managed_process`），作为 `agents` 与 `AgentDescriptor` 的字段；当前本期只有宿主 worker session 一种来源。
-- 不新增 MCP 工具；本期 11 个工具名称与任务语义不变。`agent.list` 返回的在册 worker 快照按 4.2 增加可选字段；若要展示启动模板供 lead 点名，需在未来给 `AgentPage` 增加可选的模板列表字段，并先改 [mcp.md](../mcp.md) 与 [top_design.md](../top_design.md)。
-- `task.assign.worker` 当前只接受在册 worker session 名或宿主 worker profile 名。未来扩展拟允许点名启动模板名作为第三类目标，由未来调度核心在「同模板空闲受管实例」与「新拉起一个受管进程」之间选择；这需要先改 [mcp.md](../mcp.md)、[top_design.md](../top_design.md) 与 [scheduler.md](scheduler.md)。
-- 模板名、宿主 profile 名与在册 agent 逻辑名可能重名；未来需定义命名空间与优先级，见 9.2。
-
-### 4.4 进程生命周期接口与装配
-
-- 未来在 hub 新增进程管理部件与接口（见 5.4）；[top_design.md](../top_design.md) 需新增对应接口节，[structure.md](../structure.md) 需新增部件与通道，[assembly.md](assembly.md) 需初始化并在关闭时调用 `shutdown_all`。
-- 调度核心未来增加「点名启动模板」的派发路径：拉起受管进程（`spawn`）→ 通过 ACP 客户端连接该进程并建立 worker session → 用扩展后的 `AgentDescriptor` 调 `register` → `occupy` → `prompt`；任一步失败时停止半成品进程，不留下没有会话的孤立进程。当前 golden 的登记时机不变：先有 ACP 会话，再登记 worker。
-- ACP 客户端未来增加连接 hub 自拉子进程的路径：从进程管理取 `AgentChannel`，包装 stdin/stdout，发 `initialize` 与 `session/new`（继续使用 hub 的 MCP shim）；现有宿主多会话入口路径保留。
-- 装配顺序拟在审计 → 任务账本 → 注册表之后、ACP 客户端与调度核心之前初始化进程管理，并保持 MCP 工具面最后启动；关闭时在调度核心停止接受新任务后调用 `shutdown_all`，再关闭 ACP 客户端与存储。具体顺序与接线以恢复时 [assembly.md](assembly.md) 与 [top_design.md](../top_design.md) 的修订为准。
-- CLI 仍只保留 `run` 与 `mcp --stdio`；不新增用户入口或查询命令。
-
-### 4.5 审计层
-
-本期 `AuditRecord.layer` 只允许 `acp` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub`，没有进程层。未来进程管理要记录成功变更，拟新增 `proc` 层与 `proc.spawn` / `proc.exit` / `proc.stop` / `proc.restart` 事件；这会先改 [top_design.md](../top_design.md) 5.23 与 [structure.md](../structure.md) 的审计表。替代方案是复用 `hub` 层，但会与 hub 层事件混在一起；倾向新增 `proc` 层，最终选择见 9.2。无论选哪种，审计 JSON Lines、哈希链、脱敏与成功才写的基本语义不变。
-
-### 4.6 与 golden 的对应
-
-**已按 golden 对齐**：当前稿与 [structure.md](../structure.md)、[top_design.md](../top_design.md)、[datatype.md](../datatype.md)、[mcp.md](../mcp.md)、[proposal.md](../proposal.md) 一致，不把任何未来字段、模板或进程管理写成当前事实。4.1–4.5 是启用未来模式所需的最小扩展清单；未完成这些 golden 修订前，本文内容不进入实现，也不出现在当前配置、MCP 返回或 SQLite schema 中。
-
-## 5. 设计方向（非本期未来设计）
-
-以下类型、接口、状态机、文件与日志都是未来设计，不是当前 golden 的数据类型或接口。它们不跨 MCP / ACP 线缆传输，恢复时随 golden 修订再定稿。
-
-### 5.1 未来内部类型
-
-**`AgentTemplate`（未来 hub 侧启动模板）**
+## 2. 依赖与调用方向
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `name` | `str` | 模板名，唯一，不得含 `#`；用于实例命名与目标点名 | 无 |
-| `command` | `str` | 可执行程序名或绝对路径，不经 shell | 无 |
-| `args` | `tuple[str, ...]` | 传给 `command` 的参数，逐项原样传入 | `()` |
-| `cwd` | `str` | 工作目录；启动时解析成绝对路径且必须已存在 | 无 |
-| `env` | `dict[str, str]` | 模板声明的环境变量；值用 `${宿主变量名}` 引用 hub 进程宿主环境或写非敏感常量，凭据值不写进配置 | `{}` |
-| `role` | `str` | 仅 `worker` 可由本模式拉起；`lead` 仍由宿主提供 | `"worker"` |
-| `spawn` | `bool` | 是否允许由 hub 拉起；`role = worker` 时必须为 `true`，`role = lead` 时必须为 `false` | `True` |
-| `capabilities` | `tuple[Capability, ...]` | 能力标签，供 lead 选人与调度校验；登记时带入 `AgentDescriptor` | `()` |
+| 调度核心 → worker 适配器 | 调用 | `open_worker` / `resume_worker` / `prompt` / `stop_worker`；调度核心不直接调用进程管理 | — |
+| worker 适配器 → 进程管理 | 调用 | `start` / `resume` / `stop`、`begin_round` / `end_round` / `abort_round`、`note_sdk_idle`、`note_process_exit`、`snapshot` | — |
+| 进程管理 → `RuntimeProcessDriver` | 调用 | `launch` / `resume` / `stop`；驱动实现由两个 worker 适配器提供，SDK 细节见 [runtime_adapters.md](runtime_adapters.md) | — |
+| 进程管理 → `ProcessEventSink` | 回调 | `on_idle(agent_id, idle_at)`、`on_lost(agent_id, reason, recoverable)`；适配器实现并转发调度核心回调 | — |
+| worker 适配器 → 调度核心 | 回调 | `on_round_finished`、`on_worker_idle`、`on_worker_lost`、`track_question`、`on_question_timeout` | — |
+| 装配层 → 进程管理 | 初始化 / 关闭 | 构造并注入配置、driver、sink、审计；启动时 `sweep_orphans()`；关闭时 `shutdown_all()` | — |
+| 进程管理 → 文件系统 / `/proc` | 单向 | 写 / 读 pid 戳、读进程身份与 `/proc/<pid>/environ` 校验标记；不写 SQLite | — |
+| 进程管理 → 审计日志 | 单向投递 | `emit(AuditRecord)`；投递失败不改变已完成的进程状态 | — |
+| 进程管理 → 注册表 / 任务账本 / 调度核心 | 无直接调用 | 不读任务、不改注册表、不投递 lead 触发；状态变化经适配器与 sink 交接 | — |
 
-只有 `role = worker && spawn = true` 的模板进入可拉起索引；`spawn = false` 的模板不拉起、不生成实例、不分配 `agent_id`。
+进程管理只依赖 `domain` 的纯类型、`errors` 的错误类型、装配层注入的配置、driver 端口、sink 端口与审计端口；它**不** import worker 适配器实现、调度核心、注册表、任务账本、MCP 工具面或第三方 SDK。两个 worker 适配器共享同一个进程管理实例，因此全局进程上限、pid 戳目录与孤儿清理对所有运行时统一生效；适配器不能绕过它直接启动第二个同 `agent_id` 的 runtime。
 
-**`ProcessState`（进程管理内部状态，不是任务状态）**
+## 3. 设计结构
+
+图中的箭头表示数据流，返回数据沿原边反向流动、只画一次。分区按进程管理的接口划分：启动 / 恢复区、停止区、空闲区、重启清理区与关闭区；公共的进程表、容量守卫、pid 戳、driver 端口、sink 端口与审计画在区外。worker 适配器负责 SDK 翻译，驱动端口负责 SDK 进程操作。
+
+```mermaid
+flowchart TB
+    SCH["调度核心<br/>open_worker / resume_worker / stop_worker"]
+    ADP["worker 适配器（DSH / Claude）<br/>SDK 事件翻译与接口实现"]
+    ASM["装配层<br/>构造注入、sweep_orphans、shutdown_all"]
+    AUD["审计日志"]
+    CFG["hub 配置<br/>进程上限与超时"]
+    PROC["文件系统与 /proc"]
+
+    subgraph PM["WorkerProcessManager（hub 进程内共享）"]
+        LIFE["start / resume / stop<br/>准入、调用 driver、回滚"]
+        ROUND["round tracker<br/>begin_round / end_round / note_sdk_idle"]
+        LOST["lost handler<br/>note_process_exit、recoverable"]
+        SWEEP["OrphanSweeper<br/>sweep_orphans"]
+        SHUT["shutdown_all"]
+    end
+
+    DRIVER["RuntimeProcessDriver（DSH / Claude 适配器实现）<br/>launch / resume / stop"]
+    RT["worker runtime 进程<br/>每个活跃 worker 一个"]
+    SINK["ProcessEventSink（适配器）<br/>on_idle / on_lost"]
+    TABLE["ProcessTable<br/>agent_id → ProcessRecord"]
+    CAP["CapacityGuard<br/>max_processes"]
+    STAMP["PidStampStore<br/>state/run/agents"]
+
+    SCH -->|"open_worker / resume_worker / stop_worker"| ADP
+    ADP -->|"start / resume / stop"| LIFE
+    ADP -->|"begin_round / end_round / note_sdk_idle"| ROUND
+    ADP -->|"note_process_exit"| LOST
+    LIFE -->|"占用 / 读取 / 更新"| TABLE
+    LIFE -->|"检查与预留"| CAP
+    LIFE -->|"写 / 删 pid 戳"| STAMP
+    LIFE -->|"launch / resume / stop"| DRIVER
+    DRIVER -->|"SDK 启动 / 恢复 / 结束进程"| RT
+    RT -->|"退出 / 会话落盘 / 空闲事件"| ADP
+    DRIVER -->|"RuntimeLaunch / ProcessExit"| LIFE
+    ROUND -->|"更新未完成轮次"| TABLE
+    ROUND -->|"on_idle"| SINK
+    LOST -->|"清理记录 / 删 pid 戳"| TABLE
+    LOST -->|"on_lost"| SINK
+    SINK -->|"on_worker_idle / on_worker_lost"| ADP
+    ADP -->|"回调"| SCH
+    STAMP -->|"pid 戳文件"| PROC
+    SWEEP -->|"读取并校验"| PROC
+    SWEEP -->|"回收已确认的进程组"| RT
+    SWEEP -->|"删除陈旧戳"| STAMP
+    ASM -->|"启动前 sweep_orphans()"| SWEEP
+    ASM -->|"关闭时 shutdown_all()"| SHUT
+    SHUT -->|"停止存活记录"| LIFE
+    CFG -->|"max_processes 与超时"| LIFE
+    CFG -->|"sweep_grace_s"| SWEEP
+    LIFE -.->|"emit(AuditRecord)"| AUD
+    LOST -.->|"emit(AuditRecord)"| AUD
+    SWEEP -.->|"emit(AuditRecord)"| AUD
+    SHUT -.->|"emit(AuditRecord)"| AUD
+```
+
+说明：
+
+- `start` / `resume` / `stop` 共用进程表与容量守卫；`start` / `resume` 先占位、写 pending pid 戳，再调用 driver；`stop` 负责进程结束与会话落盘确认。
+- `round tracker` 只更新内存轮次与空闲时间；`sink` 回调由适配器在 hub 事件循环线程转发，进程管理不直接调用调度核心。
+- `OrphanSweeper` 只在启动阶段运行；`shutdown_all` 只在关闭阶段运行；两者都不读 SQLite、不改注册表与任务。
+- `ProcessEventSink` 的 `on_lost` 只用于非停止请求导致的进程退出 / 会话丢失；`stop` 失败通过返回值交给适配器，不伪造 `on_lost`（与 [runtime_adapters.md](runtime_adapters.md) 的失败映射一致）。
+
+## 4. 运行时数据结构
+
+以下类型都是 hub 进程内的进程管理内部结构，不跨进程、不写入 SQLite；跨部件类型沿用 [top_design.md](../top_design.md) 第 3–5 节。
+
+### 4.1 ProcessConfig
+
+进程管理从 hub 配置读取的只读参数；与 [runtime_adapters.md](runtime_adapters.md) 的同名超时共享同一份配置值，避免两套默认值。运行期不重载。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `STARTING` | `str` | 已占位，正在拉起或等待登记前检查 | `"starting"` |
-| `READY` | `str` | 进程已拉起、通道可用；不表示 ACP 会话已建立或已登记 | `"ready"` |
-| `EXITED` | `str` | 被主动停止且进程组已回收 | `"exited"` |
-| `FAILED` | `str` | 拉起失败或异常退出、未继续运行时 | `"failed"` |
+| `max_processes` | `int` | 同时存活的 worker runtime 进程上限 | `32` |
+| `start_timeout_s` | `int` | 等待 driver `launch` 返回会话与进程标识的上限 | `30` |
+| `resume_timeout_s` | `int` | 等待 driver `resume` 返回的上限 | `30` |
+| `stop_timeout_s` | `int` | 等待进程退出与会话落盘确认的上限 | `5` |
+| `sweep_grace_s` | `int` | 孤儿清理时 `SIGTERM` 后等待再 `SIGKILL` 的宽限 | `5` |
+| `pid_dir` | `str` | pid 戳目录，默认 `state/run/agents` | `state/run/agents` |
 
-**`ProcessRecord`（进程管理内部记录，不落 SQLite）**
+休眠宽限期 `hibernate_grace_s` 属于调度核心的回收策略，由 hub 配置提供并由调度核心计时；进程管理只接收 `on_worker_idle` 与停止请求，不持有该计时器。
+
+### 4.2 ProcessState
+
+进程记录的生命周期状态；不是任务状态，也不写入 `agents` 表。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `agent_id` | `AgentId` | 实例名，格式 `模板名#n` | 无 |
-| `template` | `AgentTemplate` | 拉起它的启动模板，重启时复用 | 无 |
-| `state` | `ProcessState` | 当前代进程状态 | `ProcessState.STARTING` |
-| `generation` | `int` | 第几代受管进程，重启加一 | `1` |
-| `channel` | `AgentChannel \| None` | 当前代 stdio 通道；`cleanup` 后置 `None` | `None` |
-| `pid` | `int \| None` | 当前代进程号 | `None` |
-| `pgid` | `int \| None` | 当前代进程组号，等于 `pid` | `None` |
-| `started_at` | `Timestamp \| None` | 当前代进程启动时间 | `None` |
-| `exit_code` | `int \| None` | 最近一代归一化后的退出码 | `None` |
-| `restarts` | `int` | 本代生命周期的自动重启次数 | `0` |
-| `stop_requested` | `bool` | 是否收到主动停止，阻止重启 | `False` |
-| `abandoned` | `bool` | 拉起失败正在回滚，退出时不写审计与上报 | `False` |
-| `shutting_down` | `bool` | hub 正在关闭，退出时不重启、不上报 | `False` |
-| `exit_reported` | `bool` | 本代退出是否已处理，保证幂等 | `False` |
+| `STARTING` | `str` | 已预留容量与 pid 戳，正在等待 driver 拉起 / 恢复 | 无 |
+| `RUNNING` | `str` | runtime 进程存活，会话号已知；轮次是否在飞由 `rounds` 区分 | 无 |
+| `STOPPING` | `str` | 已收到停止请求，正在等待进程退出与会话落盘 | 无 |
+| `STOPPED` | `str` | 进程已退出、会话落盘确认，记录保留作幂等查询 | 无 |
+| `FAILED` | `str` | 启动失败或意外丢失；可能保留 pid 供后续清理 | 无 |
+
+### 4.3 ProcessRecord
+
+进程管理内存中一个 `agent_id` 的当前进程记录；不落 SQLite。会话恢复所需的 profile / runtime / workspace / session_id 以注册表为准，本记录只保留当前运行代的事实。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `agent_id` | `AgentId` | 在册 worker 逻辑名，进程表主键 | 无 |
+| `runtime` | `RuntimeKind` | 当前进程所属运行时 | 无 |
+| `profile` | `ProfileName` | 启动 / 恢复时使用的 worker profile 名 | 无 |
+| `workspace` | `WorkspacePath` | 进程绑定的 workspace | 无 |
+| `state` | `ProcessState` | 当前进程生命周期状态 | `ProcessState.STARTING` |
+| `session_id` | `SessionId \| None` | driver 返回的 SDK 会话号；启动成功后必填 | `None` |
+| `process_token` | `str` | 本代进程的随机标识，用于 pid 戳、marker env 与旧进程归属校验 | 无 |
+| `pid` | `int \| None` | runtime 进程号 | `None` |
+| `pgid` | `int \| None` | runtime 进程组号，用于强制信号与孤儿回收 | `None` |
+| `boot_id` | `str \| None` | 宿主本次启动标识，读自 `/proc/sys/kernel/random/boot_id` | `None` |
+| `start_ticks` | `int \| None` | `/proc/<pid>/stat` 的进程启动时间，防止 pid 复用 | `None` |
+| `argv_hash` | `Sha256 \| None` | 进程命令行规范化的摘要 | `None` |
+| `runtime_ref` | `object \| None` | driver 返回的不透明 SDK 句柄，只用于 `driver.stop` | `None` |
+| `started_at` | `Timestamp \| None` | 本代进程启动时间 | `None` |
+| `idle_since` | `Timestamp \| None` | 最近一次进入空闲的时间；非空闲为 `None` | `None` |
+| `sdk_idle` | `bool` | 适配器是否报告当前 SDK 会话空闲 | `False` |
+| `rounds` | `dict[RoundId, Timestamp]` | 已提交、尚未结束的轮次 | `{}` |
+| `stop_reason` | `str \| None` | 最近一次停止原因；运行中为 `None` | `None` |
+| `session_persisted` | `bool \| None` | 最近一次停止 / 退出时 driver 报告的会话落盘结果 | `None` |
 | `updated_at` | `Timestamp` | 最近一次变更时间 | 无 |
 
-**`ProcessInfo`（进程管理对外的只读快照）**
+### 4.4 ProcessSnapshot
+
+`snapshot()` 返回的只读快照，供适配器日志、排障与测试断言使用；不暴露给 MCP 工具面。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `agent_id` | `AgentId` | 实例名 | 无 |
-| `template` | `str` | 启动模板名 | 无 |
-| `state` | `ProcessState` | 当前进程代状态 | 无 |
-| `pid` | `int \| None` | 当前进程号；未拉起或已回收为 `None` | `None` |
-| `started_at` | `Timestamp \| None` | 当前代启动时间 | `None` |
-| `exit_code` | `int \| None` | 最近归一化退出码 | `None` |
-| `restarts` | `int` | 自动重启次数 | `0` |
-| `command` | `str` | 打码后的命令行，用于排障 | 无 |
+| `agent_id` | `AgentId` | 进程对应的 worker | 无 |
+| `runtime` | `RuntimeKind` | 运行时类型 | 无 |
+| `profile` | `ProfileName` | 启动 profile | 无 |
+| `workspace` | `WorkspacePath` | 绑定 workspace | 无 |
+| `state` | `ProcessState` | 当前生命周期状态 | 无 |
+| `session_id` | `SessionId \| None` | 当前会话号 | `None` |
+| `pid` | `int \| None` | 当前进程号 | `None` |
+| `started_at` | `Timestamp \| None` | 本代启动时间 | `None` |
+| `idle_since` | `Timestamp \| None` | 进入空闲的时间 | `None` |
+| `open_rounds` | `int` | 未结束轮次数 | `0` |
+| `stop_reason` | `str \| None` | 最近停止原因 | `None` |
+| `updated_at` | `Timestamp` | 最近变更时间 | 无 |
 
-`ProcessInfo` 只用于 hub 内部与未来可能的只读查看入口，不新增 MCP 工具；是否把其中的 `pid` / `started_at` 暴露到 `agent.list`，见 9.2。
+### 4.5 ProcessIdentity
 
-**`LaunchPlan`（未来内部启动计划）**
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `agent_id` | `AgentId` | 目标实例名 | 无 |
-| `argv` | `tuple[str, ...]` | `(command, *args)`，不经 shell | 无 |
-| `env` | `dict[str, str]` | 实际传给子进程的环境，含基础键与解析后的模板 `env` 值；只存在于内存 | `{}` |
-| `env_key_names` | `tuple[str, ...]` | 注入的环境变量键名，写审计与日志用 | `()` |
-| `cwd` | `str` | 已解析成绝对路径的工作目录 | 无 |
-| `command_display` | `str` | 打码后的命令行，进 `ProcessInfo.command` 与日志 | 无 |
-| `stderr_path` | `str` | 本代 stderr 日志路径 | 无 |
-
-**`AgentChannel`（未来进程管理与 ACP 客户端之间的通道句柄）**
+driver 在启动 / 恢复返回的进程身份信息，是 pid 戳与孤儿校验的依据。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `agent_id` | `AgentId` | 通道属于哪个实例 | 无 |
-| `stdin` | `BinaryIO` | 子进程标准输入的原始二进制写端 | 无 |
-| `stdout` | `BinaryIO` | 子进程标准输出的原始二进制读端 | 无 |
-| `generation` | `str` | 代际标识，建议 `{pid}-{started_at}` | 无 |
-| `cwd` | `str` | 当前代工作目录 | 无 |
-| `started_at` | `Timestamp` | 当前代启动时间 | 无 |
+| `pid` | `int` | runtime 进程号 | 无 |
+| `pgid` | `int` | runtime 进程组号；应与 `pid` 同组，供按组回收 | 无 |
+| `boot_id` | `str` | 宿主启动标识 | 无 |
+| `start_ticks` | `int` | `/proc/<pid>/stat` 的启动时间 | 无 |
+| `argv_hash` | `Sha256` | 进程命令行规范化后的摘要 | 无 |
 
-`AgentChannel` 只在记录处于 `ready` 时由 `channel(agent_id)` 返回；原始管道句柄归进程管理所有，调用方只包装、不关闭，由 `cleanup` 统一关闭。
+### 4.6 PidStamp
 
-**`PidStamp`（pid 文件内容）**
+`state/run/agents/<agent_id>.pid` 文件内容，一行规范 JSON；目录 `0700`、文件 `0600`，原子替换写入。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `agent_id` | `AgentId` | 记录名 | 无 |
-| `pid` | `int` | 子进程号 | 无 |
-| `pgid` | `int` | 进程组号，应等于 `pid` | 无 |
-| `boot_id` | `str` | 宿主本次启动的 UUID，来自 `/proc/sys/kernel/random/boot_id` | 无 |
+| `schema_version` | `int` | pid 戳格式版本 | `1` |
+| `agent_id` | `AgentId` | 进程对应的 worker | 无 |
+| `runtime` | `RuntimeKind` | 运行时类型 | 无 |
+| `process_token` | `str` | 与进程环境 marker 相同的归属标识 | 无 |
+| `phase` | `str` | `pending`（已完成占位、尚未拿到进程身份）或 `active`（已记录进程身份） | `"pending"` |
+| `pid` | `int \| None` | runtime 进程号；pending 阶段为 `None` | `None` |
+| `pgid` | `int \| None` | 进程组号；pending 阶段为 `None` | `None` |
+| `boot_id` | `str \| None` | 宿主机启动标识 | `None` |
+| `start_ticks` | `int \| None` | `/proc/<pid>/stat` 启动时间 | `None` |
+| `argv_hash` | `Sha256 \| None` | 命令行摘要 | `None` |
+| `started_at` | `Timestamp` | 本代启动时间 | 无 |
+| `workspace` | `WorkspacePath` | 启动时的 workspace，排障用 | 无 |
+
+### 4.7 ProcessStartSpec 与 ProcessResumeSpec
+
+适配器调用 `start` / `resume` 时传入的进程请求；`meta` 作为单独参数传递。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `agent_id` | `AgentId` | 新 worker 或在册休眠 worker 的逻辑名 | 无 |
+| `profile` | `ProfileName` | hub 配置中的 worker profile 名 | 无 |
+| `runtime` | `RuntimeKind` | 由 profile 选定的运行时 | 无 |
+| `workspace` | `WorkspacePath` | hub 校验后的绝对工作目录 | 无 |
+| `session_id` | `SessionId \| None` | 仅 `resume` 必填，必须沿用休眠前的会话号 | `None` |
+
+### 4.8 ProcessHandle
+
+`start` / `resume` 成功返回的进程句柄；适配器把它与 top_design 的 `SessionHandle` 关联，供后续 `stop_worker` 使用。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `agent_id` | `AgentId` | 进程所属 worker | 无 |
+| `session_id` | `SessionId` | 本次启动 / 恢复得到的 SDK 会话号 | 无 |
+| `runtime` | `RuntimeKind` | 运行时类型 | 无 |
+| `workspace` | `WorkspacePath` | 绑定 workspace | 无 |
+| `process_token` | `str` | 本代进程标识，用于拒绝过期句柄 | 无 |
+| `started_at` | `Timestamp` | 本代启动时间 | 无 |
+
+### 4.9 RuntimeLaunchRequest
+
+进程管理传给 `RuntimeProcessDriver` 的启动 / 恢复请求；driver 只负责 SDK 调用，不重新做容量 / 身份判定。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `mode` | `str` | `open` 或 `resume` | 无 |
+| `agent_id` | `AgentId` | worker 逻辑名，用于 SDK 的 shim 身份 | 无 |
+| `profile` | `ProfileName` | 供 driver 解析 profile 的运行时配置 | 无 |
+| `runtime` | `RuntimeKind` | 运行时类型 | 无 |
+| `workspace` | `WorkspacePath` | SDK 工作目录与会话绑定值 | 无 |
+| `session_id` | `SessionId \| None` | `resume` 时的既有会话号 | `None` |
+| `process_token` | `str` | 本次进程标识 | 无 |
+| `marker_env` | `dict[str, str]` | 需注入进程环境的归属标记，默认 `ALPACA_HUB_PROCESS_TOKEN=<token>` | `{}` |
+| `meta` | `RequestMeta` | 追踪号与调用方，供 driver 审计串联 | 无 |
+
+### 4.10 RuntimeLaunch
+
+driver 启动 / 恢复成功后返回的结果。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `session_id` | `SessionId` | SDK 会话号；`resume` 时应与传入值一致 | 无 |
+| `runtime_ref` | `object` | driver 私有 SDK 句柄，进程管理不解释 | 无 |
+| `identity` | `ProcessIdentity` | 进程号、进程组与 `/proc` 校验信息 | 无 |
 | `started_at` | `Timestamp` | 进程启动时间 | 无 |
-| `argv_hash` | `Sha256` | `/proc/<pid>/cmdline` 规范化后的摘要 | 无 |
-| `cwd` | `str` | 工作目录，排障用 | 无 |
 
-`PidStamp` 用原子写落盘；读取时解析失败按陈旧文件处理，不杀进程。
+### 4.11 ProcessExit
 
-### 5.2 模板展开与凭据
+进程退出与会话落盘结果；用于正常停止、异常退出通知与关闭收尾。
 
-一次拉起前，进程管理按下列顺序展开模板：
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `exit_code` | `int \| None` | 归一化退出码；信号终止为 `128 + signal` | `None` |
+| `reason` | `str` | 退出原因短句，如 `exited`、`signaled`、`sdk_lost` | 无 |
+| `session_persisted` | `bool` | SDK 是否确认会话历史仍可恢复 | `False` |
+| `at` | `Timestamp` | 退出 / 丢失时间 | 无 |
 
-1. **确认模板可拉起**：模板必须来自启动时装载的索引，且 `role = worker && spawn = true`；否则返回 `invalid_argument`，不占位、不拉起、不分配实例名。
-2. **分配实例名**：调用方传入 `agent_id` 则使用传入值；为空时依次尝试 `模板名#1`、`模板名#2`……直到没有存活实例。模板名不得含 `#`；同一模板可有多个实例，共享模板配置；实例名同时充当进程管理的记录键。
-3. **展开 argv**：`argv = (template.command, *template.args)`，不经过 shell，不做变量替换、通配符展开与引号解析；`command` 必须是 PATH 可解析的程序名或绝对路径；参数含 `\0`、`\n`、`\r` 时返回 `invalid_argument`，防止日志与审计被换行注入。
-4. **解析工作目录**：相对路径按 hub 启动目录解析成绝对路径；必须是已存在的目录，不自动创建；不存在或不可进入返回 `invalid_argument`。
-5. **装配环境与凭据**：从 hub 宿主环境取固定基础键（PATH、HOME、USER、LOGNAME、LANG、LC_ALL、LC_CTYPE、TZ、TMPDIR、XDG_CONFIG_HOME、XDG_CACHE_HOME），再按模板 `env` 逐项解析 `${宿主变量名}` 引用或取非敏感常量；键名必须匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，重复去重；宿主缺少被引用的变量时返回 `invalid_argument` 并点名，不静默降级；空字符串是合法值，与「不存在」区分。
-6. **生成打码命令行**：由 `argv` 拼出对外展示的 `command`，对疑似凭据的参数打码；`env` 的值不进入任何字符串表示。
+### 4.12 SweepReport
 
-凭据规则：
+`sweep_orphans()` 的返回摘要，用于启动日志与测试断言。
 
-- 模板 `env` 里凭据只出现宿主环境引用（`${VAR}`），绝不出现凭据字面值；值只在 hub 启动子进程时从宿主环境读取，存在于内存与子进程环境中。
-- 值不写 `records`、不写 pid 文件、不写 stderr 日志、不写审计、不写 `ProcessInfo.command`，也不进 pid 文件；日志与审计只出现键名，这样能看出「用了哪份凭据」但看不出值。
-- 疑似凭据的 argv 参数（如 `--token=…`、`--api-key=…`、`*_KEY=…`）在 `ProcessInfo.command` 中替换为 `<redacted>`；不做 shell 引号还原。
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `scanned` | `int` | 扫描到的 pid 戳文件数 | `0` |
+| `killed` | `int` | 确认属于上一代并已回收的进程组数 | `0` |
+| `skipped` | `int` | 校验不通过、只删除戳或无法处理的文件数 | `0` |
+| `removed_files` | `int` | 已删除的 pid 戳文件数 | `0` |
+| `finished_at` | `Timestamp` | 扫描结束时间 | 无 |
 
-### 5.3 实例命名与模板索引
+## 5. 契约
 
-- **模板索引**：启动时从 hub 配置装载，按模板名查；运行期只读（热重载见 5.10）。只收 `role = worker && spawn = true` 的模板；模板名重复、数量超限、必填字段为空或 `role` / `spawn` 取值非法时直接报错退出，不带着半套模板服务。
-- **实例命名**：统一为 `模板名#n`；模板名不得含 `#`；`agent_id` 可显式传入，也可由进程管理分配。一个 `agent_id` 同时最多一个存活进程组；同名再拉起返回 `conflict`，不复用已有进程。
-- **多实例与上限**：一个模板可拉起多个实例；默认不设每模板实例上限，只受全局 `max_processes` 约束；是否增加每模板上限见 9.2。
-- **存放**：启动模板仍从 hub 配置装载，不新建 SQLite 模板表；是否未来落库见 9.2。
-- **目标点名**：未来若按模板点名，调度核心先找同模板的空闲受管实例，没有才调用 `spawn`；这是未来调度核心的扩展，进程管理只负责按模板拉起和按实例名回收（见 4.3）。
+### 5.1 进程生命周期与独占
 
-### 5.4 未来接口
+进程记录状态迁移如下；`starting → running` 需要 driver 返回有效的 `RuntimeLaunch`，`running → stopped` 需要 driver 确认进程退出且会话落盘。
 
-以下均为非本期未来接口；恢复时先补进 [top_design.md](../top_design.md)，再让 [scheduler.md](scheduler.md)、[acp_client.md](acp_client.md)、[assembly.md](assembly.md) 按新接口接线。代码块只列签名。
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `无记录 → STARTING` | 迁移 | `start` / `resume` 在容量检查与在台检查通过后写占位与 pending pid 戳 | — |
+| `STARTING → RUNNING` | 迁移 | driver 返回 `RuntimeLaunch`，进程身份校验通过，写 active pid 戳并保存 `session_id` | — |
+| `STARTING → FAILED` | 迁移 | driver 启动失败 / 超时或标识校验失败；回滚占位与 pid 戳，删除记录 | — |
+| `RUNNING → STOPPING` | 迁移 | 收到 `stop`；停止接受新的 `begin_round`，记录停止原因 | — |
+| `STOPPING → STOPPED` | 迁移 | driver 报告进程退出且 `session_persisted=true`；删除 pid 戳 | — |
+| `STOPPING → STOPPING` | 迁移 | 停止失败或超时；保持 `STOPPING`，保留记录与 pid 戳，返回 `unavailable`，不伪造丢失回调 | — |
+| `RUNNING → FAILED` | 迁移 | 适配器报告进程意外退出 / 会话丢失；清理 pid 戳并经 sink 上报 `on_lost` | — |
+| `STOPPED / FAILED → STARTING` | 迁移 | 同一 `agent_id` 的新 `start` / `resume`；新进程代替换旧记录与 token | — |
+| 同一 `agent_id` 重复启动 | 拒绝 | 状态为 `STARTING` / `RUNNING` / `STOPPING` 时返回 `conflict`，不拉起第二个进程 | — |
+| 过期句柄停止 | 拒绝 | `handle.session_id` 或 `process_token` 与当前记录不一致时返回 `conflict` | — |
+
+- **唯一写入方**：`ProcessTable` 与 pid 戳只由进程管理写；适配器不直接修改进程记录、不自行写 pid 戳。
+- **串行化**：同一 `agent_id` 的 `start` / `resume` / `stop` 与退出通知在 hub 事件循环内串行；并发的同代 `stop` 共享同一个停止过程，不重复发信号。
+- **无自动重启**：进程退出后不自动拉起新进程；`STOPPED` / `FAILED` 记录只作为幂等查询与重试依据，直到同 `agent_id` 再次 `start` / `resume`、或 hub 关闭清空内存。
+
+### 5.2 轮次空闲判定
+
+- **轮次登记**：适配器在准备向 SDK 提交 prompt 时调用 `begin_round(agent_id, round_id)`；`round_id` 使用 `PromptTicket` 将返回的轮次号。提交失败时调用 `abort_round`，SDK 轮次结束（正常、错误或取消）时调用 `end_round(agent_id, round_id, at)`。
+- **排队也占用**：已登记但尚未真正开始的轮次仍记在 `rounds` 中；因此任务结束后立刻派来的新任务不会被误判为空闲。
+- **空闲条件**：记录状态为 `RUNNING`、`rounds` 为空且适配器已报告 `sdk_idle=true` 时，进程进入空闲，`idle_since` 取触发这次转换的时间，并通过 sink 发出唯一一次 `on_idle(agent_id, idle_at)`。
+- **退出空闲**：任何新的 `begin_round` 清除 `idle_since` 与 `sdk_idle`；`stop`、意外退出或错误清理也清除空闲状态，但不发出新的 `on_idle`。
+- **适配器职责**：SDK 的轮次结束、错误、空闲事件由适配器翻译后调用上述钩子；进程管理按 `round_id` 去重，重复或迟到的 `end_round` / `abort_round` 忽略。适配器不自行判定「无在飞轮次」，也不绕过 `rounds` 直接报告空闲。
+- **与占用无关**：进程管理不知道当前任务号与占用；即使 worker 仍持有任务，只要进程级空闲条件成立仍会发出 `on_idle`。调度核心必须结合注册表占用与宽限条件决定是否回收（见 [scheduler.md](scheduler.md)）。
+
+### 5.3 会话落盘与恢复前提
+
+- **会话与进程分离**：对话历史由 DSH / Claude 的 SDK 会话存储保存，路径与隔离方式由 [runtime_adapters.md](runtime_adapters.md) 管理；hub 只在注册表保存 `session_id`、`profile`、`runtime`、`workspace` 与 `hibernated`。进程管理不读取、不复制、不删除会话存储，也不在 SQLite 中保存会话内容。
+- **正常停止的确认**：`stop` 只有在 driver 报告进程已退出且 `session_persisted=true` 时返回 `Ack(ok=true)`；此时进程管理删除 pid 戳并保留 `session_id` 给注册表。会话尚未确认落盘时不得返回成功，也不得让调度核心误以为可以 `mark_hibernated`。
+- **恢复前提**：`resume` 前由调度核心确认注册表行为 `idle` + `hibernated=true` 且 `session_id` 非空、profile / runtime / workspace 与注册表一致；进程管理再检查同一 `agent_id` 无存活 / 停止中进程、容量未满、hub 未在关闭。driver 负责校验 SDK 会话是否存在、损坏、版本不兼容与运行时可用性。
+- **恢复成功**：沿用同一 `agent_id`、`session_id`、`profile`、`runtime`、`workspace`，只生成新的 `process_token`、pid 戳与进程记录；不新会话、不换 workspace、不换 profile。恢复成功后由调度核心登记 / 占用；进程管理不写注册表。
+- **恢复失败**：driver 返回错误或超时；进程管理回滚占位与 pid 戳、删除新进程记录（若已拉起半成品则先回收），返回 `unavailable`。不自动改用新会话或新 worker；调度核心据此置 worker `offline`、任务 `failed` 并写 lead 触发，由 lead 决定新建或改派。
+- **配置变化**：恢复使用当前 hub 配置中的 profile 映射；是否保存旧 profile 快照、运行时 / preset 版本变化的兼容处理留到 13.2 与 [spec.md](../spec.md) 的低层设计约束。
+
+### 5.4 宽限回收与休眠执行
+
+- **计时在调度核心**：进程管理发出 `on_idle(agent_id, idle_at)` 后，调度核心按 hub 配置的回收宽限期计时，并结合注册表判断「没有新任务」；本部件不持有宽限定时器，也不主动调用 `stop`。
+- **回收触发**：宽限期到达且该 worker 未被占用时，调度核心调用 `stop_worker(handle, "hibernate", meta)`，适配器转调 `stop`。若期间新任务占用或产生新的 `begin_round`，调度核心取消这次回收；进程管理不会把该进程当作已休眠。
+- **宽限超时仍停止**：任务已释放但进程轮次迟迟不空闲时，调度核心仍可在规则约定的宽限后调用 `stop_worker`；`stop` 不要求 `rounds` 为空，会丢弃未完成轮次并结束进程，不发出轮次结束回调，也不把进程退出当作任务完成。
+- **成功后的分工**：`stop` 返回 `Ack(ok=true)` 表示进程退出且会话落盘确认；调度核心随后调用注册表 `mark_hibernated(agent_id, meta)`。进程管理不写注册表，不自行标记休眠；被 `blocked` 任务占用的 worker 在停止后仍由调度核心维持占用并标记休眠。
+- **休眠后行为**：会话保持可恢复，worker 在注册表中为 `idle` + `hibernated=true`（或被 `blocked` 任务占用时 `busy` + `hibernated=true`）；进程管理不保留存活进程，也不在后台自动恢复。下一次 `resume` 按 5.3 重新校验。
+
+### 5.5 停止原因与失败策略
+
+停止原因由适配器从 `stop_worker` 的 `reason` 透传，进程管理只记录与审计，不根据原因改任务状态；调度核心才是任务状态与注册表状态的决定方。常见原因和语义如下：
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `hibernate` | 原因 | 任务完成并释放占用后按宽限回收结束进程；成功后由调度核心标记休眠 | — |
+| `cancel` | 原因 | lead 撤回任务，结束占用中的 runtime，保留会话 | — |
+| `timeout` | 原因 | 任务截止或轮次超时，结束 runtime，保留会话 | — |
+| `blocked` | 原因 | 权限或原生提问超时按拒绝处理后结束 runtime；任务由调度核心置 `blocked` | — |
+| `rollback` | 原因 | 启动 / 恢复 / 登记失败后清理半成品进程 | — |
+| `shutdown` | 原因 | hub 关闭时终止受管 worker 进程 | — |
+
+- **停止成功**：进程退出且会话落盘确认；删除 pid 戳、状态 `STOPPED`、清除未完成轮次与 `sdk_idle`；返回 `Ack(ok=true)` 并写 `worker.process_stop` 审计。不触发 `on_round_finished` 或 `on_idle`。
+- **停止失败 / 超时**：在 `stop_timeout_s` 内未确认退出与会话落盘时，保持 `STOPPING`，保留记录与 pid 戳（供重试 / 后续孤儿清理），返回 `Ack(ok=false, error=unavailable)`。**不**通过 sink 伪造 `on_lost`，与会话仍在的可能路径一致；调度核心按自己的失败路径重试或报告。若后续适配器收到真正的进程退出，再按意外退出 / 丢失路径清理。
+- **停止中的轮次**：进入 `STOPPING` 后拒绝新的 `begin_round`；适配器已有在飞轮次的回调和待决策关闭由适配器按其契约处理，进程管理不重复发送 `on_round_finished`。
+- **意外退出 / 丢失**：适配器收到 SDK 进程退出或会话丢失后调用 `note_process_exit(agent_id, reason, recoverable, at)`。进程管理清理进程记录与 pid 戳，经 sink 发出 `on_lost(agent_id, reason, recoverable)`；`recoverable=true` 表示仍可按 `session_id` 恢复，`false` 表示会话已丢失。调度核心据此置 `idle` + `hibernated` 或 `offline`，并对活动任务置 `failed`、写 lead 触发。
+- **失败分类**：启动 / 恢复失败在 driver 或适配器侧分类，进程管理不新增错误码。权限拒绝属于适配器四档处理，不进入本部件；本部件不产生 `denied` / `timeout` 业务错误，等待超时映射到 `unavailable`。
+
+错误映射：
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `invalid_argument` | `ErrorCode` | profile 未配置、runtime / workspace / session_id / reason 非法或缺失 | 无 |
+| `conflict` | `ErrorCode` | 同 `agent_id` 已有存活 / 停止中进程；过期 `ProcessHandle`；恢复时 workspace / session 不匹配 | 无 |
+| `unavailable` | `ErrorCode` | 容量已满、driver 启动 / 恢复失败或超时、停止超时、会话无法确认落盘、hub 正在关闭 | 无 |
+| `internal` | `ErrorCode` | 未预期异常；带 `trace_id` 查 hub 日志 | 无 |
+
+进程管理不使用 `not_found`（`snapshot` 无记录返回 `None`，停止无存活进程按幂等成功）与 `denied`；`timeout` 仅由调度核心的轮次 / 任务超时使用。
+
+### 5.6 全局进程上限与容量
+
+- **计数口径**：`max_processes` 只统计 worker runtime 进程；`STARTING`、`RUNNING`、`STOPPING` 以及退出未确认的 `FAILED` 进程都继续占用名额，直到确认退出或回滚；`STOPPED` 不占名额。lead session 与 MCP shim 子进程不单独计数。
+- **预留原子性**：`start` / `resume` 在调用 driver 之前同时完成容量预留与 `agent_id` 在台检查；两者在事件循环内一次判定，避免并发启动超限。
+- **超限行为**：容量不足时直接返回 `unavailable`，不排队、不驱逐已有的空闲 / 休眠 / 忙碌 worker，也不自动杀掉其他运行时；适配器把错误交给调度核心，由调度核心按派发退避重试，耗尽或明确不可重试时结束任务并通知 lead。
+- **释放时机**：启动失败回滚、正常停止确认、意外退出清理时释放名额；只释放本记录预留的名额，不误释放其他 `agent_id` 的记录。
+- **上限范围**：本期只有全局上限；按 profile、运行时或 workspace 的分项上限不在本期。
+
+### 5.7 hub 重启、pid 戳与孤儿清理
+
+- **hub 重启口径**：进程管理的进程表是内存态，重启后为空；不自动 resume、不自动重建运行时、不重新附加旧 SDK 会话。注册表由装配层 / 调度核心按 [structure.md](../structure.md) 与 [datatype.md](../datatype.md) 的启动恢复处理：上一运行 `running` / `blocked` 任务置 `failed` 并写 lead 触发，`queued` 任务不自动派发，有 `session_id` 的 worker 置 `idle` + `hibernated`，`offline` 保持；未投递 lead 触发继续保留。进程管理不读 / 不改这些表。
+- **pid 戳**：`state/run/agents/<agent_id>.pid`，目录 `0700`、文件 `0600`；用临时文件 + rename 原子替换。启动前写 `pending` 戳，拿到进程身份后写 `active` 戳；正常停止确认、回滚或意外退出清理时删除；停止失败保留。
+- **启动清理时机**：装配层在 worker 适配器与调度核心开放前调用 `sweep_orphans()`；此后再接受 `start` / `resume`。进程管理在清理完成前不允许新进程启动，避免同一个 `agent_id` / 进程组出现两代。
+- **归属校验**：只处理本状态目录下自己的 pid 戳；`active` 戳需同时匹配 `boot_id`、`pid` 存在、`pgid`、`start_ticks`、`argv_hash`，并能在 `/proc/<pid>/environ` 读到对应的 `ALPACA_HUB_PROCESS_TOKEN`；全部匹配才判定为上一代 hub 的进程组。`pending` 戳按 `process_token` 在 `/proc/*/environ` 中查找候选进程，再按实际 `pid` / `pgid` / `start_ticks` 校验。
+- **回收动作**：对确认的进程组发 `SIGTERM`，等待 `sweep_grace_s` 后对仍未退出的发 `SIGKILL`；删除对应 pid 戳并写 `hub.process_sweep` 审计。只按记录的进程组发信号，不按进程名杀，不触碰 lead、其他 hub 或不属于本状态目录的进程。
+- **不匹配处理**：解析失败、`boot_id` 不一致、`/proc` 不存在、`pgid` / 启动时间 / 命令行摘要不符、marker 缺失或环境不可读时，只删除陈旧 pid 戳，不发信号；无法访问 `/proc` 时记录日志并跳过。宁可留下现场，也不误杀。
+- **部署边界**：判定依赖 Linux `/proc` 与同机 `/proc` 可见性；容器内 pid 命名空间、`boot_id` 可得性与多个 hub 共享同一状态目录的处理见 13.2。本期不支持跨机器共享状态目录。
+
+### 5.8 hub 关闭
+
+- 装配层先停止 MCP 输入与调度核心，再让两个 worker 适配器停止接收新请求，随后调用 `shutdown_all(meta)`；进程管理置关闭标记，拒绝新的 `start` / `resume`。
+- `shutdown_all` 对全部存活 / 停止中记录发起停止：先走 driver 的 SDK 停止语义，等待进程退出与会话落盘；超时则按记录的进程组发 `SIGTERM` / `SIGKILL`，释放名额并删除已确认的 pid 戳。不自动重启、不自动 resume、不调用 sink 的 `on_idle` / `on_lost`，不写注册表或任务状态。
+- 关闭成功后保留的会话仍由 SDK 存储保存；下一轮 hub 启动按 5.7 与注册表启动恢复处理，`running` / `blocked` 任务失败、有会话的 worker 置休眠。hub 正常关闭不主动把注册表写成 `offline` 或 `hibernated`，避免在调度核心已停止后产生新的语义写入。
+- 关闭期间 `stop` 的等待同样受 `stop_timeout_s` 约束；不能终止的进程保留 pid 戳，交由下次启动的孤儿清理处理；`shutdown_all` 记录失败计数并返回 `Ack`，不无限等待。
+
+## 6. 身份与权限
+
+- **调用方固定**：只有装配层（构造、`sweep_orphans`、`shutdown_all`）、DSH / Claude worker 适配器（`start` / `resume` / `stop`、轮次与退出钩子）以及两个适配器实现的 `RuntimeProcessDriver` / `ProcessEventSink` 能到达本部件。MCP 工具面、lead、worker 与 lead 插件都不能直接调用进程管理；不开放端口、不注册工具。
+- **进程身份**：`agent_id` 由调度核心分配并来自在册 worker；`process_token` 由进程管理为每代进程随机生成、不复用；它同时写入 pid 戳与进程环境标记（`ALPACA_HUB_PROCESS_TOKEN`）。适配器必须把它注入 SDK 子进程环境；进程管理校验 marker 与进程组身份后才清理，不凭名字或 `agent_id` 直接杀进程。
+- **信任边界**：与 hub 其余部分相同，为本机同 uid 加状态目录权限（`0700` / `0600`）；不配置跨机令牌，不监听 TCP。worker 进程由 hub 用对应 SDK 拉起，运行在同一个信任域；lead 运行时与 lead 凭据不由本部件管理。
+- **凭据**：worker 的凭据环境变量由适配器按 profile 引用从 hub 环境 / `.env` 读取并注入 SDK 进程，见 [runtime_adapters.md](runtime_adapters.md)；进程管理只传递自己的 marker env，不读取、不保存、不记录凭据值，也不在审计中记录环境变量内容。lead 的凭据由用户运行时自行管理。
+- **权限边界**：进程管理不裁决权限、不执行四档、不处理提问；它只响应调度核心经适配器转发的停止，超时后的权限拒绝与任务 `blocked` 由适配器待决策层与调度核心完成。进程管理不得因为进程空闲或容量紧张绕过这些规则终止任务。
+- **数据边界**：SDK stdout / stderr、prompt、工具入参与 worker 输出都按数据对待；本部件不解析、不重写、不拼入系统指令，也不把 worker 输出当成权限同意。审计只记进程元数据与状态摘要。
+- **最小权限**：清理只读取 `/proc` 中当前 uid 可读的进程信息；只对本模块确认的进程组发信号；不向 hub 自身进程组或 `pgid <= 1` 发送信号。
+
+## 7. 接口规格
+
+约定：`meta` 是 [top_design.md](../top_design.md) 5.3 的 `RequestMeta`；异步失败抛带 `ErrorEnvelope` 的 `WorkerAdapterError`，`Ack` 型接口把错误放在 `Ack.error`；所有方法在 hub 事件循环线程调用。适配器与 driver、sink 的跨边界类型见第 4 节；跨部件对外契约仍是 [top_design.md](../top_design.md) 6.5 的适配器接口与 6.2 / 6.3 的回调。
+
+### 7.1 方法总览
 
 ```python
-spawn(template: AgentTemplate, reason: str, meta: RequestMeta,
-      agent_id: AgentId | None = None) -> ProcessInfo
-stop(agent_id: AgentId, reason: str, meta: RequestMeta) -> Ack
-status(agent_id: AgentId) -> ProcessInfo | None
-channel(agent_id: AgentId) -> AgentChannel | None
-on_exit(agent_id: AgentId, exit_code: int) -> None  # 监督线程内部回调
-shutdown_all() -> Ack  # hub 关闭流程内部入口
+# 由 worker 适配器调用
+async def start(spec: ProcessStartSpec, meta: RequestMeta) -> ProcessHandle
+async def resume(spec: ProcessResumeSpec, meta: RequestMeta) -> ProcessHandle
+async def stop(handle: ProcessHandle, reason: str, meta: RequestMeta) -> Ack
+def begin_round(agent_id: AgentId, round_id: RoundId) -> bool
+def end_round(agent_id: AgentId, round_id: RoundId, at: Timestamp) -> None
+def abort_round(agent_id: AgentId, round_id: RoundId) -> None
+def note_sdk_idle(agent_id: AgentId, at: Timestamp) -> None
+def note_process_exit(agent_id: AgentId, reason: str, recoverable: bool,
+                      at: Timestamp) -> None
+def snapshot(agent_id: AgentId) -> ProcessSnapshot | None
+# 由装配层调用
+def sweep_orphans() -> SweepReport
+async def shutdown_all(meta: RequestMeta) -> Ack
 ```
 
-| 接口 | 调用方 | 行为与返回 | 错误与约束 |
+| 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `spawn` | 未来扩展的调度核心 | 校验模板与容量、分配实例名、拉起进程组并装配 stdio、写 pid 文件、启动监督线程，返回 `ProcessInfo(ready)`；不创建 ACP 会话、不登记 worker | `invalid_argument` / `conflict` / `unavailable` / `internal`；失败回滚进程、管道、pid 文件与占位记录 |
-| `stop` | 未来扩展的调度核心、hub 关闭流程 | 置停止标记，对进程组发 `SIGTERM`，宽限后升级 `SIGKILL`，等进程被回收后返回 `Ack`；不关闭 ACP 会话、不改注册表或任务 | `not_found` / `invalid_argument`（`reason` 过长）/ `unavailable`（回收超时或 hub 正在关闭）/ `internal`；重复调用共享同一终止过程 |
-| `status` | hub 内部、未来只读查看入口 | 返回当前记录的只读快照；无记录返回 `None`；不触碰 `/proc`、不发信号、不写审计 | 无业务错误；未预期异常为 `internal` |
-| `channel` | 未来扩展的 ACP 客户端 | 记录为 `ready` 时返回当前代 `AgentChannel`；否则返回 `None`；只读，不创建、不关闭、不改记录 | 原始 stdout/stdin 归进程管理所有，调用方不得关闭；不解析 ACP 消息 |
-| `on_exit` | 监督线程 | 归一化退出码，做资源清理、写退出审计、按策略判定重启；每代只处理一次 | 监督线程内部回调，不是外部接口；重复通知幂等 |
-| `shutdown_all` | hub 关闭流程 | 回收全部存活进程组：先 `SIGTERM`，再 `SIGKILL`；不重启、不写注册表或调度核心 | 内部入口；关闭期间 `spawn` 返回 `unavailable`；不能回收的只记日志，不无限等待 |
+| `start` | 接口 | 新建 worker runtime 进程并返回 `ProcessHandle` | — |
+| `resume` | 接口 | 按同一 `session_id` 恢复休眠 worker 的进程 | — |
+| `stop` | 接口 | 结束进程并等待会话落盘，保留会话；幂等 | — |
+| `begin_round` / `end_round` / `abort_round` | 钩子 | 维护未完成轮次，触发空闲判定 | — |
+| `note_sdk_idle` | 钩子 | 适配器报告 SDK 会话空闲；重算空闲并最多发一次 `on_idle` | — |
+| `note_process_exit` | 钩子 | 适配器报告意外退出 / 会话丢失，清理并上报 `on_lost` | — |
+| `snapshot` | 查询 | 返回当前进程快照或 `None` | — |
+| `sweep_orphans` | 启动 | 扫描 pid 戳并回收上一代确认的进程组 | — |
+| `shutdown_all` | 关闭 | 停止全部受管 worker 进程，不自动恢复 | — |
 
-`spawn` 的 `ready` 只表示进程已拉起、通道可用、pid 文件已写；不表示 ACP `initialize`、`session/new`、`register` 或 `occupy` 完成。这些后续步骤由未来的调度核心与 ACP 客户端完成（见 4.4 与 5.12 的时序）。当前本期没有这些接口。
+### 7.2 start 与 resume
 
-### 5.5 进程生命周期与状态机
-
-允许的未来迁移：
-
-| 当前 | 动作 | 下一 | 触发者 | 说明 |
-| --- | --- | --- | --- | --- |
-| 无记录 | `spawn` 占位 | `starting` | 调度核心 | 写占位记录，`pid = None`，记本代追踪号 |
-| `starting` | 拉起成功、通道可用 | `ready` | `spawn` | 写 pid、pgid、`started_at`，`restarts = 0` |
-| `starting` | 拉起或写 pid 文件失败 | `failed` | `spawn` | 回滚并删除占位；进程无法回收时保留 `failed` 记录 |
-| `starting` | 收到 `stop` | `starting`（带 `stop_requested`） | 调度核心 / 关闭流程 | 等 pid 出来后按 5.6 与 5.8 终止 |
-| `ready` | 主动 `stop` 后退出 | `exited` | `stop` + `on_exit` | 记 `exit_code`，不重启 |
-| `ready` | 未 `stop` 的异常退出 | `failed` | `on_exit` | 即使退出码为 0 也按异常处理，进入重启判定 |
-| `ready` | 自动重启开始 | `starting` | `on_exit` | `generation + 1`、`restarts + 1`，旧 pid 清空 |
-| `exited` / `failed` | 显式 `spawn` | `starting` | 调度核心 | 新一代，`restarts` 清零 |
-| `starting` / `ready` | 停止期间新的 `spawn` | 拒绝 `conflict` | — | 等停止完成或改用别的 `agent_id` |
-
-硬约束与边界：
-
-- **一个 `agent_id` 同时只有一个存活进程组**：同名记录处于 `starting` 或 `ready` 时 `spawn` 一律 `conflict`；`failed` 但 `pid` 非空（上次没能回收）也按仍有进程处理，先 `stop` 再重建。
-- **只有 `on_exit` 能把记录改为 `exited` / `failed`**；`stop` 只写 `stop_requested`，拉起失败由 `spawn` 写 `failed` 或删除占位。
-- **退出只处理一次**：`exit_reported` 置位后重复的 `on_exit` 直接返回，不重复清理、不重复重启、不重复审计。
-- **停止期间拒绝拉起**：`stop_requested` 或 `shutting_down` 为真时，`spawn` 返回 `conflict` / `unavailable`，避免「刚停一半又拉起」。
-- **重启不复活会话**：重启只换进程与 `generation`；旧 ACP 会话作废，不重建 worker session、不重放轮次、不重新登记；后续是否需要新会话见 9.2。
-- **进程管理不写注册表、任务账本或调用调度核心**：受管进程退出导致 ACP 会话断开时，由 ACP 客户端调用 `on_session_closed`，调度核心按本期语义把 worker 置 offline、活动任务置 failed 并写 lead 触发。进程管理只负责进程资源、pid 文件、日志与进程级重启。
-- **不解析 ACP**：进程管理不读 stdout 的 JSON-RPC 帧，不发 `initialize` / `session/new` / `session/prompt`，不做协议版本与能力协商；这些是 ACP 客户端的职责。
-- **不判定任务**：不知道任务号、目标、截止时间与验收标准，也不把退出码翻译成任务状态；任务命运只由调度核心按本期账本语义决定。
-- **不管理会话**：不持有 `SessionId`、不调 `session/close`、不判断轮次是否结束；`session/close` 只回收会话，进程回收由调度核心或关闭流程调用 `stop`。
-- **不托管 lead**：不拉起 lead session；`role = lead` 或 `spawn = false` 的模板不进入可拉起索引，即使被传入 `spawn` 也返回 `invalid_argument`。
-- **不长期持有凭据**：环境变量值只在展开与拉起期间存在于内存与子进程环境，随后丢弃；不写记录、不写 pid 文件、不写日志、不写审计。
-
-`spawn` 失败时固定回滚：杀进程组、关闭管道、删除 pid 文件、删除占位记录，返回调用方对应的错误；不留下「进程还在但没人持有」的中间态。回滚退出不写审计、不重启。
-
-### 5.6 stdio、进程组与日志
-
-**进程组**：
-
-- 拉起时使用 `Popen(start_new_session=True)`（等价于让子进程 `setsid`），使子进程成为新会话首进程，进程组号 `pgid = pid`；hub 不在这个组里。
-- 停止与清理一律对进程组发信号（`killpg`），不只杀 `pid`，这样 Agent 自己拉起的工具进程随组回收；不使用 shell，不把 hub 放进同一进程组，不对 `-1` 或按名字 `pkill`。
-- 管道是阻塞的：ACP 客户端读得慢时子进程会阻塞在写 stdout，这是协议层背压；进程管理不额外加缓冲、不丢弃字节。
-
-**stdio 分配**：
-
-| 流 | 去向 | 规则 |
-| --- | --- | --- |
-| stdin | `AgentChannel.stdin` | 原始二进制写端；ACP 客户端包装后写，进程管理不写，避免抢写 |
-| stdout | `AgentChannel.stdout` | 原始二进制读端；ACP 客户端包装后读，一行一条 JSON-RPC 帧；进程管理不读、不解析、不落日志，避免拆坏帧 |
-| stderr | 监督线程 → `state/logs/<agent_id>.log` | 原始字节；不继承 hub 的 stderr，不并进 stdout |
-
-- stderr 不并进 stdout：stdout 是 ACP 的 JSON-RPC 通道，混入人类可读日志会让 ACP 客户端解析失败。
-- stderr 不继承 hub：hub 的 stderr 是运维日志，混入 Agent 输出会污染告警与审计兜底文件。
-- 原始管道句柄归进程管理所有：ACP 客户端的 `close` 只释放自己包装出的 `StreamReader` / `StreamWriter`，不关闭底层 fd；`cleanup` 在退出或回滚时统一关闭，重复关闭不报错。
-
-**日志（未来设计）**：
-
-| 路径 | 内容 | 权限 | 说明 |
+| 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `state/logs/<agent_id>.log` | 当前代 stderr 原始字节 | 文件 `0600`、目录 `0700` | 不解析、不改编码、不加 hub 日志前缀 |
-| `state/logs/<agent_id>.log.1` … `.2` | 轮转后的旧代日志 | 同上 | 最多保留 `stderr_log_keep` 份，更旧的删除 |
+| `spec.agent_id` | `AgentId` | 目标 worker；必须满足注册表名称格式，且当前无存活 / 停止中进程 | 无 |
+| `spec.profile` | `ProfileName` | hub 配置中的 worker profile；driver 按它解析 SDK 配置 | 无 |
+| `spec.runtime` | `RuntimeKind` | 运行时类型；必须与 profile 的运行时一致 | 无 |
+| `spec.workspace` | `WorkspacePath` | 必须为已校验的绝对工作目录；恢复时与注册表绑定一致 | 无 |
+| `spec.session_id` | `SessionId \| None` | 仅 `resume` 必填；恢复不得换会话号 | `None` |
+| `meta` | `RequestMeta` | 追踪号与调用方；用于审计串联 | 无 |
 
-- 每次 `spawn` / 重启开启新一代日志：当前文件非空时把 `.1` 挪到 `.2`、当前文件挪到 `.1`，再打开新的 `state/logs/<agent_id>.log`；保留份数达到上限时删除最旧文件。
-- 运行中由监督线程按累计字节数轮转：达到 `stderr_log_max_bytes` 就关闭、平移、重新打开；轮转在监督线程内完成，不阻塞事件循环。
-- 不做按日切分、不做压缩、不解析行；日志含 Agent 的工具输出与错误栈，按敏感数据处理：不进审计、不进任务正文、不打印到 hub 的标准错误。
-- stderr 日志的价值在排障，不是业务状态；日志丢失或轮转失败不回滚进程状态，只记应用日志。
+- **成功**：`start` 返回全新进程代与 `session_id`；`resume` 返回同一 `session_id`、新的 `process_token` 与进程身份。返回前已完成 active pid 戳写入与 `worker.process_start` / `worker.process_resume` 审计。
+- **失败**：`invalid_argument`（profile / runtime / workspace / session_id 非法）、`conflict`（同 `agent_id` 已有存活 / 停止中进程，或恢复绑定不一致）、`unavailable`（容量满、driver 启动 / 恢复失败或超时、hub 关闭）。失败路径必须回滚半成品进程与 pid 戳，不留 live 记录；`resume` 失败不自动新建会话。
+- **超时**：等待 driver 的时间超过 `start_timeout_s` / `resume_timeout_s` 视为失败；若 driver 已返回部分身份信息，进程管理按记录的进程组尝试回收，然后删除记录与戳。driver 仍负责清理自己的 SDK 句柄。
 
-### 5.7 pid 文件、启动扫描与孤儿清理
+### 7.3 stop
 
-**pid 文件（未来设计）**：
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `handle` | `ProcessHandle` | 必须匹配当前进程的 `agent_id`、`session_id` 与 `process_token` | 无 |
+| `reason` | `str` | 停止原因短句，写审计；不改变任务 / 注册表 | 无 |
+| `meta` | `RequestMeta` | 追踪号与调用方 | 无 |
 
-- 路径 `state/run/agents/<agent_id>.pid`；目录 `0700`、文件 `0600`；内容为一行 `PidStamp` 的规范 JSON。
-- 用「写临时文件 + `rename`」原子替换，避免崩溃留下半行 JSON；读侧遇到解析失败按陈旧文件处理，不杀进程。
-- 拉起成功后原子写；正常退出或停止时删除；崩溃后由启动扫描消费。
+- **成功**：进程退出且 `session_persisted=true`；状态 `STOPPED`，删除 pid 戳，返回 `Ack(ok=true)`；调用方负责 `mark_hibernated` / 释放占用等注册表动作。
+- **无存活进程**：返回 `Ack(ok=true)`（幂等），不写审计、不改注册表；过期句柄与当前进程不一致时返回 `conflict`。
+- **失败**：停止超时或 driver 无法结束进程时保留当前记录与 pid 戳，状态保持 `STOPPING`，返回 `Ack(ok=false, error=unavailable)`；不调用 sink 的 `on_lost`。后续重试 `stop` 与下一次启动的孤儿清理可清理残留。
+- **副作用边界**：不修改 `tasks` / `agents` / `lead_triggers`，不关闭 lead session，不删除会话存储。
 
-**启动扫描（未来设计）**：
+### 7.4 轮次与退出钩子
 
-hub 启动时，在接受新 `spawn` 之前遍历 `state/run/agents/*.pid`，按下列校验处理；全部匹配才判定为上一代 hub 的进程组：
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `begin_round(agent_id, round_id)` | 钩子 | 在提交 SDK prompt 前登记轮次；返回 `false` 表示进程不在 `RUNNING` 或正在停止，适配器不得提交 | — |
+| `end_round(agent_id, round_id, at)` | 钩子 | SDK 轮次结束（正常 / 错误 / 取消）时移除轮次并重算空闲 | — |
+| `abort_round(agent_id, round_id)` | 钩子 | prompt 未提交或提交失败时移除轮次；不产生 `on_round_finished` | — |
+| `note_sdk_idle(agent_id, at)` | 钩子 | 报告 SDK 空闲；只有 `rounds` 为空且状态为 `RUNNING` 才进入空闲 | — |
+| `note_process_exit(agent_id, reason, recoverable, at)` | 钩子 | 意外退出 / 会话丢失；清理记录与 pid 戳并上报 `on_lost` | — |
 
-| 校验项 | 不匹配时 |
-| --- | --- |
-| 文件能解析成 `PidStamp` | 删除文件，不杀 |
-| `boot_id` 等于当前 `/proc/sys/kernel/random/boot_id` | 跨重启的陈旧文件，删除，不杀 |
-| `/proc/<pid>` 存在，且其 `pgid` 等于记录值 | 进程已不在或组号不符，删除，不杀 |
-| `/proc/<pid>/stat` 的启动时间与记录一致 | pid 已被复用，删除，不杀 |
-| `/proc/<pid>/cmdline` 的摘要等于 `argv_hash` | 同名不同命令，删除，不杀 |
-| 以上全部匹配 | 对进程组 `killpg(SIGTERM)`，等 `shutdown_grace_s` 后 `killpg(SIGKILL)`，删除 pid 文件，写 `proc.stop(source = orphan_sweep)` |
+- `begin_round` 接受新轮次后立即把 `sdk_idle` 置 `false` 并清除 `idle_since`；`end_round` / `abort_round` 对未知 `round_id` 或已结束轮次幂等忽略。
+- 正常 `stop` 进入 `STOPPING` 时清空 `rounds` 与空闲状态；适配器不再为这些轮次调用 `end_round`。`stop` 调用仍在等待时到达的进程退出按停止结果处理；`stop` 已返回失败后到达的真实退出按意外退出 / 丢失处理，经 sink 上报 `on_lost`。
+- `on_idle` 与 `on_lost` 只通过构造时注入的 sink 发出；sink 实现必须同步、短小，不阻塞事件循环，不反向调用进程管理。
 
-- 为什么用 pid 文件而不是扫全进程：只处理自己写过的记录，范围确定；五重校验把 pid 复用与「别的 hub 实例」挡在外面。
-- 为什么不按名字杀：进程名在机器上很常见，按名字匹配会误杀；pid 文件里没有记录的一律不碰。
-- 为什么在启动时清理：清理发生在接受新 `spawn` 之前，避免同一 `agent_id` 出现两个进程组；hub 崩溃时子进程的 stdio 关闭，通常自行退出，少数卡住的进程组由下次启动清理。
-- 只支持单机：`boot_id` 与 `/proc` 校验在跨机器共享状态目录时不成立；跨机器部署不在此设计范围。
+### 7.5 sweep_orphans 与 shutdown_all
 
-**关闭顺序（未来设计）**：
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `sweep_orphans()` | 接口 | 启动时扫描 pid 戳，校验并回收上一代进程组，返回 `SweepReport` | — |
+| `shutdown_all(meta)` | 接口 | 关闭时停止全部存活 / 停止中记录，保留会话并清理确认的 pid 戳，返回 `Ack` | — |
 
-1. 置全局 `shutting_down`，之后的 `spawn` 一律 `unavailable`。
-2. 对全部存活记录置 `shutting_down`、`stop_requested`，并发对进程组发 `SIGTERM`；等 `shutdown_grace_s`。
-3. 未退出的升级 `SIGKILL`，等 `kill_wait_s`；仍未回收的只记日志，不无限等待。
-4. 监督线程的 `on_exit` 在关闭期间只做清理与状态落定，**不重启、不写注册表、不调调度核心**（这两者随后随 hub 关闭；启动复位会把旧行置 offline）。
-5. 删除 pid 文件；`proc.stop` 审计尽力投递，投递失败不阻塞退出；进程管理不 flush 审计，审计 flush 由 hub 入口在进程管理关闭之后统一做。
+- `sweep_orphans` 不在运行期周期性调用；启动时若 `pid_dir` 不存在则返回空报告；单个文件处理失败只记日志与跳过计数，不中断其余扫描。
+- `shutdown_all` 期间拒绝 `start` / `resume`；`stop` 仍可执行但共享关闭过程；不触发 sink 的 `on_idle` / `on_lost`。关闭后内存进程表清空，pid 戳按确认结果保留或删除；不改注册表与任务账本。
 
-### 5.8 异常退出与重启
+### 7.6 RuntimeProcessDriver 与 ProcessEventSink
 
-- **退出码归一化**：正常返回码 `C` 取 `C`；被信号 `N` 终止取 `128 + N`（与 shell 惯例一致）；因此 `SIGTERM` 是 `143`、`SIGKILL` 是 `137`。审计里可另记原始 `signal` 字段，`ProcessInfo.exit_code` 只放归一化值。
-- **退出处理顺序**：监督线程 `waitpid` 返回后，先排空 stderr、归一化退出码并调 `on_exit`；`on_exit` 校验幂等 → 落 `exited` / `failed` → `cleanup`（关闭管道、删除 pid 文件）→ 写 `proc.exit` 审计 → 重启判定。进程管理不在此路径调用注册表、任务账本或调度核心。
-- **重启条件**：只对「没有主动 `stop`、没有处于 `shutting_down`、不是回滚、次数未满」的异常退出重启；主动停止、关闭与回滚都不重启。
-- **退避与次数**：默认按 1 / 2 / 4 秒退避，单代自动重启次数上限为 3（配置见 5.9）；`restarts` 到上限后停止重启，记录保持 `failed`。
-- **换代**：重启只换进程与 `generation`，复用同一个 `agent_id`；新的进程组、pid 文件、stdio 与 stderr 日志都换代，旧 `AgentChannel` 失效。
-- **不恢复会话与任务**：重启不重建 ACP 会话、不重放轮次、不重发 prompt、不重新登记 worker、不重派任务；旧会话断开后的 worker 离线、活动任务失败与 lead 触发，仍由 ACP 客户端回调与调度核心按本期 golden 语义处理。重启后的新进程何时被重新接入会话与登记，见 9.2。
-- **启动时恢复口径**：hub 启动时 `agents` 旧行按本期规则置 `offline`、清空占用与会话号；未来一并清空 `pid` / `started_at`。不自动重新附加 runtime 宿主中的旧 session，也不自动重新创建受管进程的 ACP 会话；需要时由调度核心重新拉起或请求创建。
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `driver.launch(request)` | 接口 | 用对应 SDK 拉起新 runtime，返回 `RuntimeLaunch`；失败抛带 `ErrorEnvelope` 的错误 | — |
+| `driver.resume(request)` | 接口 | 用同一个 `session_id` 恢复 runtime，返回 `RuntimeLaunch`；失败抛错误 | — |
+| `driver.stop(runtime_ref, reason)` | 接口 | 结束 SDK runtime 并等待进程退出与会话落盘，返回 `ProcessExit` | — |
+| `sink.on_idle(agent_id, idle_at)` | 回调 | 适配器转发调度核心 `on_worker_idle`；只在空闲转换时调用一次 | — |
+| `sink.on_lost(agent_id, reason, recoverable)` | 回调 | 适配器转发调度核心 `on_worker_lost`；只在意外退出 / 丢失时调用 | — |
 
-### 5.9 进程配置、配额与错误映射
+- driver 实现属于两个 worker 适配器，SDK 调用、profile 映射、事件翻译与权限 / 原生提问处理以 [runtime_adapters.md](runtime_adapters.md) 为准；driver 不得绕过进程管理直接登记 worker 或写注册表。
+- driver 必须在注入 SDK 进程环境时带上 `request.marker_env`；启动失败必须自行结束已部分创建的 SDK 进程，进程管理在检测到已返回进程标识时会再按进程组兜底回收。
+- driver 的 `stop` 是正常情况下结束进程的唯一 SDK 路径；若在 `stop_timeout_s` 内未返回，进程管理按记录的进程组兜底发信号，但结果按 5.5 的失败策略返回，不伪造 `on_lost`。
+- sink 由适配器实现；sink 的调用点与 `top_design` 回调一致：`on_idle` → `on_worker_idle`，`on_lost` → `on_worker_lost`。适配器自己的 `on_round_finished`、`track_question`、`on_question_timeout` 仍由适配器处理，不经过 sink。
 
-| 字段 / 资源 | 未来默认 / 上限 | 超限 / 失败行为 |
-| --- | --- | --- |
-| `max_processes` | 同时存活进程数上限，默认 `32` | 达到上限时 `spawn` 返回 `unavailable`，不排等待队列 |
-| `command` | 4096 B | `invalid_argument` |
-| 单个 `args` 元素 | 4 KiB | `invalid_argument` |
-| `args` 数量 | 32 | `invalid_argument` |
-| `env` 条目数 | 32；每个键名 128 B，引用值 512 B | `invalid_argument` |
-| 模板 `capabilities` | 16 个标签，每个 1..64 字符（与注册表能力上限对齐） | `invalid_argument` |
-| `cwd` | 4096 B，且必须已存在 | `invalid_argument` |
-| `reason` | 512 B | `invalid_argument` |
-| 启动模板数量 | 64；模板名唯一且不含 `#` | 配置校验失败，启动报错退出 |
-| pid 文件 | 4 KiB | 写失败按拉起失败回滚；`spawn` 返回 `unavailable` |
-| 单代 stderr 日志 | 10 MiB 轮转，保留 2 份 | 轮转并删除最旧文件 |
-| 自动重启次数 | `max_restarts`，默认 `3` | 停止重启，记录置 `failed` |
-| 停止宽限 | `stop_grace_s` 默认 `5` 秒，`kill_wait_s` 默认 `2` 秒 | 回收超时映射为 `unavailable`，记录保留，等下次 `stop` 或启动清理 |
-| 关闭宽限 | `shutdown_grace_s` 默认 `2` 秒 | 未回收的只记日志，不无限等待 |
+### 7.7 与调度核心、适配器的对应
 
-错误映射（只使用本期已有的错误码，不新增）：
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `WorkerAdapterRouter.open_worker` | 适配器接口 | 适配器调用 `start`，成功后把 `ProcessHandle` 转成 top_design 的 `SessionHandle` | — |
+| `WorkerAdapterRouter.resume_worker` | 适配器接口 | 适配器调用 `resume`；失败抛 `unavailable`，由调度核心置 worker `offline` | — |
+| `WorkerAdapterRouter.stop_worker` | 适配器接口 | 适配器调用 `stop` 并返回其结果；成功后调度核心按需 `mark_hibernated` | — |
+| `WorkerAdapterRouter.prompt` | 适配器接口 | prompt 提交前 `begin_round`，失败 `abort_round`；轮次结束由适配器调用 `end_round` 并转发 `on_round_finished` | — |
+| `scheduler.on_worker_idle` | 调度核心回调 | 适配器通过 `sink.on_idle` 收到 `idle_at` 后转发；调度核心结合宽限期与占用决定回收 | — |
+| `scheduler.on_worker_lost` | 调度核心回调 | 适配器通过 `sink.on_lost` 收到 `reason` / `recoverable` 后转发 | — |
+| `registry.mark_hibernated` | 注册表接口 | 仅在 `stop` 返回 `Ack(ok=true)` 后由调度核心调用；进程管理不调用 | — |
+| `assembly` 构造 | 装配接口 | 注入 `ProcessConfig`、driver、sink、审计；启动时 `sweep_orphans()`，关闭时 `shutdown_all()` | — |
 
-| 错误码 | 触发点（未来进程管理） |
-| --- | --- |
-| `invalid_argument` | 模板字段非法、模板不在索引、`role` / `spawn` 不满足可拉起条件、`cwd` 不存在、`env` 引用缺失、argv 含控制字符、配额超限、`reason` 超长 |
-| `not_found` | `stop` 的 `agent_id` 没有记录 |
-| `conflict` | 同名进程存活或正在停止；停止进行中再次 `spawn` |
-| `unavailable` | 存活数达上限；`fork` / 管道 / pid 文件失败；`SIGKILL` 后仍未回收；hub 正在关闭 |
-| `internal` | 未预期异常 |
+## 8. 调用时序
 
-进程管理不使用 `timeout` 与 `denied`：`stop` 的等待超时映射成 `unavailable`，因为它意味着进程可能还活着；进程管理不认证、不鉴权，调用方是进程内固定部件。`timeout` / `denied` 仍由 ACP 与权限层使用，不因本部件改变。
+每张时序图前写清过程、调用方、输入与输出，图后的编号步骤与图中消息一一对应（`Note` 不占编号）。
 
-### 5.10 模板热重载（未来可选）
+### 8.1 启动新 worker 进程
 
-- 热重载是未来模式的可选增强，不是本期能力，也不是独立子进程模式落地的必要条件；是否实现与语义见 9.2。
-- 拟由装配层监听配置变更，重新读取并校验模板；只有全部校验通过才替换索引。校验失败时保留上一套模板，记录错误并暴露给人，不把半套模板投入使用。
-- 在飞进程继续使用拉起时的模板；重启仍按记录里保存的模板重新展开（5.8），但重新展开会按当前配置再次校验。新拉起使用新模板。
-- 模板名不可重载为同名的不同角色或不可拉起状态；删除仍被存活实例引用的模板需要明确策略（允许已存在实例继续运行还是拒绝删除），留给 9.2。
-- 热重载不经过 MCP，不新增工具、不写 SQLite 模板表；配置中的凭据仍只写键名。
-
-### 5.11 设计结构（非本期）
-
-图 1 是未来独立子进程模式的边界与数据流；图中标注「未来」「非本期」的部件与字段在恢复前都不存在。箭头表示数据流，返回数据沿对应请求返回。
-
-```mermaid
-flowchart LR
-    SCH["调度核心（未来扩展）<br/>点名启动模板，调用 spawn / stop / status"]
-    SHUT["hub 关闭流程（未来扩展）<br/>shutdown_all"]
-    TPL["启动模板索引（非本期新增）<br/>来自 hub 配置"]
-    PM["进程管理（非本期新增部件）<br/>模板展开、进程组、stdio、pid 文件、监督"]
-    ACPC["ACP 客户端（未来扩展）<br/>连接宿主多会话入口与受管子进程"]
-    PROC["受管 ACP 子进程（非本期新增）<br/>每进程独立 stdio 与进程组"]
-    REG["注册表（未来字段扩展）<br/>source / template / pid / started_at"]
-    AUD["审计日志（未来扩展 proc 层）"]
-
-    SCH -->|"spawn / stop / status"| PM
-    PM -->|"ProcessInfo / Ack"| SCH
-    SHUT -->|"shutdown_all"| PM
-    PM -->|"Ack"| SHUT
-    TPL -->|"AgentTemplate"| PM
-    PM -->|"按模板名查询"| TPL
-    PM -->|"启动 / 回收进程组"| PROC
-    PROC -->|"退出通知（waitpid）"| PM
-    ACPC -->|"initialize / session/new / session/prompt"| PROC
-    PROC -->|"session/update / request_permission"| ACPC
-    SCH -->|"请求接入受管 worker"| ACPC
-    ACPC -->|"SessionHandle"| SCH
-    ACPC -->|"channel(agent_id)"| PM
-    PM -->|"AgentChannel(stdin/stdout)"| ACPC
-    SCH -->|"register / occupy"| REG
-    REG -->|"Ack"| SCH
-    PM -->|"emit(proc.*)"| AUD
-    REG -->|"emit(registry.*)"| AUD
-```
-
-### 5.12 时序：受管 worker 的拉起与接入（非本期）
-
-过程：未来模式下一次按启动模板拉起受管进程、接入 ACP 会话并登记；调用方：未来扩展的调度核心；输入：启动模板、原因、`RequestMeta`；输出：`ProcessInfo(ready)`、`SessionHandle` 与登记后的 `AgentDescriptor`。以下步骤均为非本期未来设计。
+过程：调度核心通过适配器为一个新 worker 拉起 runtime；输入是 `agent_id`、profile、workspace；输出是 `ProcessHandle` / `SessionHandle`。
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant S as 调度核心（未来扩展）
-    participant P as 进程管理（非本期）
-    participant T as 启动模板索引
-    participant A as 审计日志
-    participant I as ACP 客户端（未来扩展）
-    participant C as 受管 ACP 子进程
-    participant R as 注册表（字段扩展）
+    participant S as 调度核心
+    participant A as worker 适配器
+    participant P as WorkerProcessManager
+    participant D as RuntimeProcessDriver
+    participant R as worker runtime
+    participant AUD as 审计日志
 
-    S->>P: spawn(template, reason, meta)
-    P->>T: 按模板名查找启动模板
-    T-->>P: AgentTemplate
-    P->>P: 展开 argv / cwd / env，分配实例名
-    P->>P: 装配独立 stdio 与进程组，拉起子进程
-    P->>P: 写 pid 文件并启动监督线程
-    P->>A: emit(proc.spawn)
-    P-->>S: ProcessInfo(ready)
-    S->>I: 请求接入该受管 worker
-    I->>P: channel(agent_id)
-    P-->>I: AgentChannel(stdin/stdout, generation)
-    I->>C: initialize / session/new（带 MCP shim）
-    C-->>I: SessionHandle(session_id)
-    I-->>S: SessionHandle
-    S->>R: register(AgentDescriptor，含 source / template / pid / started_at / session_id)
-    R-->>S: Ack
-    S->>R: occupy(agent_id, task_id, meta)
-    R-->>S: true / false
-    S->>I: prompt(session, brief, meta, task_id)
-    I->>C: session/prompt(text)
+    S->>A: open_worker(agent_id, profile, workspace, meta)
+    A->>P: start(ProcessStartSpec, meta)
+    P->>P: 校验容量与 agent_id 无存活进程，生成 process_token
+    P->>P: 写 pending pid 戳
+    P->>D: launch(RuntimeLaunchRequest)
+    D->>R: 用 SDK 拉起 runtime 并注入 marker env
+    R-->>D: 返回 session_id 与进程标识
+    D-->>P: RuntimeLaunch(session_id, runtime_ref, identity)
+    P->>P: 校验进程标识并写 active pid 戳
+    P->>AUD: emit(worker.process_start)
+    P-->>A: ProcessHandle(session_id, process_token)
+    A-->>S: SessionHandle(session_id, agent_id, runtime, workspace)
 ```
 
-1. 调度核心在 lead 点名启动模板、且确认没有同模板空闲受管实例后，把该模板、原因 `reason`、本次 `RequestMeta` 与可选 `agent_id` 交给 `spawn`；输入是模板对象与调用信息，输出进入模板校验。
-2. `spawn` 用模板名查启动模板索引，确认模板确实由装配层装载且可拉起（`role = worker && spawn = true`），而不是调用方随手构造的对象。
-3. 索引返回命中的 `AgentTemplate`，或 `None`；`None` 时 `spawn` 返回 `invalid_argument`，不进入占位、不拉起；命中模板的 `role` / `spawn` 不满足时已在第 2 步被拒绝。
-4. `spawn` 展开模板：按 5.2 组装 argv、解析 `cwd`、解析模板 `env` 的宿主环境引用；`agent_id` 为空时按 `模板名#n` 分配未占用实例名；输出 `LaunchPlan` 与实例名。
-5. `spawn` 装配本代独立 stdin/stdout/stderr 管道与进程组，拉起子进程；输出 `Popen` 的 pid、pgid 与 stdio；拉起失败则回滚并返回错误。
-6. `spawn` 写入 pid 文件并启动监督线程，输出本代进程的 pid、启动时间与监督句柄；pid 文件写失败按拉起失败回滚。
-7. `spawn` 向审计日志投递 `proc.spawn`（未来 `proc` 层），记模板名、实例名、pid、工作目录、`env_key_names` 键名、打码命令行与原因；投递入队即返回。
-8. `spawn` 把 `ProcessInfo(ready)` 返回给调度核心；此时进程、通道与 pid 文件已就绪，但尚未建立 ACP 会话、尚未登记。
-9. 调度核心请求未来扩展的 ACP 客户端接入这个受管 worker，携带实例名与本次 `RequestMeta`；这一步不创建 ACP 会话，只触发连接。
-10. ACP 客户端向进程管理调用 `channel(agent_id)`，取当前代的通道句柄。
-11. 进程管理在记录为 `ready` 时返回 `AgentChannel`（原始二进制 stdin/stdout、`generation`、`cwd`、`started_at`）；否则返回 `None`，由 ACP 客户端使本次接入失败。
-12. ACP 客户端用事件循环包装原始管道，经子进程自己的 stdio 发送 `initialize` 与 `session/new`（继续携带指向 hub 的 MCP shim）；输出到子进程的协议帧。
-13. 受管子进程完成握手并创建内部 ACP 会话，返回 `SessionHandle(session_id)`；这一步发生在子进程自身，不经过 runtime 宿主多会话入口。
-14. ACP 客户端把 `SessionHandle` 交回调度核心，供登记使用。
-15. 调度核心以第 8 步的进程信息、第 13 步的 `session_id` 与第 3 步的模板能力，构造扩展后的 `AgentDescriptor`（`source = managed_process`、`template`、`pid`、`started_at` 等字段），调用注册表 `register`；输出持久化的 `agents` 行。
-16. 注册表返回 `Ack`；若返回 `conflict` / `invalid_argument`，由调度核心按未来派发补偿处理（必要时调用 `stop` 回收该进程），进程管理不在此处重试登记。
-17. 调度核心在登记成功后调用 `occupy(agent_id, task_id, meta)`，准备把任务占用写进注册表。
-18. 注册表返回 `true` 或 `false`；`false` 表示已被占用或已离线，由调度核心按未来派发规则处理，不在进程管理里判定。
-19. 调度核心调用 ACP 客户端 `prompt(session, brief, meta, task_id)`，把任务交给受管 worker，并进入任务状态迁移与等待（任务状态机与本期一致）。
-20. ACP 客户端经第 11 步的通道向子进程发送 `session/prompt(text)`；子进程开始执行，后续结果仍由 worker 通过 `task.complete` 走本期任务语义。
+1. 调度核心把 `open_worker` 交给 worker 适配器；输入是待启动的 `agent_id`、profile、workspace 与 `RequestMeta`。
+2. 适配器调用进程管理 `start`，传入 `ProcessStartSpec`。
+3. 进程管理检查 `max_processes` 容量、该 `agent_id` 没有存活 / 停止中进程，并生成新的 `process_token`。
+4. 进程管理在 `state/run/agents/<agent_id>.pid` 写入 `pending` 阶段 pid 戳，先占据启动名额。
+5. 进程管理调用 driver 的 `launch(RuntimeLaunchRequest)`，传入 profile、workspace、会话模式与 marker env。
+6. driver 用对应 SDK 拉起 runtime，把 workspace 作为工作目录并注入 marker env。
+7. runtime 返回 SDK 会话号与可校验的进程标识。
+8. driver 返回 `RuntimeLaunch`，携带 `session_id`、私有 `runtime_ref` 与 `ProcessIdentity`。
+9. 进程管理校验进程标识并原子改写为 `active` pid 戳，保存进程记录。
+10. 进程管理向审计日志投递 `worker.process_start`，记录运行时、会话、profile、workspace、进程号与耗时。
+11. 进程管理向适配器返回 `ProcessHandle`。
+12. 适配器把句柄转成 `SessionHandle` 返回调度核心；调度核心随后登记 / 占用 worker。
 
-### 5.13 时序：退出、收尾与重启判定（非本期）
+### 8.2 恢复休眠 worker
 
-过程：未来模式下一次受管进程异常退出后的两端收尾与进程级重启判定；调用方：监督线程（进入进程管理）与 ACP 客户端（观察会话断开）；输入：退出码与进程记录；输出：进程资源回收、审计、可选的下一代进程。以下步骤均为非本期未来设计；进程管理与 ACP 客户端对同一次退出各自收尾，顺序不作强约束。
+过程：调度核心点名休眠 worker，适配器按同一 `session_id` 恢复 runtime；输入是既有会话与绑定信息；输出是同一会话的新 `SessionHandle`。
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as 受管 ACP 子进程
-    participant P as 进程管理.on_exit（监督线程）
-    participant A as 审计日志
-    participant I as ACP 客户端（未来扩展）
-    participant S as 调度核心（未来扩展）
-    participant R as 注册表（字段扩展）
-    participant T as 启动模板索引
+    participant S as 调度核心
+    participant A as worker 适配器
+    participant P as WorkerProcessManager
+    participant D as RuntimeProcessDriver
+    participant R as worker runtime
+    participant AUD as 审计日志
 
-    C-->>P: 进程退出（waitpid 返回 exit_code）
-    P->>P: 归一化 exit_code，置 exited / failed，exit_reported 幂等
-    P->>P: cleanup：关闭管道、删除 pid 文件
-    I->>S: on_session_closed(agent_id, session_id, reason)
-    S->>R: mark_offline(agent_id, reason, meta)
-    R-->>S: Ack
-    S->>S: 若仍持活动任务：置 failed 并写 lead 触发；不自动重建 session、不自动重派
-    P->>A: emit(proc.exit)
-    P->>P: 判定是否重启（stop_requested / shutting_down / abandoned / 次数）
-    alt 需要重启
-        P->>T: 重新展开记录中的启动模板
-        T-->>P: LaunchPlan
-        P->>P: 按退避等待，generation + 1、restarts + 1，拉起新进程组
-        P->>A: emit(proc.restart)
-    else 不重启
-        Note over P: 保持 exited / failed；不恢复 ACP 会话与任务
+    S->>A: resume_worker(agent_id, session_id, profile, workspace, meta)
+    A->>P: resume(ProcessResumeSpec, meta)
+    P->>P: 校验 session_id、容量与无存活进程
+    P->>P: 写 pending pid 戳
+    P->>D: resume(RuntimeLaunchRequest(session_id))
+    D->>R: 用 SDK resume 同一会话
+    R-->>D: 返回同一 session_id 与进程标识
+    D-->>P: RuntimeLaunch(session_id, runtime_ref, identity)
+    P->>P: 写 active pid 戳
+    P->>AUD: emit(worker.process_resume)
+    P-->>A: ProcessHandle
+    A-->>S: SessionHandle(同一 session_id)
+```
+
+1. 调度核心调用 `resume_worker`，传入在册 `agent_id`、原 `session_id`、profile 与绑定 workspace。
+2. 适配器调用进程管理 `resume`。
+3. 进程管理校验 `session_id` 非空、该 `agent_id` 无存活 / 停止中进程、容量与 hub 未关闭状态。
+4. 进程管理写入 `pending` pid 戳并预留启动名额。
+5. 进程管理调用 driver 的 `resume`，请求中带同一 `session_id`、profile、workspace 与 marker env。
+6. driver 用对应 SDK 恢复同一会话，不创建新会话、不换 workspace。
+7. runtime 返回同一 `session_id` 与新的进程标识。
+8. driver 返回 `RuntimeLaunch`，会话号必须与请求一致。
+9. 进程管理写入 `active` pid 戳并记录新进程代。
+10. 进程管理投递 `worker.process_resume` 审计。
+11. 进程管理返回新的 `ProcessHandle`。
+12. 适配器返回 `SessionHandle`；调度核心随后占用 worker 并提交任务，恢复失败路径见 5.3 与 9.1。
+
+### 8.3 轮次空闲到宽限休眠
+
+过程：worker 轮次结束并空闲，调度核心等待宽限期后调用 `stop_worker("hibernate")`，进程结束但会话保留；输入是 SDK 轮次 / 空闲事件与停止请求；输出是 `Ack(ok=true)` 与 `mark_hibernated`。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as worker runtime
+    participant A as worker 适配器
+    participant P as WorkerProcessManager
+    participant D as RuntimeProcessDriver
+    participant S as 调度核心
+    participant G as 注册表
+    participant AUD as 审计日志
+
+    R-->>A: SDK 轮次结束事件
+    A->>P: end_round(agent_id, round_id, at)
+    A->>P: note_sdk_idle(agent_id, idle_at)
+    P->>P: 未完成轮次为零且空闲确认，记录 idle_since
+    P->>A: sink.on_idle(agent_id, idle_at)
+    A->>S: on_worker_idle(agent_id, idle_at)
+    S->>S: 启动宽限计时；无新任务到期后触发回收
+    S->>A: stop_worker(handle, "hibernate", meta)
+    A->>P: stop(handle, "hibernate", meta)
+    P->>D: stop(runtime_ref, "hibernate")
+    D->>R: 结束 runtime 并等待会话落盘
+    R-->>D: 进程退出、会话已持久化
+    D-->>P: ProcessExit(session_persisted=true)
+    P->>P: 删除 pid 戳，记录 stopped
+    P->>AUD: emit(worker.process_stop)
+    P-->>A: Ack(ok=true)
+    A-->>S: Ack
+    S->>G: mark_hibernated(agent_id, meta)
+    G-->>S: Ack
+```
+
+1. runtime 向适配器报告 SDK 轮次结束。
+2. 适配器调用进程管理 `end_round`，移除对应的未完成轮次。
+3. 适配器调用 `note_sdk_idle`，报告 SDK 会话空闲。
+4. 进程管理确认未完成轮次为零且状态为 `RUNNING`，记录 `idle_since`。
+5. 进程管理通过 sink 向适配器发出 `on_idle(agent_id, idle_at)`。
+6. 适配器把 `on_worker_idle(agent_id, idle_at)` 转发给调度核心。
+7. 调度核心启动宽限计时；若期间无新任务、宽限到达且 worker 未被占用，准备回收。
+8. 调度核心调用适配器 `stop_worker(handle, "hibernate", meta)`。
+9. 适配器调用进程管理 `stop`，传入当前句柄与原因。
+10. 进程管理调用 driver 的 `stop(runtime_ref, "hibernate")`。
+11. driver 结束 runtime 进程并等待会话落盘。
+12. runtime 退出并报告会话已持久化。
+13. driver 返回 `ProcessExit(session_persisted=true)`。
+14. 进程管理删除 pid 戳、记录状态 `STOPPED`。
+15. 进程管理投递 `worker.process_stop` 审计。
+16. 进程管理向适配器返回 `Ack(ok=true)`。
+17. 适配器把 `Ack` 返回调度核心。
+18. 调度核心调用注册表 `mark_hibernated(agent_id, meta)` 标记休眠。
+19. 注册表返回 `Ack`；进程管理不参与这次注册表写入。
+
+### 8.4 进程意外退出与丢失上报
+
+过程：runtime 进程异常消失或 SDK 报告会话丢失；输入是退出原因与是否可恢复；输出是 `on_worker_lost`；调度核心据此收敛 worker 与任务。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as worker runtime
+    participant A as worker 适配器
+    participant P as WorkerProcessManager
+    participant S as 调度核心
+
+    R-->>A: SDK 报告进程退出或会话丢失
+    A->>P: note_process_exit(agent_id, reason, recoverable, at)
+    P->>P: 清理进程记录、删除 pid 戳
+    P->>A: sink.on_lost(agent_id, reason, recoverable)
+    A->>S: on_worker_lost(agent_id, reason, recoverable)
+    S->>S: 活动任务置 failed 并写触发；可恢复置 idle+hibernated，否则 offline
+```
+
+1. runtime 向适配器报告进程退出或会话丢失。
+2. 适配器调用进程管理 `note_process_exit`，传入原因、可恢复性与时间。
+3. 进程管理清理进程记录、删除 pid 戳，并保留 `recoverable` 结论。
+4. 进程管理通过 sink 发出 `on_lost(agent_id, reason, recoverable)`。
+5. 适配器把它转发为调度核心 `on_worker_lost(agent_id, reason, recoverable)`。
+6. 调度核心按状态机处理：有活动任务则置 `failed` 并写 lead 触发；`recoverable=true` 时 worker 置 `idle` + `hibernated`，否则置 `offline`。
+
+### 8.5 启动时孤儿清理
+
+过程：hub 启动时装配层在开放 worker 启动前调用孤儿清理；输入是本状态目录的 pid 戳；输出是 `SweepReport` 与清理后的进程组。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant ASM as 装配层
+    participant P as WorkerProcessManager
+    participant FS as 文件系统与 /proc
+    participant OLD as 上一代 worker 进程
+    participant AUD as 审计日志
+
+    ASM->>P: sweep_orphans()
+    P->>FS: 读取 state/run/agents/*.pid
+    FS-->>P: PidStamp 列表
+    P->>P: 校验 boot_id、marker token、pid/pgid、start_ticks、argv_hash
+    alt 全部匹配
+        P->>OLD: 对进程组发 SIGTERM，等待 sweep_grace_s 后 SIGKILL
+        OLD-->>P: 进程退出
+        P->>FS: 删除 pid 戳
+    else 任一不匹配或解析失败
+        P->>FS: 只删除陈旧 pid 戳，不发信号
     end
+    P->>AUD: emit(hub.process_sweep)
+    P-->>ASM: SweepReport
 ```
 
-1. 受管子进程退出，监督线程的 `waitpid` 返回原始退出状态；输入是进程走完的退出码与信号，输出进入归一化与幂等校验。
-2. 进程管理把退出码归一化为 `exit_code`（正常返回码或 `128 + signal`），在锁内读 `ProcessRecord` 并校验 `exit_reported`；置 `exited`（有 `stop_requested` 或关闭中）或 `failed`（其他异常退出），重复通知在这里被挡掉。
-3. 进程管理执行 `cleanup`：关闭当前代 stdin/stdout/stderr 管道，删除 `state/run/agents/<agent_id>.pid`，释放进程组句柄；输出本代资源已回收；此路径不写注册表、不改任务。
-4. 同一子进程退出使 ACP 客户端读到 stdio EOF，ACP 客户端按本期 golden 回调调度核心 `on_session_closed(agent_id, session_id, reason)`；输入是它持有的会话号与断开原因，输出是会话关闭通知。
-5. 调度核心收到会话关闭，按本期语义调用注册表 `mark_offline(agent_id, reason, meta)`；若未来接入了 `pid` / `started_at` 扩展列，此调用一并清空它们。
-6. 注册表返回 `Ack`；失败只记日志，不改变已经发生的进程回收。
-7. 调度核心按本期 golden 处理任务与占用：若该 worker 仍持活动任务，将任务置 `failed` 并写 lead 触发；不自动重建 session、不自动重派，改派由 lead 决定。
-8. 进程管理向审计日志投递 `proc.exit`（未来 `proc` 层），记 `agent_id`、归一化退出码、信号、`stop_requested`、`generation` 与是否重启；输入是第 2 步的记录。
-9. 进程管理判定是否重启：检查 `stop_requested`、`shutting_down`、`abandoned` 与 `restarts < max_restarts`；任一不满足即进入「不重启」，否则进入「需要重启」。
-10. 需要重启时，进程管理用记录里的模板名重新从当前模板索引展开，输入是启动模板，输出进入重新校验；模板缺失、字段非法或凭据缺失时记录置 `failed`，不再重试。
-11. 模板索引返回新的 `LaunchPlan`，含当期宿主环境的凭据值（仅内存）与重新解析的 argv、`cwd`、`env_key_names`。
-12. 进程管理按退避秒数等待，`generation + 1`、`restarts + 1`，以新进程组、新 stdio、新 pid 文件拉起新一代并启动监督线程；输出新的 `pid` / `started_at` / `AgentChannel`，但不创建 ACP 会话、不登记注册表。
-13. 进程管理向审计日志投递 `proc.restart`（未来 `proc` 层），记 `agent_id`、`generation`、`restarts`、退避秒数与新 pid；新进程此后由未来的调度核心在需要时重新接入并建立新的 worker session（见 9.2），不自动恢复旧会话与任务。
+1. 装配层在开放 worker 适配器与调度核心之前调用 `sweep_orphans()`。
+2. 进程管理读取 `state/run/agents/*.pid`。
+3. 文件系统返回可解析的 `PidStamp` 列表。
+4. 进程管理逐项校验 `boot_id`、marker token、pid / pgid、`start_ticks` 与 `argv_hash`。
+5. 全部匹配时，进程管理对记录的进程组发 `SIGTERM`，等待 `sweep_grace_s` 后对未退出进程发 `SIGKILL`。
+6. 上一代进程退出。
+7. 进程管理删除对应的 pid 戳。
+8. 任一校验不匹配或解析失败时，只删除陈旧 pid 戳，不发信号、不杀进程。
+9. 进程管理投递 `hub.process_sweep` 审计，记录扫描数、回收数与跳过数。
+10. 进程管理向装配层返回 `SweepReport`；随后才允许接受新的 `start` / `resume`。
 
-图中第 4–7 步（ACP 客户端与调度核心的会话/任务收尾）与第 8–13 步（进程管理的进程收尾与重启）是同一退出触发的两条独立收尾线；进程管理不直接调用注册表、任务账本或调度核心，避免与 ACP 客户端回调重复处理同一次退出。
+## 9. 处理流程
 
-## 6. 依赖与调用方向（非本期）
+### 9.1 启动与恢复流程
 
-| 调用方 / 被调方 | 调用 | 方向 | 说明 |
+```mermaid
+flowchart TD
+    S0["收到 start / resume"] --> C0{"同一 agent_id 有存活或停止中进程"}
+    C0 -->|"是"| R0["返回 conflict"]
+    C0 -->|"否"| C1{"max_processes 容量未满"}
+    C1 -->|"否"| R1["返回 unavailable；调度核心按派发策略退避或失败"]
+    C1 -->|"是"| C2{"参数有效；resume 时 session_id 非空且与会话绑定一致"}
+    C2 -->|"否"| R2["返回 invalid_argument"]
+    C2 -->|"是"| A0["预留名额，生成 process_token，写 pending pid 戳"]
+    A0 --> D0["调用 driver launch / resume（按 timeout 等待）"]
+    D0 --> C3{"driver 成功且进程标识有效"}
+    C3 -->|"否"| R3["回收半成品、删除 pid 戳与占位，返回 unavailable"]
+    C3 -->|"是"| A1["写 active pid 戳、状态 RUNNING、返回 ProcessHandle 并写审计"]
+```
+
+- 启动 / 恢复失败时，进程管理不留下 live 进程记录，也不向调度核心发送 `on_lost`；调度核心按 `open_worker` / `resume_worker` 的失败路径处理。
+- `resume` 失败不自动改用新会话；`start` 失败不自动换 profile / workspace。两者都由调度核心决定重试、等待或通知 lead。
+
+### 9.2 空闲、停止与意外退出流程
+
+```mermaid
+flowchart TD
+    E0["适配器送入事件"] --> K{"事件类型"}
+    K -->|"begin_round"| B0["登记轮次，清除 idle_since 与 sdk_idle"]
+    K -->|"end_round / abort_round"| E1["移除轮次并重算空闲条件"]
+    E1 --> C0{"RUNNING 且无轮次且 sdk_idle"}
+    C0 -->|"是"| I0["记录 idle_since，经 sink 发出 on_idle"]
+    C0 -->|"否"| I1["保持非空闲，不发回调"]
+    I0 --> S0["调度核心结合占用与宽限判断；不在本部件计时"]
+    S0 -->|"无新任务且宽限到达"| T0["stop_worker(handle, hibernate, meta)"]
+    T0 --> T1["stop：置 STOPPING，拒绝新 begin_round，调用 driver.stop"]
+    T1 --> C1{"进程退出且 session_persisted"}
+    C1 -->|"是"| T2["置 STOPPED，删 pid 戳，返回 Ack(ok=true)"]
+    C1 -->|"否"| T3["保留记录与 pid 戳，返回 Ack(false, unavailable)，不伪造 on_lost"]
+    K -->|"note_process_exit"| L0["清理记录与 pid 戳，计算 recoverable"]
+    L0 --> L1["经 sink 发出 on_lost；调度核心置休眠或 offline"]
+    K -->|"note_sdk_idle"| E1
+```
+
+- 轮次结束不等于任务完成；进程管理只知道进程是否空闲，调度核心仍以 `task.complete` 与注册表占用处理任务。
+- `stop` 对取消、超时、权限 / 提问超时与关闭走同一条路径，区别只在 `reason` 与调用方如何推进任务 / 注册表。
+- 停止失败与意外退出分开：停止失败不伪造 `on_lost`；真实进程退出 / 会话丢失才上报 `on_lost`。
+
+### 9.3 hub 启动与关闭配合
+
+- **启动**：装配层先完成审计、任务账本、注册表与启动恢复，再构造进程管理并调用 `sweep_orphans()`；清理完成后 worker 适配器与调度核心才开放。启动恢复把上一运行 `running` / `blocked` 任务置 `failed`，把有 `session_id` 的 worker 置 `idle` + `hibernated`，`queued` 不自动派发；进程管理不读 / 不改任务与注册表。
+- **关闭**：装配层先停 MCP 输入与调度核心，再调用 `shutdown_all()` 停止受管 worker 进程；之后关闭适配器、注册表、任务账本与审计。关闭不写注册表、不自动 resume、不自动重建进程；下一轮启动按 5.7 处理。
+
+## 10. 审计
+
+审计复用 [top_design.md](../top_design.md) 5.23 的 `AuditRecord`，不新增 `layer`，不写新字段；成功改变进程状态后投递，投递失败不回滚已完成的进程状态。失败 / 被拒绝的调用由适配器或调度核心按各自层记录，本部件不重复写成功记录。
+
+| 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| 未来扩展的调度核心 → 进程管理 | `spawn` / `stop` / `status` | 同步调用 | 点名启动模板时拉起受管进程；回收资源时停止；读取进程快照。`spawn` 返回 `ready` 不等于会话已建；调度核心随后通过 ACP 客户端建会话并调注册表登记。 |
-| ACP 客户端（未来扩展）→ 进程管理 | `channel(agent_id)` | 同步只读 | 取当前代 `AgentChannel` 包装受管子进程的 stdin/stdout；只读、不得关闭底层句柄；`close` 只关闭会话，不停止进程。 |
-| hub 关闭流程 → 进程管理 | `shutdown_all()` | 同步 | 回收全部存活进程组；不重启、不写注册表或调度核心。 |
-| ACP 客户端 → 调度核心 | `on_session_closed` | 回调（本期已有） | 受管进程退出导致 ACP 会话断开时，按本期链路把 worker 置 offline、活动任务置 failed、写 lead 触发；进程管理不直接改任务或会话。 |
-| 进程管理 → 审计日志 | `emit(AuditRecord)` | 单向投递 | 只在成功变更后投递 `proc.*`（未来新增层，见 4.5）；失败不回滚进程状态。 |
-| 装配层 → 进程管理 | 启动时传入启动模板与进程配置，注册关闭流程 | 初始化 / 关闭 | 模板来自 hub 配置；运行期热重载见 5.10；权限规则、任务与网络入口仍由 ACP 客户端与调度核心处理。 |
-| 进程管理 → 操作系统 / 文件系统 | `fork` / `exec`、进程组、信号、`/proc`、pid 文件与日志 | 单向 | 依赖 Linux 的进程组与 `/proc`；单机语义，跨机器共享状态目录不成立。 |
-| 进程管理 → 注册表 / 任务账本 / 会话 | 无直接调用 | — | 不写 `agents`，不改 `tasks`，不直接调 `release_agent`、`mark_offline` 或 `session/close`；会话关闭后的语义由 ACP 客户端回调与调度核心完成。 |
+| `worker.process_start` | `AuditRecord.kind` | `layer=worker`；记录 `agent_id`、`runtime`、`profile`、`workspace`、`session_id`、`pid`、`pgid`、`duration_ms`、结果；不含凭据、prompt、marker token | 无 |
+| `worker.process_resume` | `AuditRecord.kind` | `layer=worker`；记录恢复的 `agent_id`、同一 `session_id`、`profile`、`runtime`、`workspace`、新 `pid`、耗时 | 无 |
+| `worker.process_stop` | `AuditRecord.kind` | `layer=worker`；记录 `agent_id`、`session_id`、`reason`、`pid`、`session_persisted`、是否强制、耗时 | 无 |
+| `worker.process_idle` | `AuditRecord.kind` | `layer=worker`；记录 `agent_id`、`session_id`、`idle_at`、`open_rounds`；只在进入空闲时写 | 无 |
+| `worker.process_lost` | `AuditRecord.kind` | `layer=worker`；记录 `agent_id`、`reason`、`recoverable`、`pid`、`exit_code`、会话是否还存在 | 无 |
+| `hub.process_sweep` | `AuditRecord.kind` | `layer=hub`；记录扫描数、回收数、跳过数、删除文件数与耗时；不记录环境变量值 | 无 |
+| `hub.process_shutdown` | `AuditRecord.kind` | `layer=hub`；记录受管进程数、已停止数、未确认数与耗时 | 无 |
 
-进程管理只依赖领域纯类型、错误类型、注入的审计投递、配置与操作系统；它**不** import ACP、MCP、调度核心、任务账本或注册表实现，避免形成环。它不认识任务、会话与协议帧，也不知道 Agent 的推理内容；它只保证进程与字节管道存在且不抢占读取。
+- `actor` 取调用 `meta.actor`（适配器 / 调度核心经适配器传入）；装配层的启动清理与关闭取 `hub`。`target` 为 `agent_id`；`method` 为进程管理的方法名（如 `start`、`resume`、`stop`、`sweep_orphans`、`shutdown_all`）。
+- 只记录进程元数据与状态摘要，不记录 prompt 正文、工具入参、worker 输出、profile 凭据引用值、环境变量值或 `process_token` 原文；错误消息中也不拼接凭据。
+- `worker.process_idle` 只在空闲转换时写，避免每次 SDK 空闲事件重复写审计；`worker.process_lost` 与 `worker.process_stop` 互斥：正常停止写 `stop`，意外退出 / 丢失写 `lost`。
+- 审计日志的哈希链、脱敏与写盘边界沿用公共实现；进程管理不新增查询入口、不轮转审计文件。
 
-ACP 客户端不是 `stop` 的调用方：`session/close` 只回收会话，进程由调度核心在任务处置后或关闭流程回收；进程管理只通过 `channel(agent_id)` 暴露当前代的 `AgentChannel`，原始管道句柄仍归进程管理，由 `cleanup` 在退出后统一关闭。lead session 不在此依赖图中，因为它始终由 runtime 宿主承载。
+## 11. 测试要点
 
-## 7. 审计与失败处理（非本期）
+以下测试使用假 `RuntimeProcessDriver`、假 `ProcessEventSink`、临时目录与可注入的 `/proc` 读取器；不启动真实 DSH / Claude 进程、不向真实进程组发信号。真实 SDK / 子进程测试打集成标记，详见 [spec.md](../spec.md) 的测试约定。
 
-### 7.1 审计（未来扩展）
+- **启动**：正常 `start` 先写 pending 再写 active pid 戳，driver 收到正确 `marker_env` 与 workspace，返回 `ProcessHandle` 并写 `worker.process_start`；容量满返回 `unavailable` 且不调用 driver；同 `agent_id` 已有存活 / 停止中进程返回 `conflict`。
+- **恢复**：`resume` 使用同一 `session_id`、profile、workspace，返回新 `process_token`；恢复失败回滚占位与 pid 戳、不产生新会话、不写注册表；driver 超时返回 `unavailable`。
+- **空闲判定**：`begin_round` 后即使 SDK 空闲也不发 `on_idle`；`end_round` + `note_sdk_idle` 后只发一次；新 `begin_round` 清除空闲；重复 / 迟到 `end_round`、未知 `round_id` 忽略；`abort_round` 不产生轮次回调。
+- **停止**：成功停止（进程退出且 `session_persisted=true`）写 `STOPPED`、删除戳、返回 `Ack(ok=true)`；不再发 `on_idle` / `on_lost`；停止期间 `begin_round` 返回 `false`；过期 `process_token` 返回 `conflict`；无存活进程时幂等成功且无审计。
+- **停止失败**：driver 超时、会话未确认落盘或无法结束进程时返回 `Ack(false, unavailable)`，保留记录与 pid 戳，不伪造 `on_lost`；重试停止 / 下次清理可回收。
+- **意外退出**：`note_process_exit` 清理记录与戳，按传入 `recoverable` 发出一次 `on_lost`；`STOPPING` 期间的退出按停止结果处理，不重复回调。
+- **容量与并发**：`max_processes` 名额在占位时预留、回滚 / 停止 / 丢失时释放；并发 `start` 同一 `agent_id` 只有一个成功；`STOPPED` 不占名额；不驱逐其他 worker。
+- **pid 戳与孤儿清理**：校验 `boot_id`、marker token、pid / pgid、`start_ticks`、`argv_hash` 任一不匹配都只删除戳不发信号；全部匹配才按进程组回收并写 `hub.process_sweep`；解析失败、无 `/proc`、权限不足走跳过；pending 戳按 token 扫描并校验。
+- **关闭**：`shutdown_all` 拒绝新 `start` / `resume`，停止存活记录，不触发 sink 回调、不改注册表 / 任务、保留失败戳；返回 `Ack` 并写 `hub.process_shutdown`。
+- **边界与回归**：进程管理不新增 MCP 工具、任务状态、SQLite 表、错误码或审计层；不直接调用调度核心 / 注册表 / 任务账本 / SDK；不使用 TCP；`worker.process_*` 审计只含脱敏进程元数据。
 
-进程管理只对**成功改变进程状态**的调用写审计；失败的 `spawn` / `stop`、无操作的幂等命中与只读的 `status` 都不写。成功时在状态落定之后投递；投递失败不回滚状态。
+## 12. 覆盖与对应
 
-| 字段 | `proc.spawn` | `proc.exit` | `proc.stop` | `proc.restart` |
-| --- | --- | --- | --- | --- |
-| `layer` | `proc` | `proc` | `proc` | `proc` |
-| `actor` | `meta.actor`（调度核心） | `hub` | `meta.actor`（调度核心 / 关闭流程） | `hub` |
-| `target` | `agent_id` | `agent_id` | `agent_id` | `agent_id` |
-| `task_id` | `None` | `None` | `None` | `None` |
-| `direction` | `internal` | `internal` | `internal` | `internal` |
-| `method` | `spawn` | `on_exit` | `stop` | `on_exit` |
-| `args` | `template`、`cwd`、`env_key_names`（仅键名）、打码命令行、`reason`、`pid` | `exit_code`、`signal`、`stop_requested`、`generation` | `reason`、`forced`、`pid`、`source`（caller / orphan_sweep / shutdown） | `generation`、`restarts`、`backoff_s`、新 `pid` |
-| `result` | `ok` | `ok` | `ok` | `ok` |
-| `duration_ms` | 从占位到返回就绪 | `None` | 从发信号到回收 | 从退避开始到新进程拉起 |
+### 12.1 与 structure.md 的对应
 
-规则：
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| worker 运行时 / worker session | 部件 | 一个活跃 worker 一个 runtime 进程；进程结束保留会话，可恢复 | 全文，1、5.3 |
+| worker 适配器 | 部件 | SDK 调用、prompt、权限 / 提问与事件翻译由 [runtime_adapters.md](runtime_adapters.md) 负责；本部件提供进程生命周期与驱动端口 | 2、7.6 |
+| 调度核心 | 部件 | 宽限计时、占用判断与 `stop_worker` 调用归调度核心；本部件提供 `idle_at` 与停止执行 | 5.2、5.4、7.7 |
+| 注册表 | 部件 | 休眠 / 离线状态的写入归注册表与调度核心；本部件不写 `agents` | 5.3、7.7 |
+| hub 配置 | 部件 | 进程上限和启动 / 恢复 / 停止超时；宽限期由调度核心读取 | 4.1 |
+| worker 休眠与恢复 | 章节 | 空闲判定、宽限回收执行、会话保留与恢复前提 | 5.2–5.4、8.3 |
+| 状态、持久化与失败模式 | 章节 | 进程崩溃、恢复失败、启动失败、权限超时、hub 重启与关闭 | 5.5–5.8、9 |
+| 审计 | 章节 | 复用 `worker` / `hub` 层记录进程生命周期；不新增层 | 10 |
 
-- **失败由调用方写**：模板非法、凭据缺失、同名冲突、拉起失败、停止超时都不在这里写；由调度核心或关闭流程按自己的层记录，避免一次失败出现两条进程记录。
-- **不记值**：`args` 只出现 `env_key_names` 键名，不出现环境变量的值；命令行已打码；stderr 内容不进审计。
-- **退出与停止是两条记录**：`proc.exit` 记生命周期（退出码、信号、是否重启），`proc.stop` 记调用方意图与强制程度；两者共享 `agent_id`，主动停止时 `trace_id` 相同，便于串起来看；自动退出的 `proc.exit` 沿用本代拉起的追踪号。
-- **重启不再重复 `proc.spawn`**：自动重启写 `proc.restart`，不冒充一次调用方发起的 `spawn`；`proc.spawn` 只对应 `spawn` 接口的成功返回。
-- **孤儿清理写 `proc.stop`**：`source = orphan_sweep`，因为它是「停止且回收」这一事实；不额外造 `proc.orphan` 事件名。
-- **`task_id` 恒为 `None`**：进程管理不认识任务；要按任务归因，用同一 `trace_id` 去查调度核心与账本的记录。
-- **`proc` 层是未来扩展**：本期审计层只有 `acp` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub`；恢复本模式前先按 4.5 改 golden，或决定复用 `hub` 层（见 9.2）。
-- **审计不开放新入口**：不新增 MCP 查询、不提供查询命令、不做轮转或保留期；写盘失败的最低要求仍沿用本期「显式暴露、不静默丢失」。
+### 12.2 与 top_design.md 的对应
 
-### 7.2 失败处理
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| 5.4 `WorkerProfile` | 类型 | profile 名与运行时类型由 hub 配置；进程管理不解释 profile 选项 | 4.7、7.2 |
+| 5.29 `RoundOutcome` | 类型 | 轮次结果由适配器转发调度核心；本部件只用 `round_id` 维护轮次 | 5.2、7.4 |
+| 5.30 `PromptTicket` | 类型 | 适配器在提交前用 `round_id` 调用 `begin_round`；提交失败 `abort_round` | 7.4 |
+| 5.31 `SessionHandle` | 类型 | 适配器把 `ProcessHandle` 映射为 `SessionHandle`；进程管理不改变其字段 | 4.8、7.7 |
+| 6.2 调度核心回调 | 接口 | `on_worker_idle` / `on_worker_lost` 由适配器经 sink 转发；本部件不直接调用调度核心 | 2、7.6、7.7 |
+| 6.3 注册表 | 接口 | `mark_hibernated` / `mark_offline` / `release` 由调度核心调用；本部件不写注册表 | 5.3、5.4、9.3 |
+| 6.5 worker 适配器 | 接口 | `open_worker` / `resume_worker` / `prompt` / `stop_worker` 由适配器实现并委托本部件 | 7.7、8.1–8.3 |
+| 6.8 装配与 CLI | 接口 | 装配层注入配置与端口，启动清理、关闭收尾 | 2、5.8、9.3 |
+| 8 错误码 | 类型 | 只使用 `invalid_argument` / `conflict` / `unavailable` / `internal`；不新增错误码 | 5.5 |
+| 12 留给 low design 的问题 | 章节 | 进程上限、回收宽限期、超时、孤儿清理与重启处理在本文件细化 | 4.1、5.6–5.7、13.2 |
 
-| 情况 | 未来行为 |
-| --- | --- |
-| 模板非法 / 不在索引 / `role` 或 `spawn` 不满足 / 配额超限 / `cwd` 不存在 / 凭据缺键 | `spawn` 返回 `invalid_argument`，不占位、不拉起、不写审计 |
-| 同名存活或正在停止，或停止进行中再次 `spawn` | 返回 `conflict`，不复用已有进程 |
-| 存活数达上限 / `fork` 或管道失败 / pid 文件写失败 / hub 正在关闭 | 返回 `unavailable`；已经部分拉起的进程按回滚处理 |
-| 拉起失败或占位后收到停止请求 | 杀进程组、关闭管道、删除 pid 文件、删除占位记录；回滚退出不写审计、不上报、不重启 |
-| `stop` 的 `agent_id` 没有记录 | 返回 `not_found` |
-| `SIGKILL` 后仍未回收 | `stop` 返回 `unavailable`；记录保留，等下次 `stop` 或启动时的孤儿清理 |
-| 重复的退出通知 | `exit_reported` 已置位或记录已终结时直接返回，不重复清理、不重复重启、不重复审计 |
-| ACP `initialize` / `session/new` / `prompt` 失败 | 不是进程管理的返回；由未来调度核心/ACP 客户端按未来派发补偿处理，必要时调用 `stop` 回收半成品进程；仍使用现有错误码，不新增 |
-| 进程退出时仍持活动任务 | ACP 客户端回调 `on_session_closed` → 调度核心按本期语义置 worker offline、任务 failed、写 lead 触发；不自动重建 session、不自动重派；进程级重启不改变这条语义 |
-| 重启时模板重新校验失败 | 记录置 `failed`，不再重试；不留下新进程 |
-| 审计投递失败 | 不回滚已落定的进程状态；显式记录失败，不静默丢失 |
-| 孤儿清理校验不通过 | 只删除陈旧 pid 文件，不杀进程；宁可留下手工处理现场，也不误杀 |
+### 12.3 接口覆盖
 
-### 7.3 关闭与回滚
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `start` | 接口 | 规格与参数、成功 / 失败、时序 | 7.2、8.1、9.1 |
+| `resume` | 接口 | 规格、恢复前提、失败回滚、时序 | 5.3、7.2、8.2、9.1 |
+| `stop` | 接口 | 停止原因、成功 / 失败、休眠回收、时序 | 5.4–5.5、7.3、8.3 |
+| `begin_round` / `end_round` / `abort_round` / `note_sdk_idle` | 钩子 | 空闲判定与边界 | 5.2、7.4、9.2 |
+| `note_process_exit` | 钩子 | 意外退出、可恢复性、时序 | 5.5、7.4、8.4 |
+| `sweep_orphans` | 接口 | pid 戳校验、孤儿回收、时序 | 5.7、7.5、8.5 |
+| `shutdown_all` | 接口 | hub 关闭、失败保留、流程 | 5.8、7.5、9.3 |
+| `RuntimeProcessDriver` / `ProcessEventSink` | 端口 | SDK 启动 / 恢复 / 停止与回调转发 | 7.6 |
 
-- **关闭顺序**：见 5.7 的关闭顺序；关闭期间不重启、不写注册表、不调调度核心；注册表与调度核心随后由装配层关闭，启动复位会把旧行置 offline。
-- **回滚**：`spawn` 在任何失败出口都保证「要么没有进程，要么进程组已被回收」；不存在「登记失败但进程还在跑」的中间态。回滚不写审计、不上报、不重启。
-- **与本期失败模式的关系**：受管进程退出属于未来模式下的 worker 会话丢失/关闭，仍按本期「worker session 丢失或关闭：活动任务置 `failed`，写 lead 触发，不自动重建 session」处理；进程级重启只是进程资源的恢复，不改变这个任务语义。
-- **不做的事**：进程管理不管理 runtime 宿主的进程、不托管 lead session、不连接端口、不解析 ACP、不清理注册表或账本、不做业务重试。
+### 12.4 与上游文档的差异
 
-## 8. 测试与验收要点（非本期）
+- 旧版本 `docs/design/process_manager.md` 把进程管理写成非本期的「独立 ACP 子进程 worker」提案，并声明 hub 不启动、不管理 runtime 进程；该口径已过时。当前 golden 规定 hub 用 DSH / Claude 原生 SDK 启动、恢复与结束 worker runtime，每个活跃 worker 一个进程，进程管理在本期范围内。
+- 旧稿中的 ACP stdio 通道、`AgentTemplate` 启动模板、`模板名#n` 实例命名、进程级自动重启、stderr 日志轮转、`proc` 审计层与 `source` / `template` 等扩展列不属于当前架构，已删除。worker profile 由 hub 配置定义，workspace 由 `task.assign` 传入，本部件不保存启动模板或 profile 配置。
+- 当前契约新增 / 明确了：轮次空闲判定与 `idle_at`、宽限回收的执行边界、会话落盘确认与同一 `session_id` 恢复前提、恢复失败由调度核心置 `offline` / `failed` 并写 lead 触发、取消 / 超时 / 权限或提问超时 / 运行时崩溃保留可恢复会话、hub 重启不自动 resume、全局进程上限、pid 戳与孤儿清理、关闭不写注册表。
+- 本文件只改进程管理组件设计；SDK 调用与事件翻译以 [runtime_adapters.md](runtime_adapters.md) 为准，调度核心的宽限计时与占用判定以 [scheduler.md](scheduler.md) 为准，注册表的休眠与启动复位以 [registry.md](registry.md) 为准。
 
-未来启用本模式时，测试至少覆盖下列层次；当前本期没有任何一项依赖这些测试。
+## 13. 未决问题
 
-| 层次 | 用例 |
-| --- | --- |
-| 模板展开 | `command` 不在 PATH、`cwd` 不存在、`env` 引用缺键分别返回 `invalid_argument` 并点名；`args` 含 `\0` / 换行被拒；正常模板得到 `(command, *args)` 与实际绝对路径 |
-| 凭据 | 宿主环境有值时子进程能读到；值不出现在配置、`ProcessInfo.command`、日志、pid 文件与审计；缺键时进程未被拉起 |
-| 角色与可拉起性 | `role = lead`、`spawn = false` 或不满足 `role = worker && spawn = true` 的模板 `spawn` 返回 `invalid_argument` 且不建占位；正常模板登记时 `AgentDescriptor.role = worker`、能力与模板一致 |
-| 实例与并发 | 两个线程同时 `spawn` 同一模板，一个成功、一个 `conflict`，只拉起一个进程；`stop` 与 `spawn` 并发时 `spawn` 被拒；实例名为 `模板名#n` 且模板名不允许含 `#` |
-| 进程组 | 子进程拉起的孙进程随组回收；`SIGTERM` 被忽略时升级 `SIGKILL`；只杀自己的 `pgid`，不影响同机其它进程 |
-| stdio 与通道 | stdout 字节原样到达 ACP 客户端；stderr 只进日志不混入 stdout；进程管理不消费 stdout；`spawn` 返回后 `channel(agent_id)` 对 `ready` 返回通道，`starting` / `exited` / 不存在返回 `None`；调用方不关闭原始 fd |
-| 日志 | 单代超过阈值时轮转、保留份数正确；重启开启新一代日志；旧文件按策略删除；日志不写入审计与任务正文 |
-| 退出码与幂等 | 正常返回码、`SIGTERM`（143）、`SIGKILL`（137）归一化正确；同一 pid 的 `on_exit` 重复送达只处理一次；记录不存在时只清理 |
-| 停止 | 宽限内退出 `forced = false`；超时后 `SIGKILL` 且 `forced = true`；重复 `stop` 不重复发信号；终态上 `stop` 返回成功且不写审计 |
-| 重启 | 非 `stop` 异常退出按退避重启；次数耗尽后置 `failed`；主动停止、关闭与回滚不重启；重启不恢复 ACP 会话、不登记、不重派任务 |
-| 与本期语义衔接 | 受管进程退出时 ACP 客户端调用 `on_session_closed`；调度核心把 worker 置 offline、活动任务置 failed、写 lead 触发，不自动重建 session |
-| 回滚 | 拉起或写 pid 文件失败时进程组、管道、pid 文件、占位记录全部清理；没有残留进程与文件 |
-| 孤儿清理 | 伪造 pid 文件：`boot_id` 不符、pid 不存在、`pgid` 不符、启动时间不符、argv 摘要不符都不杀；全部匹配时整组回收并写 `proc.stop` |
-| 关闭 | `shutdown_all` 并发回收全部进程组；关闭期间 `spawn` 返回 `unavailable`；不重启、不写注册表或调度核心 |
-| 状态与审计 | `status` 不存在返回 `None`；快照只读；成功 `spawn` / `exit` / `stop` / `restart` 各一条审计；`args` 不含凭据值；失败与幂等命中不写 |
-| 本期契约回归 | 未启用未来模式时，11 个 MCP 工具、SQLite 五张表、`agents` 当前八列、宿主 worker session 路径、权限四档与审计哈希链与本期一致；启用扩展后旧行仍按 `host_session` 读取 |
-| 装配与启用 | 默认宿主模式不受影响；显式启用受管模式后才加载启动模板与进程配置；配置校验失败启动报错；模板热重载（若实现）在飞进程与旧配置行为符合 5.10 |
+### 13.1 已决策
 
-验收口径：
+- **组件定位**：`WorkerProcessManager` 是 hub 进程内共享的低层进程生命周期部件，被两个 worker 适配器使用，不直接调用 SDK；SDK 启动 / 恢复 / 结束通过适配器注入的 `RuntimeProcessDriver` 完成。
+- **一个活跃 worker 一个进程**：同一 `agent_id` 同时最多一个存活 / 停止中进程；启动与恢复都要经过容量检查与在台检查；不自动重启、不自动恢复、不自动重放轮次或任务。
+- **空闲判定**：以未完成轮次为空且 SDK 报告空闲为条件，只通过 sink 发一次 `on_idle`；轮次结束不等于任务完成，调度核心结合占用与宽限期决定是否回收。
+- **宽限在调度核心**：进程管理不自行计时休眠；回收由调度核心在宽限到达且无新任务时调用 `stop_worker("hibernate")`，成功后由调度核心 `mark_hibernated`。
+- **会话保留**：停止、取消、超时、权限 / 提问超时与崩溃都结束进程但保留会话；恢复沿用同一 `session_id`、profile、runtime、workspace；恢复失败不自动新建，由调度核心置 `offline`、任务 `failed` 并写 lead 触发。
+- **停止失败不伪造丢失**：`stop` 超时返回 `unavailable` 并保留记录与 pid 戳；不通过 `on_lost` 伪装成意外退出。
+- **容量**：全局 `max_processes`；超限返回 `unavailable`，不排队、不驱逐已有 worker；上限只按 worker runtime 进程计。
+- **hub 重启**：进程表为空、不自动 resume / 重建；启动时只做孤儿清理；`running` / `blocked` 任务失败、`queued` 不自动派发、有 `session_id` 的 worker 休眠等由装配层 / 调度核心按 golden 执行。
+- **孤儿归属**：pid 戳 + `process_token` marker env + `/proc` 多重校验；只回收确认属于上一代 hub 的进程组；校验不通过只删陈旧戳，不杀进程。
+- **不新增契约**：不新增 MCP 工具、任务状态、SQLite 表、错误码或审计层；审计复用 `worker` / `hub` 层。
 
-- 先完成 [structure.md](../structure.md)、[top_design.md](../top_design.md)、[datatype.md](../datatype.md)、[mcp.md](../mcp.md) 的修订，再同步 [scheduler.md](scheduler.md)、[acp_client.md](acp_client.md)、[assembly.md](assembly.md)、[registry.md](registry.md) 等组件设计；本文与实现不得领先于 golden。
-- 默认仍是宿主 worker session 模式；不启用独立子进程模式时，行为、工具、表结构与本期完全一致。
-- 不新增 MCP 工具、任务状态与错误码；`agents` 扩展列可空或有默认值，旧行按 `host_session` 读取；进程管理不直接写注册表或任务账本。
-- 受管进程退出仍由 ACP 客户端回调调度核心，按本期语义置 offline / failed / lead 触发；不自动恢复会话、不自动重派任务。
-- 凭据值不泄漏到配置、命令行展示、日志、审计或 pid 文件；停止与关闭不留下未回收进程组；pid 文件校验不误杀。
+### 13.2 仍未决
 
-## 9. 未决问题（非本期）
-
-### 9.1 提案内的倾向性选择
-
-以下选择只在未来模式内部倾向成立，尚未进入 golden；恢复时以 golden 修订为准：
-
-- **并存与默认**：独立子进程模式作为可选模式并存，默认仍是宿主 worker session 模式。
-- **进程与会话分层**：进程管理只管进程、stdio、日志、pid 与进程级重启；会话创建与关闭由 ACP 客户端负责，worker 登记/离线与任务语义由调度核心按本期 golden 负责；进程管理不直接调用注册表、任务账本或调度核心。
-- **`spawn` 的 `ready`**：表示进程已拉起、通道可用、pid 文件已写，不表示 ACP 会话已建立或已登记；登记时机仍是「先有 ACP 会话，再登记」。
-- **工具与数据**：不新增 MCP 工具、任务状态或错误码；启动模板仍来自 hub 配置，不新建 SQLite 模板表；`agents` 只扩充 4.2 的列。
-- **只拉起 worker**：只允许 `role = worker && spawn = true` 的模板被拉起；lead session 继续由宿主提供，hub 托管 lead 不在本文。
-- **安全边界**：模板环境用宿主环境引用，凭据值不写进配置；独立进程使用独立进程组与 stdio；物理资源限制、权限与凭据隔离按 9.2 继续收紧。
-
-### 9.2 仍未决
-
-- **与宿主 session 模式的共存方式**：是否允许同一个 hub 同时运行宿主 worker session 与受管子进程；按全局配置还是按模板/任务选择模式；`agent.list` 如何同时呈现宿主 profile 与启动模板；模板名、profile 名、agent 逻辑名重名时的命名空间与优先级。
-- **模板与 worker profile 的关系**：启动模板是否必须映射到 runtime 宿主的 `WorkerProfile`，还是独立定义能力/工具/权限；`agents.profile` 在受管模式下是否可空或保存模板名；`session/new` 在受管进程内的 profile 参数形态；这直接影响 `task.assign` 如何同时支持 profile 名与模板名。
-- **并发与容量上限**：全局 `max_processes` 之外是否需要每模板上限；空闲受管进程是否长期保留并计入上限；达到上限时任务排队与回收策略；高并发下 fork/pipe/日志的背压与失败补偿。
-- **跨重启与状态归属**：`agents.pid` / `started_at` 由谁在自动重启后更新；是否应只放在进程管理快照而不进 `agents`；hub 重启后旧进程组的清理与旧 worker 行的复位如何配合；未来模式是否要求 schema 迁移（运维提案）以及迁移失败时的降级。
-- **自动重启后的再接入**：进程级重启只恢复进程，不恢复 ACP 会话、不登记注册表；新进程何时/如何被重新建立 worker session 并登记；重启是否默认开启；若旧任务已因会话关闭被判失败，重启是否仍应继续；如何避免同一 `agent_id` 出现重复登记或「进程活着但无会话」的长时间空转。
-- **权限与凭据隔离**：受管子进程的权限与工具范围由模板、子进程自身还是宿主 profile 决定；hub 的权限四档是否完整适用于子进程发起的权限与 elicitation；模板可写 `command` / `cwd` / `env` 后，如何限制可信模板、工作目录与宿主环境读取范围；是否需要在未来收紧基础环境键与文件权限。
-- **审计层选择**：新增 `proc` 层还是复用 `hub` 层；事件名、`args` 字段与打码规则的最终形态；何时把 `proc` 层写入 [top_design.md](../top_design.md) 与 [structure.md](../structure.md)。
-- **模板热重载语义**：是否实现；删除仍被存活实例引用的模板时允许已存在实例继续运行还是拒绝删除；重载失败如何暴露；在飞进程重启用旧模板还是新模板；热重载与凭据变更的边界。
-- **孤儿清理与部署范围**：是否只支持单机；跨机器共享状态目录时 pid 文件与 `/proc` 校验如何处理；`shutdown_grace_s` / `kill_wait_s` 与自动重启次数是否需要按部署调整。
-- **工具面扩展形态**：若未来支持按模板点名，`agent.list` 增加可选模板列表字段，`task.assign.worker` 接受第三类目标，是否保持字段兼容；是否允许按模板名直接过滤 `agent.list`；这些都需要先改 [mcp.md](../mcp.md) 与 [top_design.md](../top_design.md)。
+- **SDK 进程身份的可得性**：`deepseek-harness-sdk` 与 `claude-agent-sdk` 是否稳定暴露子进程 pid / pgid / 启动时间、是否允许注入自定义环境变量、是否能设独立进程组或按组结束、如何确认会话落盘；这些决定 driver 端口与 pid 戳校验能做到多强，需按目标 SDK 版本核对，必要时在 [runtime_adapters.md](runtime_adapters.md) 中补充降级路径。
+- **配置默认值与归属**：`max_processes`、`start_timeout_s` / `resume_timeout_s` / `stop_timeout_s`、`sweep_grace_s` 的最终默认值，以及它们与 `WorkerAdapterConfig` 共用配置键的方式；是否需要按 profile / 运行时 / workspace 的分项上限。
+- **profile 变化与历史兼容**：恢复休眠会话时采用当前 profile 配置还是启动时快照；DSH preset / 模型 / Claude SDK 选项或运行时版本变化后的会话兼容与会话存储清理，见 [spec.md](../spec.md) 低层设计问题。
+- **停止失败后的处置**：`stop` 超时后由调度核心重试、直接置 `offline` 还是保留 `blocked` 占用；停止失败且进程实际已退出但会话未确认时，是否按丢失处理并写 lead 触发；需要与 [scheduler.md](scheduler.md) 与 [registry.md](registry.md) 对齐。
+- **blocked 任务与进程丢失**：`blocked` 任务仍占用 worker 时 runtime 停止或丢失，任务是否直接置 `failed`、是否保留占用，以及 `awaiting_decision` / `task_failed` 触发的关系；当前按调度核心 `on_worker_lost` 语义处理，细节待新调度设计确认。
+- **hub 正常关闭时的注册表口径**：关闭时不主动写 `hibernated` / `offline`，仍由下次启动复位；是否应在关闭前把所有存活 worker 标记休眠、是否需要与调度核心协同，留待装配与注册表设计确认。
+- **孤儿清理的平台边界**：Linux `/proc`、`/proc/<pid>/environ` 的读取权限、容器 pid 命名空间、`boot_id` 可得性、多个 hub 实例共享状态目录、跨重启遗留的 pending 戳与信号权限；是否需要在非 Linux 环境禁用孤儿清理或提供手工清理入口。
+- **资源与日志配额**：进程上限之外是否限制每 profile 进程数、单进程内存 / 文件描述符、stderr 日志与进程级资源监控属于 [proposal.md](../proposal.md)；本期不做，具体接口与配置待后续提案。
+- **调度核心宽限计时与 `on_idle` 的交互**：`on_worker_idle` 在 worker 仍占用任务但轮次已空闲时的处理、宽限期从释放还是从空闲起算、停止请求与新 `begin_round` 的竞态顺序，需以新 [scheduler.md](scheduler.md) 定稿为准。
+- **driver / sink 的构造与绑定位置**：由装配层显式注入还是由两个 worker 适配器在构造时绑定共享进程管理，属于装配接线细节；最终以 [assembly.md](assembly.md) 与 [runtime_adapters.md](runtime_adapters.md) 为准，不影响本文的契约与错误映射。

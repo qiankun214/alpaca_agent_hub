@@ -4,52 +4,55 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 
 ## 缩写
 
-| 缩写 | 全称 | 含义 |
+| 缩写 / 术语 | 全称 | 含义 |
 | --- | --- | --- |
-| ACP | Agent Client Protocol | 编辑器指挥 Agent 的 JSON-RPC 协议，hub 当客户端 |
-| MCP | Model Context Protocol | Agent 调工具的协议，hub 当工具服务器 |
-| hub | — | 本项目进程，同时是 ACP 客户端、MCP 服务器与状态持有者 |
-| lead session | — | runtime 宿主中的用户对话会话，唯一用户接口；hub 不托管、不创建它 |
-| worker session | — | runtime 宿主中的执行会话，按宿主预定义的 worker profile 创建或复用 |
-| session | 会话 | 一个 Agent 的 ACP 对话句柄；lead 与 worker 都是同一 runtime 中的 session |
-| turn | 轮次 | 一次 prompt 到返回的全过程 |
-| task | 任务 | 一次交付契约：目标、验收标准、截止时间与六态状态机 |
-| user task | 用户任务 | lead 通过 `user_task.open` 登记的用户原始任务；子任务通过 `user_task_id` 归属它 |
-| lead trigger | lead 触发 | worker 终态或待决策时写入队列、经 ACP `session/prompt` 注入 lead 的状态变化 |
-| worker profile | worker 画像 | runtime 宿主预定义的只读画像（名称、能力、工具、权限）；hub 只读取与传递 |
+| SDK | deepseek-harness-sdk / claude-agent-sdk | 拉起、恢复、结束 worker 运行时 |
+| MCP | Model Context Protocol | Agent 调工具的协议，hub 当服务器 |
+| hub | — | 本项目进程：管 worker 运行时、任务与触发；MCP 服务器与 lead 注入客户端 |
+| lead session | — | 用户已有的 DSH / Claude Code 会话，唯一用户接口；hub 不创建、不托管 |
+| lead 注入插件 | — | lead 运行时侧的 DSH 插件或 Claude Code channel 插件，只写 `LeadInjection` |
+| worker session | — | hub 用 SDK 拉起并登记，绑定 profile 与 workspace，同时只持一个任务 |
+| worker 适配器 | — | hub 内封装 DSH / Claude SDK：进程、prompt、权限与原生提问 |
+| hibernated | — | runtime 进程已结束但会话可恢复（`hibernated=true`） |
+| task | 任务 | 交付契约：目标、验收、截止、workspace 与六态状态机 |
+| user task | 用户任务 | lead 用 `user_task.open` 登记的原始任务；子任务按 `user_task_id` 归属 |
+| lead trigger | lead 触发 | worker 终态或待决策时入 `lead_triggers`，经插件写进 lead |
+| worker profile | worker 画像 | hub 配置的运行时类型、能力、工具、权限与 SDK 映射；不落库 |
 
 ## 架构四句
 
-1. hub 是常驻中枢进程，不启动、不停止、不托管 runtime 进程；它通过 ACP 连接外部 runtime 宿主的**多会话入口**，lead session 由宿主提供，worker session 按宿主 worker profile 请求创建或复用。
-2. 下行 ACP 派活收流（`session/new(profile)`、`session/prompt`、`session/cancel`、`session/close`），上行 MCP 工具（本期 11 个：`agent.list`、`user_task.*`、`task.*`、`ask.*`）；状态变化由 hub 写入 `lead_triggers`，再经 ACP `session/prompt` 注入 lead session。
-3. 派给谁由 lead 定（先 `agent.list` 看在册 worker session 与宿主 worker profile），调度核心只校验「在册、空闲、能力覆盖、一个 worker session 一个任务」并下发，不替 lead 选人。
-4. 任务以 `task.complete` 为完成，不以轮次结束为准；截止或轮次超时、或 session 丢失时任务置 `failed` 并写 lead 触发，权限 / elicitation 超时按拒绝并 `session/cancel` 后置 `blocked`；改派由 lead 决定，worker 之间通信不在本项目范围。
+1. hub 是常驻中枢进程，用 DSH / Claude Code 原生 SDK 启动、恢复与结束 worker 运行时；每个活跃 worker 一个进程，worker profile 由 hub 配置定义；lead session 是用户已有会话，hub 不创建、不托管它。
+2. 派活收流走对应 SDK 的 worker 适配器，工具走 MCP（11 个：`agent.list`、`user_task.*`、`task.*`、`ask.*`）；`task.assign` 必带 `workspace` 并校验允许根目录，worker 会话绑定 workspace、可跨 `user_task` 复用；hub 只开 `mcp.sock`、`lead.sock`，不开 TCP。
+3. 派给谁由 lead 定（`agent.list` 看在册 worker 与 hub 配置的 profile），调度核心只校验在册、空闲（含休眠）、能力覆盖、一个 worker 一个任务、workspace 相同，不替 lead 选人；点名 profile 时复用同 profile、同 workspace 的空闲 / 休眠 worker，没有才拉起；lead 触发经 DSH lead 插件或 Claude Code channel 插件写进 lead session，accepted / 写入即 delivered，无处理确认与 conflict。
+4. 任务以 `task.complete` 为完成，轮次结束不算；完成后等空闲 / 宽限结束进程并置 `hibernated`，会话可恢复；恢复失败 worker `offline`、任务 `failed` 并触发 lead；hub 重启不恢复在途任务（`running` / `blocked` 置 `failed`、`queued` 不自动派发），保留休眠会话与未投递触发；权限 / 原生提问走适配器（DSH `approval/request` + `tool/call`、Claude `can_use_tool`），不做通用 elicitation；改派由 lead 决定，worker 间通信不在本项目范围。
 
 ## 文档地图
 
 | 文档 | 写什么 |
 | --- | --- |
-| [docs/structure.md](docs/structure.md) | 架构视图：部件、通道、一次用户任务链路、权限与审计 |
+| [docs/structure.md](docs/structure.md) | 架构视图：部件、通道、用户任务链路、休眠恢复、权限与审计 |
 | [docs/top_design.md](docs/top_design.md) | 组件间数据类型与接口、设计约束、错误码与配额 |
 | [docs/mcp.md](docs/mcp.md) | MCP 11 个工具的逐项契约 |
 | [docs/datatype.md](docs/datatype.md) | SQLite 表 `user_tasks` / `tasks` / `task_events` / `lead_triggers` / `agents` 与索引 |
 | [docs/spec.md](docs/spec.md) | 系统规格与工程约定 |
-| [docs/proposal.md](docs/proposal.md) | 非本期提案（外部事件、进度、看板、运维、容灾、独立 ACP 子进程 worker 等） |
-| [docs/design/](docs/design/) | 组件级设计 |
+| [docs/proposal.md](docs/proposal.md) | 非本期提案（外部事件、进度、看板、运维 / 容灾、通用 elicitation、图片输入、远程 / 多机、Claude Code channel 权限中继 / 双向回复等） |
+| [docs/design/](docs/design/) | 组件设计（`runtime_adapters.md`、`process_manager.md`、两个 lead 注入插件等） |
 
 ## 目录
 
-当前仓库仍是早期骨架，与 `docs/` 中的目标设计尚未对齐；下表的模块职责按目标设计描述，现有代码中仍有房间/投递等旧模块与未实现入口，README 给出了当前状态。
+当前代码仍是早期骨架，与 `docs/` 目标设计未对齐；下表按目标设计列模块（`runtime/`、`lead/` 未实现，`acp/` 等旧模块待清理），以 `docs/` 为准。
 
 | 路径 | 放什么 |
 | --- | --- |
-| `src/agent_hub/` | Python 包主体：领域模型、配置、异常、日志、命令行入口 |
-| `src/agent_hub/acp/` | ACP 客户端：连接 runtime 宿主多会话入口、派活、收流、权限 |
-| `src/agent_hub/hub/` | 编排核心：注册表、调度、任务状态机、存储 |
+| `src/agent_hub/` | 包主体：领域模型、配置、异常、日志、命令行入口 |
+| `src/agent_hub/runtime/` | 目标设计：worker 适配器（DSH / Claude SDK，启动 / 恢复 / 结束、派活、权限与原生提问） |
+| `src/agent_hub/lead/` | 目标设计：lead 注入适配器与 `lead.sock` 桥接 |
+| `src/agent_hub/hub/` | 编排核心：注册表、调度、任务账本、存储 |
 | `src/agent_hub/mcp_server/` | MCP 服务端与工具目录 |
-| `tests/unit/` | 纯逻辑测试，不碰网络与子进程 |
-| `tests/integration/` | 真实进程测试，打 integration 标记 |
-| `configs/` | 本机配置示例：示例入库，实际配置不入库 |
+| `src/agent_hub/acp/` | 早期 ACP 骨架，待清理 |
+| `tests/unit/` | 纯逻辑测试，不碰网络与真实 SDK / 子进程 |
+| `tests/integration/` | 真实进程 / SDK 测试，打 integration 标记 |
+| `configs/` | 本机配置示例（目标配置待调整）；实际配置不入库 |
 | `scripts/` | 开发脚本（环境引导等） |
 | `docs/` | 规格、架构、接口与组件设计文档 |
 | `.github/workflows/` | CI：lint 与单测 |
@@ -59,7 +62,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 ```bash
 bash scripts/bootstrap_env.sh   # 装 uv + Python 3.12 到 .tools/
 make check                      # lint + 单测
-make run                        # 启动 hub（按目标设计实现后可用）
+make run                        # 启动 hub（按目标设计实现后可用；当前 run 尚未实现）
 ```
 
 依赖只走 uv，禁 conda；密钥只放 `.env`。
