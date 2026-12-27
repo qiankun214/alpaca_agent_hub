@@ -24,7 +24,7 @@ check:           ## 提交前跑一遍：lint + 单测
 	$(MAKE) lint
 	$(MAKE) test
 
-run:             ## 启动 hub（按目标设计实现后可用）
+run:             ## 启动 hub（默认读 configs/hub.toml）
 	$(UV) run alpaca_agent_hub run
 
 clean:           ## 清掉缓存，不动 .venv

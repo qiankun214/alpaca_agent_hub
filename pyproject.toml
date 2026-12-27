@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
   "agent-client-protocol>=1.1,<2",
-  "mcp>=1.32,<2",
+  "mcp>=1.30,<2",
   "pydantic>=2.8,<3",
 ]
 
@@ -45,6 +45,7 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["SLF001"]
@@ -55,6 +56,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra --strict-markers"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
   "integration: 需要真实 Agent 进程或网络的集成测试",
 ]

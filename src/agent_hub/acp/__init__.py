@@ -1,5 +1,5 @@
-"""ACP（智能体客户端协议）接入层。
+"""ACP 客户端与权限层：连接 runtime 宿主多会话入口，处理 worker 与 lead 会话。"""
 
-本包把官方 SDK 的细节挡在内部，对外只暴露 ``WorkerHandle`` 与少量函数，
-以便在测试里替换成假实现。
-"""
+from __future__ import annotations
+
+__all__ = []

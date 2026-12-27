@@ -1,4 +1,5 @@
-"""MCP（模型上下文协议）服务端：向 Agent 暴露房间与任务工具。
+"""MCP 工具面与传输层：11 个工具、Unix socket 服务端与帧协议。"""
 
-包名用 ``mcp_server`` 而不是 ``mcp``，避免与第三方 ``mcp`` 包同名造成阅读歧义。
-"""
+from __future__ import annotations
+
+__all__ = []

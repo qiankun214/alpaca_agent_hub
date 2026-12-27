@@ -39,14 +39,14 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 
 ## 目录
 
-当前仓库仍是早期骨架，与 `docs/` 中的目标设计尚未对齐；下表的模块职责按目标设计描述，现有代码中仍有房间/投递等旧模块与未实现入口，README 给出了当前状态。
+本期功能已实现；下表的模块职责与 `docs/` 中的目标设计一致，README 给出了启动、宿主入口与 shim 用法。旧的房间、群聊与消息投递模块已移除。
 
 | 路径 | 放什么 |
 | --- | --- |
-| `src/agent_hub/` | Python 包主体：领域模型、配置、异常、日志、命令行入口 |
-| `src/agent_hub/acp/` | ACP 客户端：连接 runtime 宿主多会话入口、派活、收流、权限 |
-| `src/agent_hub/hub/` | 编排核心：注册表、调度、任务状态机、存储 |
-| `src/agent_hub/mcp_server/` | MCP 服务端与工具目录 |
+| `src/agent_hub/` | Python 包主体：领域模型、配置、异常、审计、存储、装配与命令行入口 |
+| `src/agent_hub/acp/` | ACP 客户端与权限策略：连接 runtime 宿主多会话入口、派活、收流、权限 |
+| `src/agent_hub/hub/` | 编排核心：任务账本、注册表、调度核心 |
+| `src/agent_hub/mcp_server/` | MCP 工具面、Unix socket 传输与 11 个工具 |
 | `tests/unit/` | 纯逻辑测试，不碰网络与子进程 |
 | `tests/integration/` | 真实进程测试，打 integration 标记 |
 | `configs/` | 本机配置示例：示例入库，实际配置不入库 |
@@ -59,7 +59,7 @@ alpaca_agent_hub：多 Agent 编排中枢。规格与工程约定见 [docs/spec.
 ```bash
 bash scripts/bootstrap_env.sh   # 装 uv + Python 3.12 到 .tools/
 make check                      # lint + 单测
-make run                        # 启动 hub（按目标设计实现后可用）
+make run                        # 启动 hub（默认读 configs/hub.toml）
 ```
 
 依赖只走 uv，禁 conda；密钥只放 `.env`。
