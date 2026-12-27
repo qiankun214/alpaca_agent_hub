@@ -1,680 +1,677 @@
 # design spec：任务账本
 
-> 组件级设计：把 [top_design.md](../top_design.md) 第 6.4 节的任务接口细化到「表怎么建、事务怎么划、一次写入改哪些行、错了返回哪种错误」，并补齐 top design 未列出的同侪消息、外部事件与进度落库接口。
-> 上游依赖：数据类型见 [top_design.md](../top_design.md) 第 3–5 节；部件职责见 [structure.md](../structure.md)；调用方与参数校验见 [design/mcp_tool_surface.md](mcp_tool_surface.md)。
-> 本文只写存储契约与行为边界，不含 SQL 语句与 Python 实现。
+> 组件级设计：把 [top_design.md](../top_design.md) 6.4 的任务账本接口细化到「表怎么建、事务怎么划、一次写入改哪些行、错了返回哪种错误」，并说明它与注册表共享 SQLite 的方式。
+> 上游依据：类型与接口见 [top_design.md](../top_design.md) 的 3 至 6 节；表、字段、索引见 [datatype.md](../datatype.md) 4；部件职责与链路见 [structure.md](../structure.md)；MCP 工具参数见 [mcp.md](../mcp.md)；非本期边界见 [proposal.md](../proposal.md)。
+> 本文只写账本的存储契约与行为边界，不含 SQL 语句与 Python 实现；内部结构均为 hub 进程内实现细节，不跨进程。
 
 ## 1. 职责与边界
 
-任务账本（下称「账本」）是 hub 的状态落点：把 hub 内存在跑的任务、同侪消息、外部事件与执行进度写进一个 SQLite（嵌入式关系数据库）文件，重启后按库恢复，供调度器、MCP 工具面与看板读取。
+任务账本（下称「账本」）是 hub 的持久状态落点：它把每次用户任务、worker 子任务、状态迁移历史与给 lead 的触发队列写进 SQLite（嵌入式关系数据库），当前状态以库为准，不做内存权威缓存。
 
 负责：
 
-- **任务**：建任务、校验并记录状态迁移、落任务结果、按任务号或过滤条件查询；
-- **结果读取**：为调度器与 `task.wait` 提供只读的 `result(task_id)`，取某任务已交的结果摘要与证据；
-- **同侪消息**：把 `peer.send` 的消息放进收件箱，按收件人与游标取未读并标记已读，闭环 `peer.reply`；
-- **外部事件**：把事件入口归一化后的事件编号入库，按类型、任务与游标供 `event.*` 读取；
-- **进度**：把 ACP 客户端归一化的 `session/update` 追加成进度行，供 lead 增量查看；
-- **恢复与维护**：启动时列出未完成任务、按保留期清理旁路数据；灾备由 SQLite 在线备份负责，不做审计重放；
-- **序号**：为所有追加型记录分配一个全局递增的 `seq`，供 `since_seq` 游标续取。
+- **用户任务**：保存 `user_tasks` 的完整原文与 `open` / `done` / `cancelled` 状态；结束时校验没有活动子任务。
+- **worker 子任务**：建任务、校验并记录状态迁移、把结果写入 `tasks` 的 `result_*` 列、按任务号或过滤条件读取。
+- **状态迁移历史**：`task_events` 只追加，每个任务有创建事件与后续迁移事件。
+- **lead 触发队列**：`lead_triggers` 只追加引用、种类与投递时间，不存原文或结果副本。
+- **共享存储**：与注册表共用 `state/hub.db`、同一套打开校验与同一写连接/写锁；任务账本负责 `user_tasks` / `tasks` / `task_events` / `lead_triggers` 四张表，`agents` 由注册表负责（见 [registry.md](registry.md)）。
+- **只读查询**：提供 `user_task`、`task`、`result`、`events`、`page`、`pending_lead_triggers` 等只读接口。
+- **审计投递**：成功写入事务提交后，向审计日志投递 `layer = ledger` 的记录（见 10）。
 
 不负责：
 
-- **不决定状态往哪走**：`transition` 只校验调用方给的 `to` 是否在允许的迁移表里，不根据业务推断下一状态，也不自动完成、自动改派；
-- **不派活、不选人、不占用 Agent**：派给谁由 lead 决定，占用由注册表记录；账本只守「一个 Agent 同时最多一个 `running` 或 `blocked` 任务」这条数据约束；
-- **不唤醒长轮询**：写入提交后只返回新 `seq`，唤醒挂起项是 MCP 工具面的职责（由它的挂起表与 `on_event` 回调完成）；
-- **不写业务审计**：账本只在任务状态迁移成功后投递一条摘要给审计日志；工具调用、权限决策、消息投递的审计由各生产者自己写，避免同一次动作出现两套互相矛盾的记录；
-- **不裁决权限**：不判断谁能调哪个工具、谁能读谁的收件箱；只对少数数据约束做防御性校验（见「身份与权限」）；
-- **不做幂等去重**：`client_request_id` 去重表归 MCP 工具面（内存、默认 24 小时、TTL 可配置）；账本只保证自身写入在重复键上不产生重复行（见 7.3、7.9、7.11）；
-- **不在内存里维护权威状态**：任务状态以库为准，账本不缓存任务对象；重启后只靠库与审计恢复；
-- **不提供网络接口**：账本不是独立服务，只在 hub 进程内被调用。
+- **不决定状态往哪走**：`transition` 只校验调用方给的 `to_state` 是否在允许迁移表里，不根据业务推断下一状态，不自动完成、自动改派或自动重试。
+- **不派发、不占用 Agent**：派给谁、占用与释放由 lead 与调度核心决定，`agents` 由注册表维护；账本只守 C2 的数据库唯一约束。
+- **不组装 lead 通知、不发 ACP（Agent Client Protocol，Agent 客户端协议）**：`LeadNotice` 组装与 `notify_lead` 归调度核心与 ACP 客户端，账本只落 `lead_triggers`。
+- **不做幂等去重**：`meta.client_request_id` 的去重归 MCP 工具面；账本只在 `finish_user_task`、`attach_result`、`mark_lead_trigger_delivered` 上提供自身的自然幂等语义（见 5.9）。
+- **不认证、不授权**：角色与可见性由 MCP 工具面与调度核心处理，账本只做数据约束（见 6）。
+- **不提供网络接口**：账本不是独立服务，只在 hub 进程内被调用；读侧可由外部只读 SQLite 客户端直接打开 `state/hub.db`。
+- **不做重启恢复、保留期清理、备份与 schema 迁移**：这些属于非本期边界（见 1.2）。
 
-关于「只存现在是什么状态」：账本确实保留 `task_events`、`progress_events`、`peer_messages` 与 `external_events` 这些追加行，但它们是**推进当前状态、投递与游标续取所必需的最小数据**，不是审计。账本不做哈希链、不保证不可删改、也不承担完整留痕；完整发生过什么由审计日志负责。保留期清理也只动这些旁路行，不动 `tasks` / `task_events` / `task_results`。
+### 1.1 本期范围
 
-### 1.1 P0 部分：核心闭环
+- 本期共 5 张 SQLite 表：`user_tasks`、`tasks`、`task_events`、`lead_triggers`、`agents`。账本负责前 4 张，`agents` 由注册表负责；二者共用文件与写锁（见 5.1）。
+- 结果并入 `tasks.result_summary` / `tasks.result_refs` / `tasks.result_usage` 三列，没有独立结果表；任务血缘 `tasks.refs` 删除（见 [datatype.md](../datatype.md) 1.1）。
+- 每张追加表（`task_events`、`lead_triggers`）使用本表自增 `seq`，不设全库序号，`Seq` 不跨表比较。
+- 任务账本接口严格为 [top_design.md](../top_design.md) 6.4 的 13 个：`open_user_task`、`finish_user_task`、`user_task`、`create_task`、`transition`、`attach_result`、`task`、`result`、`events`、`page`、`append_lead_trigger`、`pending_lead_triggers`、`mark_lead_trigger_delivered`。
+- 启动只做当前 schema 的建表与打开校验（见 5.1、9.3）；不把上次运行留下的业务状态改写成别的状态，不补投触发。
+- 用户任务的 `request` 保存完整原文，不摘要、不截断（见 5.5、7.1）。
 
-分级口径见 [p0_p1.md](p0_p1.md)：P0 是正常运行时完成「lead 派活 → worker 执行 → 交结果 → lead 汇总」闭环所必需的功能，并包含看板与审计；P1 是只在异常恢复、运维、升级或可选形态下才用到的功能。P0 不得依赖任何 P1 能力。
+### 1.2 非本期与提案边界
 
-| 能力 / 机制 | 对应章节或接口 | P0 说明 |
-| --- | --- | --- |
-| `create_task`：建任务入队 | 7.1、8.1 | 校验 `TaskSpec` 的配额、时间与 `refs` 后写 `tasks` 与首条 `task_events(NULL → queued)`，`state = queued`、`assignee = NULL`、`attempts = 0`；`deadline` 不晚于创建时间返回 `invalid_argument`；不幂等，重复调用会建出两个任务，去重归 MCP 工具面。 |
-| `transition`：状态迁移 | 7.2、8.2、5.7 | 只按 5.7 迁移表校验 `current → to`，不推断业务、不调调度器与 ACP：终态无出边（C1），`running` / `blocked` 的占用由 `ux_tasks_active_assignee` 兜住（C2），进入 `running` 时 `attempts` 加一，`to = done` 一律拒绝；`queued → queued` 只记派发失败原因，不改状态与 `attempts`。 |
-| `attach_result` / `result`：结果落库与读取 | 7.3、7.17、8.3、8.13 | 结果行、`tasks.state = done` 与 `task_events(running → done)` 在同一写事务里写；`meta.actor` 必须等于当前 `assignee`，同一结果哈希重复交结果走幂等返回、不同哈希返回 `conflict`；`result` 只开读事务，不写审计、不改状态、不读事件与进度，不存在或未交结果都返回 `None`。 |
-| `task` / `events` / `page`：任务查询 | 7.4、7.5、7.6、4.6、8.4、8.5 | 只读快照；`events` 每批最多 200 条、按 `seq` 升序，任务不存在返回空元组；`page` 按 `updated_at DESC, task_id DESC` 排序并返回不透明 `next_cursor`，`worker` 过滤对排队任务再匹配 `tasks.worker`，翻页不是快照。 |
-| 进度：`append_progress` / `flush_progress` / `progress` | 7.7、7.8、4.8、4.9、8.6 | 有界缓冲（1000 条或 200 ms）承接 `session/update`，`Ack` 只表示已受理；`flush_progress` 在写事务里批量取号并一次提交，缓冲满时同步刷写形成背压；`progress` 在同一读事务里取增量与 `task_state`，`next_seq` 取本批最大 `seq` 与 `since_seq` 的较大者，空批不前进。 |
-| 同侪消息：`append_message` / `inbox` / `reply` | 7.9、7.10、7.11、4.4、8.7–8.9 | 消息入箱取号并返回 `Seq`，供 MCP 工具面唤醒等待者；`inbox` 取未读与写 `read_at` 同事务，`remaining` 按同一过滤条件算；`reply` 写回复行并回填原消息的 `replied_at` / `reply_seq` / `reply_hash`；`message_id` 与 `(message_id, body)` 按键幂等；终态任务只放行 `hub → lead` 的 `inform` 系统通知。 |
-| 外部事件：`append_event` / `event_page` | 7.12、7.13、8.10、8.11 | 按规范 JSON 算 `payload_hash`，超 16 KiB 只留哈希、原文由事件入口另存；`event_id = evt-{seq}`；`occurred_at` 与 `received_at` 都原样落库；只有不带 `types` / `task_id` / `source` 的 `event.inbox` 推进 `agent_event_cursors`，带过滤查询只按 `since_seq` 返回。 |
-| `unread`：未读计数 | 7.14、4.5、8.12 | 一个读事务里算 `recipient` 的未读行数与全局事件游标之后的条数，没有游标视为 0；只读计数、不搬消息体，由 MCP 工具面在每次返回前填 `unread_peer` / `unread_event`。 |
-| 序号：`next_seq` 与 `seq_counter` | 5.4、5.2 | 所有追加行只在写事务内取号，计数器随事务提交或回滚，回滚不消耗、提交后不复用、清理也不回收；调用方不得自带序号，空批与游标规则保证不漏行。 |
-| 表与索引 | 5.2、5.3 | P0 建齐 8 张表与 P0 查询用到的 10 条索引：`ux_tasks_active_assignee` 守 C2，`ix_tasks_*` 服务分页与未完成过滤，`ix_task_events_task_seq`、`ix_peer_recipient_unread`、`ix_peer_task_seq`、`ix_external_task_seq`、`ix_external_type_seq`、`ix_progress_task_seq` 服务游标与未读读取。 |
-| 事务与锁 | 5.1、5.4、4.2、4.3 | 单写连接由进程内互斥锁串行，一次写接口一个 `BEGIN IMMEDIATE` 事务，失败整体 `ROLLBACK`；只读连接池最多 `read_pool_size` 条，读不阻塞写；WAL + `synchronous=FULL` + `foreign_keys=ON`，`busy_timeout` 到点返回 `unavailable`，写事务里不等待外部事件。 |
-| 时间、序列化、配额与 limit 夹取 | 5.5 | 时间只收 ISO 8601 UTC 毫秒；JSON 用键排序、无多余空格、`ensure_ascii=False` 的规范形式，哈希基于同一形式；配额按 UTF-8 字节在写入前校验，超限返回 `invalid_argument` 不静默截断；`page` / `progress` / `inbox` / `event_page` 的 `limit` 夹到 1..200，`events` 单次最多 200 条。 |
-| 错误映射 | 5.6 | 只用 `invalid_argument` / `not_found` / `conflict` / `denied` / `unavailable` / `internal`，账本没有 `timeout`；`unavailable` 覆盖拿不到写锁、IO 失败、库损坏与 `user_version` 不认。 |
-| 身份与数据约束 | 6 | `attach_result` 的 actor 必须等于 `assignee`，`inbox` 的 `recipient` 与 `reply` 的回复者按 6 校验；不认证、不授权、不监听端口；状态目录 `0700`、库文件 `0600`，值全部参数绑定，日志只记号与行数、不含正文。 |
-| 打开、关闭与库校验 | 5.1、9.2 | 打开时建目录与文件、跑 `quick_check`、读 `user_version`、建表与索引；只接受当前版本，版本不认或库损坏都返回 `unavailable` 拒绝启动，不自动删库重建；关闭前先 `flush_progress()` 再关连接。 |
-| 崩溃恢复与状态权威 | 5.4、5.7、13.1 | 崩溃后由 SQLite 按 WAL 自动回滚未提交事务，打开时不改业务状态、不自动修复；任务状态以库为准、不在内存缓存；P0 不删 `tasks` / `task_events` / `task_results`，与 13.1 的保留策略一致。 |
-| 写流程与游标规则 | 9.1、9.4 | 写接口统一走「校验 → `BEGIN IMMEDIATE` → 校验行与状态 → 取号 → 写表 → `COMMIT`」；游标取本批最大 `seq`、空批不前进；`inbox` 与不带过滤的 `event.inbox` 是 at-most-once，带过滤查询不写游标、可重复读。 |
-| 审计 | 10、8.1–8.3 | 只在 `COMMIT` 成功后投递 `ledger.create` / `ledger.transition` / `ledger.complete` 三类 `layer = hub` 记录；入队即返回，失败不回滚业务、不重试；读接口不写审计，失败也不写。 |
-| 看板旁路读 | 2、5.1 | 看板用 `mode=ro` 只读连接直接读 `tasks` / `task_results` / `task_events` / `progress_events`，不经过账本接口、不参与事务；schema 变更时看板导出要同步改，这是 P0 保留的已知耦合。 |
+以下能力不在本期，边界以 [proposal.md](../proposal.md) 为准，本文不把它们写成账本的当前接口或表：
 
-只实现 P0 时本模块的形态：建任务、状态迁移、交结果与读结果、进度、同侪消息、外部事件、未读与查询全部可用，调度器、MCP 工具面、ACP 客户端、事件入口与看板都能按第 2 节的调用方向工作。不提供 `unfinished`、`maintain`、备份恢复与 schema 迁移：打开只接受当前 `user_version` 的库，不做保留期清理，进度、已读消息与外部事件只增不减。重启后旧任务行原样保留，调度器不重建、不 reconcile，`running` / `blocked` 行上的 `assignee` 仍被 C2 占用，同名 Agent 不再可派，需要 lead 调 `task.cancel`（P0 工具）或运维显式 `transition` 收敛后才能复用。库损坏时只返回 `unavailable`，P0 内没有备份可恢复；关闭前只保证 `flush_progress()` 把已受理的进度落盘，进程崩溃仍会丢最后一批。看板仍可直接只读库，但库结构变化时要同步改看板导出，这是 P0 保留的已知耦合。
+- 外部事件输入、按游标的事件读取与事件来源。
+- 任务进度采集、进度缓冲与按增量查询。
+- worker 之间的通信与消息投递。
+- 专用可视化界面、导出文件与运维查询命令。
+- 备份、恢复、schema 迁移、保留期清理、完整性检查运维、WAL（Write-Ahead Logging，预写日志）检查点。
+- 自动重建会话、重启恢复、触发重投、审计跨重启补写等容灾能力。
+- 由 hub 启动、停止或管理独立 ACP 子进程的 worker 模式（进程管理、启动配置、进程资源配额）。
 
-P0 跨模块依赖：`audit_log.emit(AuditRecord)`——任务状态迁移提交后单向投递，入队即返回、失败不回滚业务（见 10）。除此之外只有状态目录与 SQLite 文件的文件系统依赖，不是模块接口；账本不 import `acp`、`mcp_server`、注册表或调度器（见 2）。其余交互都是别的部件调到账本：调度器、MCP 工具面、ACP 客户端、事件入口与 CLI 的调用方向见 2，账本不反向调用它们。
-
-P0 为 P1 预留的边界：`unfinished()` 的只读签名与「不自动改状态」语义已定，P1 的调度器 reconcile 直接接；`maintain` 的签名、`MaintenanceReport`（见 4.7）与 `LedgerConfig` 的三个保留 / 校验字段（见 4.1）已定义，P1 填实现即可、不改调用方；`user_version` 与打开流程里的「按需迁移」槽位（见 5.1、5.9）已占位，P1 只在版本低于当前时填迁移函数；`state/backup/` 路径、`VACUUM INTO` 约定（见 5.8）与 `flush_progress()` 的公共入口已存在，P1 的备份与迁移前刷写直接复用；错误码 `unavailable` 已覆盖「库损坏 / 版本不认」，P1 不新增码。
-
-### 1.2 P1 部分：非核心功能
-
-| 能力 / 机制 | 对应章节或接口 | 延后理由与 P0 降级 |
-| --- | --- | --- |
-| `unfinished`：重启时列出未完成任务 | 7.15、9.2、2 | 只在调度器重启时用，正常闭环不经过；P0 不提供，重启后旧任务行原样保留、调度器不 reconcile。降级：`running` / `blocked` 行上的占用继续按 C2 生效，同名 Agent 不可再派，只能由 lead 调 `task.cancel` 或运维显式 `transition` 释放；P0 只保证新任务能正常跑完，P1 才保证重启后把残留任务重派、置 `failed` 或置 `cancelled`。 |
-| `maintain`：保留期清理与库检查 | 7.16、9.3、4.1、4.7、13.1 | 只在运维时用，正常闭环不调用；P0 不清理，`progress_events`、已读 `peer_messages`、`external_events` 只增不减，容量靠监控；`progress_retention_days`、`retention_days`、`full_check_on_open` 与 `MaintenanceReport` 在 P0 只占位不生效。`tasks` / `task_events` / `task_results` 本来就不删（见 13.1），P0 与 P1 一致；CLI 的维护入口随之延后，P0 的 CLI 只能查询。 |
-| 保留期专用索引 | 5.3 | `ix_peer_read_at`、`ix_external_occurred`、`ix_progress_at` 只服务清理的删除条件与扫描，P0 的查询用不到；P0 先不建，P1 落地清理时按 5.1 的建索引步骤用 `CREATE INDEX IF NOT EXISTS` 补上，是加法变更，不改 `user_version`。 |
-| 备份 | 5.8、13.1 | 日常运维动作，不在账本接口内；P0 不提供备份入口与目录，库损坏只能停服人工处理。P1 才保证「先 `flush_progress()`、再 `VACUUM INTO`、对备份跑 `quick_check`、最后 `rename`」以及每天一次、保留 30 天的节奏。 |
-| 恢复 | 5.8、12.2、13.1 | 只在库损坏或迁移失败时用；P0 没有备份可恢复，`unavailable` 之后只能人工换库。P1 才保证停 hub、清 `-wal` / `-shm`、替换 `hub.db` 后由 `quick_check` 与 `user_version` 把关；`rebuild_from_audit` 已移除（见 12.2、13.1），P0 与 P1 都不做审计重放。 |
-| schema 迁移 | 5.9、5.1、5.6 | 只在升级时用；P0 只认 `user_version = 1`，低于或高于当前都返回 `unavailable` 拒绝启动，不跑迁移，打开流程里的「按需迁移」分支留空。P1 才保证迁移前 `VACUUM INTO` 备份、每个迁移一个事务、失败 `ROLLBACK` 并拒绝启动、不提供降级。 |
-| 全量完整性校验与 WAL 检查点 | 4.1、9.3 | 只在排障与运维时用；P0 打开时只跑 `quick_check`（它是启动路径的一部分，仍归 P0），不跑 `integrity_check`，也不主动 `wal_checkpoint(TRUNCATE)`，WAL 靠 SQLite 自动检查点。P1 才提供 `full_check_on_open` 与 `maintain` 的 `full_check` 选项，并在清理后做截断式检查点。 |
+因此本期 schema 中不包含外部事件表、进度表、消息表、事件游标表、全局序号表或独立结果表；结果字段已在 `tasks`，事件历史已在 `task_events`，lead 唤醒已在 `lead_triggers`。
 
 ## 2. 依赖与调用方向
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |
 | --- | --- | --- | --- |
-| 任务调度器 | `create_task`、`transition`、`unfinished`、`result` | 同步调用 | 建任务、推进状态、启动时取未完成任务、终态后读结果组通知 |
-| MCP 工具面（`task.*`） | `create_task`、`attach_result`、`task`、`result`、`events`、`page`、`progress` | 同步调用 | 工具面负责身份、参数与幂等，账本只落库 |
-| MCP 工具面（`peer.*`） | `append_message`、`inbox`、`reply`、`unread` | 同步调用 | 消息入箱、取未读、回复与未读计数 |
-| MCP 工具面（`event.*`） | `event_page`、`unread` | 同步调用 | 按游标取事件，未读计数 |
-| 事件入口 | `append_event` | 同步调用 | 归一化后的事件落库并取得 `seq` |
-| ACP 客户端 | `append_progress` | 同步调用 | 把 `session/update` 归一化后放进进度缓冲 |
-| 账本 → 审计日志 | `emit(AuditRecord)` | 单向投递 | 只投任务状态迁移摘要；入队即返回，失败不回滚业务写入 |
-| 看板导出 | 只读 SQLite 连接 | 旁路读取 | 不经过账本接口，不参与事务；连接数与权限见 5.1 |
-| CLI / 运维 | `page`、`maintain` | 同步调用 | 查询、按保留期清理 |
+| MCP 工具面 | `open_user_task` / `finish_user_task` / `user_task` / `create_task` / `attach_result` / `task` / `result` / `events` / `page` | 调用账本 | 把工具调用翻译成账本读写；角色与可见性在工具面已校验 |
+| 调度核心 | `transition` / `task` / `events` / `result` / `user_task` / `append_lead_trigger` / `pending_lead_triggers` / `mark_lead_trigger_delivered` | 调用账本 | 推进状态、取快照、组 `LeadNotice`、投递并标记 lead 触发 |
+| 账本 → 审计日志 | `emit(AuditRecord)` | 单向投递 | 只在成功写入事务提交后投递；入队即返回，失败不回滚业务写入 |
+| 账本 ↔ 注册表 | 共享 `StorageHandle`（同一 `state/hub.db`、同一写连接/写锁） | 共享资源 | 账本不读写 `agents` 业务行；注册表不另开写连接，打开与校验走同一流程 |
+| 只读 SQLite 客户端 | 直接读 `state/hub.db` | 旁路读取 | 不经过账本接口、不参与业务事务；只开只读连接 |
+| 装配层 | 打开共享存储并构造账本 | 启动 / 关闭 | 启动顺序为审计 → 任务账本 → 注册表 → ACP 客户端 → 调度核心 → MCP 工具面，关闭反向 |
 
-账本自身只依赖三样东西：SQLite 文件、状态目录的文件系统、审计日志的投递接口。它**不** import `acp`、`mcp_server`、注册表或调度器，避免形成环；它也不知道 Agent 是否在线、任务该派给谁。
+账本只依赖共享存储（SQLite 文件、单写连接/写锁）、审计日志的 `emit` 与进程内调用方；它不 import ACP 客户端、MCP 工具面、注册表或调度核心，也不反向调用它们。账本与注册表通过共享存储层协作，而不是互相调用：账本初始化时通过共享存储层打开 `state/hub.db`，按 datatype 建齐 5 张表与索引，随后注册表复用同一 `StorageHandle`；该存储层是否拆成独立模块属于实现放置，行为契约不变（见 12.4）。
 
 ## 3. 设计结构
 
-图中的箭头表示数据流，标注的是流过去的数据；返回数据沿原边反向流动，只画一次。分区按账本的接口族划分：任务、进度、同侪消息、外部事件、维护各一个执行区；**公共的写事务、读事务、序号分配、序列化与打开校验不分区**，画在区外；SQLite 表作为持久化资源也画在区外，被各执行区共用。
+图中箭头表示数据流，边上写流过的数据；返回沿原边反向流动，不重复画。分区按账本接口族划分：用户任务、任务写入、任务读取、lead 触发各一个接口区；**公共写事务与单写锁、读事务、序列化、共享打开校验、SQLite 文件与审计日志在区外**，被各区共用。
 
 ```mermaid
 flowchart TB
-    SCH["任务调度器<br/>取队列、下发、超时 cancel"]
-    MCP["MCP 工具面处理器<br/>task.* / peer.* / event.*"]
-    ENT["事件入口<br/>外部事件归一化"]
-    ACP["ACP 客户端<br/>session/update 归一化"]
-    CLI["CLI<br/>维护与只读查询"]
-    AUD["审计日志<br/>状态迁移留痕"]
+    MCP["MCP 工具面<br/>lead / worker 工具调用"]
+    CORE["调度核心<br/>推进状态、投递 lead 触发"]
+    REG["注册表<br/>agents 表"]
+    AUD["审计日志<br/>state/audit/"]
 
-    subgraph Z_TASK["任务执行区"]
-        CT["create_task<br/>建任务并入队"]
-        TR["transition<br/>校验并推进状态机"]
-        AR["attach_result<br/>落结果并置 done"]
-        TK["task<br/>按号取任务"]
-        RES["result<br/>按号取结果"]
-        EV["events<br/>按游标取状态变化"]
-        PG["page<br/>按过滤分页列任务"]
-        UF["unfinished<br/>列未完成任务"]
+    subgraph Z_USER["用户任务接口区"]
+        UOPEN["open_user_task<br/>登记用户任务"]
+        UFIN["finish_user_task<br/>结束用户任务"]
+        UGET["user_task<br/>按号取用户任务"]
     end
-    subgraph Z_PROG["进度执行区"]
-        AP["append_progress<br/>校验并入缓冲"]
-        BUF["progress_buffer<br/>有界队列"]
-        FL["flush_progress<br/>批量提交"]
-        PR["progress<br/>按游标取进度与状态"]
+    subgraph Z_TASKW["任务写接口区"]
+        CREATE["create_task<br/>建任务与首条事件"]
+        TRANS["transition<br/>校验并写状态迁移"]
+        ATTR["attach_result<br/>写结果并置 done"]
     end
-    subgraph Z_PEER["同侪消息执行区"]
-        AM["append_message<br/>消息入收件箱"]
-        IB["inbox<br/>取未读并标已读"]
-        RP["reply<br/>生成回复并闭环"]
+    subgraph Z_TASKR["任务读接口区"]
+        TGET["task<br/>取任务快照"]
+        RES["result<br/>取任务结果"]
+        EVT["events<br/>按 seq 取迁移"]
+        PAGE["page<br/>按过滤分页"]
     end
-    subgraph Z_EVENT["外部事件执行区"]
-        AE["append_event<br/>事件入库并编号"]
-        EP["event_page<br/>按游标取事件"]
-    end
-    subgraph Z_RECOVER["维护区"]
-        MT["maintain<br/>清理过期行"]
+    subgraph Z_TRIG["lead 触发接口区"]
+        APP["append_lead_trigger<br/>写触发"]
+        PEND["pending_lead_triggers<br/>取未投递触发"]
+        MARK["mark_lead_trigger_delivered<br/>填 delivered_at"]
     end
 
-    WTX["write_tx(op)<br/>写事务"]
-    RTX["read_tx(op)<br/>一致性快照读"]
-    SEQ["next_seq(tx)<br/>分配全局序号"]
-    SER["serde<br/>数据类与行互转"]
-    OPEN["open_db() / close()<br/>连接、校验与退出"]
-    UNR["unread<br/>汇总未读计数"]
+    WTX["write_tx<br/>BEGIN IMMEDIATE + 进程写锁"]
+    RTX["read_tx<br/>只读快照"]
+    SER["serde<br/>JSON 规范化与行类型互转"]
+    OPEN["共享打开校验<br/>建表、版本与完整性"]
+    DB["SQLite state/hub.db<br/>user_tasks / tasks / task_events / lead_triggers / agents"]
 
-    DB_TASK["任务表与序号表<br/>tasks / task_events / task_results / seq_counter"]
-    DB_PEER["同侪表<br/>peer_messages"]
-    DB_EVENT["事件表<br/>external_events / agent_event_cursors"]
-    DB_PROG["进度表<br/>progress_events"]
+    MCP -- "request + meta" --> UOPEN
+    MCP -- "user_task_id + outcome + meta" --> UFIN
+    MCP -- "user_task_id" --> UGET
+    MCP -- "user_task_id + TaskSpec + meta" --> CREATE
+    MCP -- "TaskResult + meta + at" --> ATTR
+    MCP -- "task_id" --> TGET
+    MCP -- "task_id" --> RES
+    MCP -- "task_id + since_seq" --> EVT
+    MCP -- "TaskFilter" --> PAGE
 
-    SCH -- "TaskSpec" --> CT
-    SCH -- "TaskId + TaskState" --> TR
-    SCH -- "启动时" --> UF
-    SCH -- "TaskId" --> RES
-    MCP -- "TaskSpec" --> CT
-    MCP -- "TaskResult" --> AR
-    MCP -- "TaskId" --> TK
-    MCP -- "TaskId" --> RES
-    MCP -- "TaskId + since_seq" --> EV
-    MCP -- "TaskFilter" --> PG
-    MCP -- "agent_id" --> UNR
-    MCP -- "PeerMessage" --> AM
-    MCP -- "InboxQuery + actor" --> IB
-    MCP -- "MessageId + body" --> RP
-    MCP -- "EventQuery + actor" --> EP
-    ACP -- "ProgressDraft" --> AP
-    ENT -- "归一化事件字段" --> AE
-    CLI -- "保留期参数" --> MT
-    CLI -- "TaskFilter" --> PG
+    CORE -- "user_task_id" --> UGET
+    CORE -- "task_id + to_state + cause + at + meta + assignee" --> TRANS
+    CORE -- "task_id" --> TGET
+    CORE -- "task_id" --> RES
+    CORE -- "task_id + since_seq" --> EVT
+    CORE -- "user_task_id + task_id + kind + at + meta" --> APP
+    CORE -- "limit" --> PEND
+    CORE -- "seq + at + meta" --> MARK
 
-    CT -- "TaskSpec + refs" --> WTX
-    TR -- "TaskId + to + cause" --> WTX
-    AR -- "TaskResult + actor" --> WTX
-    AP -- "TaskId" --> T
-    T -- "存在" --> AP
-    AP -- "ProgressDraft" --> BUF
-    AP -- "缓冲满/关闭" --> FL
-    FL -- "取批" --> BUF
-    BUF -- "ProgressDraft[]" --> FL
-    FL -- "批量行" --> WTX
-    AM -- "PeerMessage" --> WTX
-    IB -- "InboxQuery" --> WTX
-    RP -- "MessageId + body" --> WTX
-    AE -- "事件字段" --> WTX
-    EP -- "EventQuery" --> WTX
-    MT -- "保留期" --> WTX
-    MT -- "先 flush" --> FL
+    UOPEN -- "user_tasks 行" --> WTX
+    UFIN -- "user_tasks 更新" --> WTX
+    UGET -- "SELECT user_tasks" --> RTX
+    CREATE -- "tasks + task_events 行" --> WTX
+    TRANS -- "tasks 更新 + task_events 行" --> WTX
+    ATTR -- "tasks.result_* + state + task_events 行" --> WTX
+    TGET -- "SELECT tasks" --> RTX
+    RES -- "SELECT result_*" --> RTX
+    EVT -- "SELECT task_events" --> RTX
+    PAGE -- "SELECT tasks + cursor" --> RTX
+    APP -- "lead_triggers 行" --> WTX
+    PEND -- "SELECT lead_triggers + user_tasks" --> RTX
+    MARK -- "更新 delivered_at" --> WTX
 
-    TK -- "TaskId" --> RTX
-    RES -- "TaskId" --> RTX
-    EV -- "TaskId + since_seq" --> RTX
-    PG -- "TaskFilter" --> RTX
-    PR -- "TaskId + since_seq" --> RTX
-    UF -- "无" --> RTX
-    UNR -- "agent_id" --> RTX
+    UOPEN -- "AuditRecord" --> AUD
+    UFIN -- "AuditRecord" --> AUD
+    CREATE -- "AuditRecord" --> AUD
+    TRANS -- "AuditRecord" --> AUD
+    ATTR -- "AuditRecord" --> AUD
+    APP -- "AuditRecord" --> AUD
+    MARK -- "AuditRecord" --> AUD
 
-    WTX -- "SQL 参数" --> SER
-    RTX -- "SQL 参数" --> SER
-    SER -- "任务行" --> DB_TASK
-    SER -- "同侪行" --> DB_PEER
-    SER -- "事件行与游标" --> DB_EVENT
-    SER -- "进度行" --> DB_PROG
-    WTX -- "取号" --> SEQ
-    SEQ -- "序号" --> SER
-    SEQ -- "递增计数器" --> DB_TASK
-    DB_TASK -- "行/快照" --> SER
-    DB_PEER -- "行/计数" --> SER
-    DB_EVENT -- "行/计数" --> SER
-    DB_PROG -- "行" --> SER
-    SER -- "数据类" --> RTX
-    DB_TASK -- "完整性检查" --> OPEN
-    OPEN -- "写连接" --> WTX
-    OPEN -- "读连接" --> RTX
-    OPEN -- "启动" --> FL
-    FL -- "停止/join" --> OPEN
+    WTX -- "SQL 参数与行" --> SER
+    RTX -- "查询参数" --> SER
+    SER -- "绑定参数与规范化 JSON" --> DB
+    DB -- "行、自增 seq" --> SER
+    SER -- "Task / TaskEvent / LeadTrigger 等" --> RTX
 
-    CT -- "create_task 审计" --> AUD
-    TR -- "transition 审计" --> AUD
-    AR -- "complete 审计" --> AUD
+    OPEN -- "共享写连接与写锁" --> WTX
+    OPEN -- "只读连接池" --> RTX
+    OPEN -- "建表与完整性校验" --> DB
+    REG -- "共享写锁（非账本接口）" --> WTX
+    REG -- "agents 行" --> DB
+    REG -- "同一打开校验" --> OPEN
 ```
-
-函数清单：
-
-| 函数 | 作用 | 输入 | 输出 |
-| --- | --- | --- | --- |
-| `create_task` | 校验任务描述并写入 `queued` 任务 | `TaskSpec`、`RequestMeta`、`refs`、`at` | `Task` |
-| `transition` | 校验迁移并推进任务状态 | `TaskId`、`TaskState`、`cause`、`at`、`meta`、`assignee` | `TaskEvent` |
-| `attach_result` | 原子写入结果并把任务置 `done` | `TaskResult`、`meta`、`at` | `TaskEvent` |
-| `task` | 按任务号取当前快照 | `TaskId` | `Task \| None` |
-| `result` | 按任务号取已交结果 | `TaskId` | `TaskResult \| None` |
-| `events` | 按游标取状态变化 | `TaskId`、`since_seq` | `tuple[TaskEvent, ...]` |
-| `page` | 按状态或 worker 分页列任务 | `TaskFilter` | `TaskListPage` |
-| `append_progress` | 校验并放入进度缓冲 | `TaskId`、`kind`、`summary`、`at`、`meta` | `Ack` |
-| `flush_progress` | 把缓冲批量写入 `progress_events` | 进度缓冲 | 提交行数 |
-| `progress` | 按游标取进度与当前状态 | `TaskId`、`since_seq`、`limit` | `TaskProgressPage` |
-| `append_message` | 把同侪消息写入收件箱 | `PeerMessage`、`meta` | `Seq` |
-| `inbox` | 取未读消息并标记已读 | `InboxQuery`、`meta`、`limit` | `InboxPage` |
-| `reply` | 生成回复消息并闭环原请求 | `MessageId`、`body`、`meta`、`at` | `Seq` |
-| `append_event` | 事件编号并入库 | 类型、来源、任务号、载荷、发生时间、收到时间、`meta` | `ExternalEvent` |
-| `event_page` | 按游标与过滤取事件 | `EventQuery`、`meta`、`consume`、`limit` | `EventPage` |
-| `unread` | 汇总某 Agent 的未读数 | `AgentId` | `UnreadCounts` |
-| `unfinished` | 列出未完成任务 | 无 | `tuple[Task, ...]` |
-| `maintain` | 按保留期清理并检查库 | `now`、`meta`、保留期、`full_check` | `MaintenanceReport` |
-
-调用规则（设计约束）：
-
-- 所有写入必须走 `write_tx`，所有读取必须走 `read_tx`；处理器不得直接持有连接或拼 SQL。唯一例外是 `append_progress`：它只把草稿放进缓冲，真正的写入由 `flush_progress` 批量走 `write_tx`。
-- 所有追加行的 `seq` 只能在写事务内由 `next_seq` 分配，禁止调用方自带序号。
-- `append_progress` 返回 `Ack` 只表示「已受理」，不表示「已落盘」；最多 `progress_flush_ms` 或 `progress_batch_size` 条后可见，崩溃会丢最后一批。关闭、维护、备份前先 `flush_progress`。
-- `transition` 只做数据校验与落库，不调用注册表、调度器、ACP 客户端，也不发通知。
-- `inbox` 与 `event_page` 虽以「读」命名，但因为可能要写 `read_at` 或推进游标，统一走写事务；其余读函数不得产生副作用。
-- 任务状态迁移的审计在 `COMMIT` 之后投递；投递失败不回滚已提交的数据，也不改变返回值。
-- 账本只认识 `RequestMeta.trace_id` 与 `actor`，不认识角色；身份校验见「身份与权限」。
 
 ## 4. 运行时的数据结构
 
+本节列账本内部对象；它们只在 hub 进程内存在，不跨进程、不落库。持久化表见 5.2，对外类型字段严格沿用 [top_design.md](../top_design.md) 的 5.x 节（映射见 4.7）。
+
 ### 4.1 LedgerConfig
 
-打开账本时的配置，来自 `configs/agents.toml` 与默认值。
+打开账本时的存储配置，来自 hub 配置的存储段或默认值。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `db_path` | `str` | SQLite 文件路径 | `"state/hub.db"` |
-| `read_pool_size` | `int` | 进程内只读连接上限 | `4` |
-| `busy_timeout_ms` | `int` | 等锁超时 | `5000` |
-| `progress_retention_days` | `int` | 进度行保留天数 | `7` |
-| `progress_batch_size` | `int` | 进度缓冲上限与单批最大行数 | `1000` |
-| `progress_flush_ms` | `int` | 进度缓冲最长等待时间 | `200` |
-| `retention_days` | `int` | 已读消息与外部事件保留天数 | `30` |
-| `full_check_on_open` | `bool` | 打开时是否跑全量 `integrity_check` | `False` |
+| `db_path` | `str` | SQLite 文件路径，与注册表共用 | `"state/hub.db"` |
+| `busy_timeout_ms` | `int` | 拿不到共享写锁时的等待毫秒数 | `5000` |
+| `read_pool_size` | `int` | 只读连接池上限 | `4` |
+| `schema_version` | `int` | 本期认的 `user_version` | `1` |
 
-### 4.2 WriteTx
+### 4.2 StorageHandle
+
+账本与注册表共享的存储句柄；打开流程见 5.1。
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `write_conn` | `object` | 唯一写连接 | 无 |
+| `write_lock` | `object` | 账本与注册表共用的进程内写锁 | 无 |
+| `read_pool` | `list[object]` | 只读连接池 | `[]` |
+| `schema_version` | `int` | 打开的 schema 版本 | `1` |
+| `closed` | `bool` | 是否已关闭 | `False` |
+
+### 4.3 WriteTx
 
 一次写接口调用内的事务句柄，不跨调用复用。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `conn` | `object` | 写连接，`check_same_thread=False` 并由锁串行 | 无 |
+| `conn` | `object` | 写连接 | 无 |
 | `trace_id` | `TraceId` | 本次写入的追踪号，写审计用 | 无 |
-| `started_at` | `Timestamp` | `BEGIN IMMEDIATE` 的时间 | 无 |
+| `opened_at` | `Timestamp` | `BEGIN IMMEDIATE` 的时间 | 无 |
 | `statements` | `int` | 已执行语句数，用于诊断慢事务 | `0` |
 
-### 4.3 ReadTx
+### 4.4 ReadTx
 
 一次读接口调用内的一致性快照句柄。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `conn` | `object` | 只读连接，从连接池借出 | 无 |
+| `conn` | `object` | 从只读连接池借出的连接 | 无 |
 | `snapshot_at` | `Timestamp` | 开始读事务的时间 | 无 |
 | `statements` | `int` | 已执行语句数 | `0` |
 
-### 4.4 StoredMessage
+### 4.5 ListCursor
 
-账本内部的一行同侪消息；对外仍返回 `PeerMessage` 与 `seq`。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `message` | `PeerMessage` | 消息本体 | 无 |
-| `seq` | `Seq` | 全局序号，收件箱游标 | 无 |
-| `read_at` | `Timestamp \| None` | 被取走的时间；`None` 表示未读 | `None` |
-| `replied_at` | `Timestamp \| None` | 被回复的时间；仅 `request` 会填 | `None` |
-| `reply_seq` | `Seq \| None` | 回复消息的序号 | `None` |
-
-### 4.5 UnreadCounts
-
-每次工具返回前由 MCP 工具面填入的未读计数。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `peer` | `int` | 收件箱未读条数 | `0` |
-| `event` | `int` | 事件游标之后的事件条数 | `0` |
-
-### 4.6 ListCursor
-
-`task.list` 的分页游标，对调用方不透明。
+`page` 的分页游标，对调用方不透明；内部编解码由账本实现。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `updated_at` | `Timestamp` | 上一页最后一行的更新时间 | 无 |
 | `task_id` | `TaskId` | 同一时间下的决胜键 | 无 |
 
-### 4.7 MaintenanceReport
+### 4.6 LedgerError
 
-`maintain` 的结果。
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `progress_deleted` | `int` | 删除的进度行数 | `0` |
-| `messages_deleted` | `int` | 删除的已读消息数 | `0` |
-| `events_deleted` | `int` | 删除的外部事件数 | `0` |
-| `integrity_ok` | `bool` | 完整性检查是否通过 | `True` |
-| `checkpointed` | `bool` | 是否完成 WAL 检查点 | `False` |
-
-### 4.8 ProgressDraft
-
-进度缓冲里的一行，尚未分配 `seq`。
+账本抛给进程内调用方的领域异常，携带 `top_design` 的 `ErrorEnvelope`。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `task_id` | `TaskId` | 所属任务 | 无 |
-| `kind` | `str` | `text` / `tool` / `state` | 无 |
-| `summary` | `str` | 一行摘要 | 无 |
-| `at` | `Timestamp` | 发生时间 | 无 |
+| `error` | `ErrorEnvelope` | 错误码、说明与补充信息 | 无 |
+| `interface` | `str` | 抛出错误的账本接口名 | 无 |
 
-### 4.9 ProgressBuffer
+### 4.7 上游类型映射
 
-有界进度缓冲；满或到时间就交给批量刷写。
+本文不重复定义字段，类型形状以 top_design 为准：
 
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `drafts` | `deque[ProgressDraft]` | 待提交的进度草稿 | `deque()` |
-| `capacity` | `int` | 最大条数，满则触发刷写 | `1000` |
-| `flush_ms` | `int` | 最长等待时间 | `200` |
-| `last_flush_at` | `Timestamp \| None` | 上次成功提交时间 | `None` |
-| `last_error` | `str \| None` | 最近一次刷写失败原因 | `None` |
-
-## 5. 存储契约
-
-### 5.1 文件、连接与打开流程
-
-- 默认路径 `state/hub.db`，可由配置覆盖；目录权限 `0700`，库文件与 `-wal`、`-shm` 权限 `0600`，不进仓库（`.gitignore` 已忽略 `*.db*`）。
-- 写连接只有 1 条，所有写事务由进程内互斥锁串行；写连接跨线程复用，但同一时刻只允许一个写事务。只读连接最多 `read_pool_size` 条，按调用借出、用完归还，同一时刻只归一个线程。
-- 看板导出自己开只读连接（`mode=ro`）读同一个文件；CLI 做维护时走账本接口，做查询时也可以走只读连接。它们都不参与账本的连接池，看板不写库。看板为了拿全量快照与时间线直接用只读连接读 `tasks` / `task_results` / `task_events` / `progress_events`，避免为它扩一套分页接口；代价是 schema 变更时看板导出要同步改。
-- 打开顺序：建目录 → 建/开文件 → `quick_check`（`full_check_on_open` 为真时改跑 `integrity_check`）→ 读 `user_version` → 按需迁移（见 5.9）→ 建表/索引 → 开写连接与只读连接。任一步失败都拒绝启动，不自动删库重建。
-- `PRAGMA` 取值：
-
-| 项 | 值 | 作用 |
+| 类型 | 来源 | 账本映射 |
 | --- | --- | --- |
-| `journal_mode` | `WAL`（Write-Ahead Logging，预写日志） | 读写并行；崩溃后由 SQLite 自动恢复 |
-| `synchronous` | `FULL` | 每次提交都落盘；账本是状态权威，不用 `NORMAL` 换性能 |
-| `foreign_keys` | `ON` | 阻止悬空的任务引用 |
-| `busy_timeout` | `5000` | 外部只读进程短暂持锁时等待，超时返回 `unavailable` |
-| `user_version` | `1` | 本文定义的 schema 版本 |
-| `encoding` | `UTF-8` | 文本与 JSON 统一编码 |
+| `UserTask` | top_design 5.8 | `user_tasks` 行；`request` 原样返回，`state` 为 `UserTaskState` |
+| `TaskSpec` | top_design 5.10 | `tasks` 的 `goal` / `acceptance` / `deadline` / `worker` / `capabilities` 列；由 `task()` 组装 |
+| `Task` | top_design 5.11 | `tasks` 行去掉三个 `result_*` 列；含 `user_task_id` 与 `spec` |
+| `TaskResult` | top_design 5.14 | `result()` 在 `done` 时读 `tasks.result_summary` / `result_refs` / `result_usage` 组装；`task_id` 取自任务号 |
+| `TaskEvent` | top_design 5.13 | `task_events` 行 |
+| `TaskFilter` | top_design 5.16 | `page` 的过滤条件 |
+| `TaskListPage` | top_design 5.17 | `page` 的返回 |
+| `LeadTrigger` | top_design 5.24 | `lead_triggers` 行 |
+| `RequestMeta` | top_design 5.3 | 写接口入参；账本只使用 `trace_id` 与 `actor` |
+| `Ack` | top_design 5.2 | `finish_user_task` 与 `mark_lead_trigger_delivered` 的返回 |
 
-### 5.2 表
+## 5. 存储/状态/协议契约
 
-#### tasks
+### 5.1 文件、共享存储与打开校验
 
-任务当前状态，一行一个任务；只保留「现在是什么」，状态变化在 `task_events`。
+- 数据库路径默认 `state/hub.db`（`LedgerConfig.db_path`），与注册表共用。状态目录权限 `0700`，库文件与 `-wal` / `-shm` 文件权限 `0600`；数据库文件不进仓库。
+- 账本与注册表共用共享存储层：只有一条写连接和一把进程内写锁，写操作在锁内串行；读操作走只读连接池（最多 `read_pool_size` 条），用完归还。二者不得各自打开独立写连接。该共享层可由实现拆成独立模块，行为契约见本节与 5.4。
+- 启动顺序由装配层保证：审计 → 任务账本 → 注册表 → ACP 客户端 → 调度核心 → MCP 工具面；关闭反向。任务账本在初始化时通过共享存储层打开数据库、按 datatype 建齐 5 张表与索引并完成校验，随后注册表复用同一 `StorageHandle`。账本不修改 `agents` 业务行。
+- 打开流程：
 
-| 列名 | 类型 | 约束 | 用途 |
+  1. 确保状态目录存在（`0700`），以读写模式打开数据库文件；打开失败拒绝启动。
+  2. 设置 `PRAGMA`：`journal_mode = WAL`、`synchronous = FULL`、`foreign_keys = ON`、`busy_timeout = 配置值`、编码 UTF-8。
+  3. 执行 `PRAGMA quick_check`；不通过拒绝启动，不删库重建。
+  4. 读取 `PRAGMA user_version`：
+     - 版本为 `0` 且库中尚无业务表：在一个写事务里建 5 张表与全部索引，设置 `user_version = 1`。
+     - 版本为 `1`：校验 5 张表与索引存在；缺失或不一致拒绝启动。
+     - 其他版本：拒绝启动并返回 `unavailable`，不做迁移。
+  5. 返回 `StorageHandle`，注册表复用。
+
+- 本期只认当前 schema（`LedgerConfig.schema_version = 1`）。没有 schema 迁移、备份、恢复、完整性修复或自动重建；任何版本不符或库损坏都让 hub 启动失败，由运维按 proposal 的边界处理。
+- 打开时不改业务状态：不把 `running` / `blocked` 任务改成别的状态，不给 `task_events` 追加行，不重发或补投 `lead_triggers`，不调用 `transition` / `attach_result`。上一轮留下的任务与用户任务原样保留；是否继续处理由调用方决定（本期调度核心不做自动恢复）。
+- 关闭时只关闭连接与连接池；没有进度缓冲需要刷写，不修改业务状态。
+
+### 5.2 表定义与约束
+
+本期共 5 张表，账本负责前 4 张：
+
+| 表 | 归属 | 用途 |
+| --- | --- | --- |
+| `user_tasks` | 任务账本 | 每次用户任务的完整原文与状态 |
+| `tasks` | 任务账本 | worker 子任务当前状态、任务描述与结果 |
+| `task_events` | 任务账本 | 子任务状态迁移历史，只追加 |
+| `lead_triggers` | 任务账本 | hub 给 lead session 的状态变化触发队列 |
+| `agents` | 注册表 | 当前 worker session 身份、profile、会话号、能力、忙闲与占用 |
+
+`agents` 的字段与约束按 [datatype.md](../datatype.md) 4.5 与 [registry.md](registry.md)，本文不重复；账本与它只共享文件、打开校验、schema 版本与写锁。字段、类型、可空性、默认值与表级约束严格按 datatype 4.1 至 4.4。
+
+#### 5.2.1 `user_tasks`
+
+用户任务的根记录，一行一个；保存完整原文，供 lead 每次判断时重新对照。由 lead 通过 `user_task.open` 写入，hub 不读取用户与 lead 的对话。
+
+| 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `task_id` | `INTEGER` | 主键、自增 | 任务号，对外即 `TaskId` |
-| `goal` | `TEXT` | 非空 | 任务目标，UTF-8 不超过 8 KiB |
-| `acceptance` | `TEXT` | 非空 | 验收标准，不超过 2 KiB |
-| `deadline` | `TEXT` | 非空 | 截止时间，ISO 8601 UTC 毫秒字符串 |
-| `worker` | `TEXT` | 非空 | lead 点名的在册名或模板名，保留原样供复盘 |
-| `capabilities` | `TEXT` | 非空、默认 `[]` | 能力标签的 JSON 数组 |
-| `state` | `TEXT` | 非空、枚举检查 | 六态之一，见 5.7 |
-| `assignee` | `TEXT` | 可空 | 当前持有者；`queued` 时为 `NULL`，`blocked` 也算持有 |
-| `attempts` | `INTEGER` | 非空、默认 `0`、不小于 0 | 进入 `running` 的次数 |
-| `refs` | `TEXT` | 非空、默认 `[]` | 指回旧任务、提交或文件的 JSON 数组 |
-| `created_at` | `TEXT` | 非空 | 创建时间 |
-| `updated_at` | `TEXT` | 非空 | 最近一次状态变化时间 |
+| `user_task_id` | `UserTaskId`（`INTEGER`） | 主键、自增；用户任务号 | 无 |
+| `request` | `str`（`TEXT`） | 用户任务的完整原文；不摘要、不截断 | 无 |
+| `state` | `UserTaskState`（`TEXT`） | `open` / `done` / `cancelled` | `"open"` |
+| `created_at` | `Timestamp`（`TEXT`） | 创建时间 | 无 |
+| `updated_at` | `Timestamp`（`TEXT`） | 最近一次状态变化时间 | 无 |
 
-表级检查：`state IN ('running', 'blocked')` 时 `assignee` 必须非空；`attempts >= 0`。
+约束：
 
-#### task_events
+- `state` 只允许三态；用户任务结束时由 lead 的 `user_task.finish` 写入终态，hub 不自动完成。
+- 用户任务的每个子任务通过 `tasks.user_task_id` 归属；用户任务结束后不再接受新子任务。
+- 原文完整保存；`user_task.open` 不做摘要或截断。
+- 用户任务登记本身不生成 lead 触发；只有调度核心在 worker 子任务终态或待决策时调用 `append_lead_trigger`，才写入 `lead_triggers`。
 
-任务状态变化，只追加；`task.status` 的「最近状态变化」与恢复时间线来自这里。
+#### 5.2.2 `tasks`
 
-| 列名 | 类型 | 约束 | 用途 |
+worker 子任务，一行一个；保存当前状态、任务描述与结果。结果是一任务一份，所以直接放本表；只有 `done` 时 `result_*` 非空。
+
+| 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `seq` | `INTEGER` | 主键 | 全局序号，增量游标 |
-| `task_id` | `INTEGER` | 非空、外键 `tasks` | 所属任务 |
-| `from_state` | `TEXT` | 可空 | 变化前状态；新建时为 `NULL` |
-| `to_state` | `TEXT` | 非空、枚举检查 | 变化后状态 |
-| `cause` | `TEXT` | 非空 | 一句话原因，不超过 512 B |
-| `at` | `TEXT` | 非空 | 发生时间 |
+| `task_id` | `TaskId`（`INTEGER`） | 主键、自增；任务号 | 无 |
+| `user_task_id` | `UserTaskId`（`INTEGER`） | 非空，外键 `user_tasks(user_task_id)`；所属用户任务 | 无 |
+| `goal` | `str`（`TEXT`） | 任务目标；UTF-8 ≤ 8 KiB | 无 |
+| `acceptance` | `str`（`TEXT`） | 验收标准；UTF-8 ≤ 2 KiB | 无 |
+| `deadline` | `Timestamp`（`TEXT`） | 截止时间；晚于创建时间 | 无 |
+| `worker` | `str`（`TEXT`） | lead 点名的在册 worker session 名或 runtime 宿主 worker profile 名，保留原样 | 无 |
+| `capabilities` | `tuple[Capability, ...]`（`TEXT`，JSON 数组） | 任务要求的能力标签 | `()` |
+| `state` | `TaskState`（`TEXT`） | 六态之一 | 无 |
+| `assignee` | `AgentId \| None`（`TEXT`） | 当前持有者；`running` / `blocked` 时必填 | `None` |
+| `attempts` | `int`（`INTEGER`） | 进入 `running` 的次数；≥ 0 | `0` |
+| `result_summary` | `str \| None`（`TEXT`） | `done` 时的结果摘要；≤ 16 KiB；其余状态为 `None` | `None` |
+| `result_refs` | `tuple[str, ...] \| None`（`TEXT`，JSON 数组） | `done` 时的交付证据；≤ 32 项、每项 256 B | `None` |
+| `result_usage` | `dict[str, int] \| None`（`TEXT`，JSON 对象） | `done` 时的 token 或调用次数等用量 | `None` |
+| `created_at` | `Timestamp`（`TEXT`） | 创建时间 | 无 |
+| `updated_at` | `Timestamp`（`TEXT`） | 最近一次状态或结果变化的时间，也是任务完成时间 | 无 |
 
-#### task_results
+表级约束：
 
-任务结果，一行一个任务；与 `tasks.state='done'` 在同一事务里写入。
+- `state` 只允许六态；`state IN ('running', 'blocked')` 时 `assignee` 必须非空；`attempts >= 0`。
+- `state = 'done'` 时 `result_summary` 必须非空，`result_refs` 必须非 `NULL`（没有证据时写空数组 `[]`）；其余状态三个 `result_*` 必须为 `NULL`。`done` 时 `result_usage` 仍可为 `NULL`。
+- `assignee` 上的部分唯一索引只覆盖 `running` / `blocked`，保证一个 Agent 同时最多持有一个活动任务（C2）。
+- `deadline` 必须晚于创建时间，由账本在写入前校验，不依赖数据库时间函数。
+- `task()` 读取后把 `goal`、`acceptance`、`deadline`、`worker`、`capabilities` 组装成 `TaskSpec`，其余字段（含 `user_task_id`）组装成 `Task`；`result()` 读取三个 `result_*` 列组装成 `TaskResult`。任务血缘字段已不在表里。
 
-| 列名 | 类型 | 约束 | 用途 |
+#### 5.2.3 `task_events`
+
+状态迁移历史，只追加；新建任务也写一条 `from_state = NULL → queued`。
+
+| 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `task_id` | `INTEGER` | 主键、外键 `tasks` | 一任务一结果 |
-| `summary` | `TEXT` | 非空 | 结果摘要，不超过 16 KiB |
-| `refs` | `TEXT` | 非空、默认 `[]` | 证据引用，最多 32 项 |
-| `usage` | `TEXT` | 可空 | token 或调用次数的 JSON 对象 |
-| `result_hash` | `TEXT` | 非空 | 规范化结果的 `sha256:<hex>`，重复交结果时比对 |
-| `at` | `TEXT` | 非空 | 交结果时间 |
+| `seq` | `Seq`（`INTEGER`） | 主键、自增；本表内递增 | 无 |
+| `task_id` | `TaskId`（`INTEGER`） | 非空，外键 `tasks(task_id)`；所属任务 | 无 |
+| `from_state` | `TaskState \| None`（`TEXT`） | 变化前状态；新建时为 `None` | `None` |
+| `to_state` | `TaskState`（`TEXT`） | 变化后状态；CHECK 六态 | 无 |
+| `cause` | `str`（`TEXT`） | 一句话原因；≤ 512 B | 无 |
+| `at` | `Timestamp`（`TEXT`） | 发生时间 | 无 |
 
-#### peer_messages
+`task_events` 的 `seq` 只在本表递增；它和 `lead_triggers` 的 `seq` 不共享序列，也不需要跨表比较。事件行只由 `create_task`、`transition`、`attach_result` 在同一写事务里追加；账本不提供修改或删除事件行的接口。
 
-同侪消息收件箱，一行一条消息；`read_at` 为空表示未读。
+#### 5.2.4 `lead_triggers`
 
-| 列名 | 类型 | 约束 | 用途 |
+hub 给 lead session 的状态变化触发队列，一行一次待注入的唤醒；只记引用、类型和投递状态，不重复存原文或结果。
+
+| 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `seq` | `INTEGER` | 主键 | 全局序号，收件箱游标 |
-| `message_id` | `TEXT` | 非空、唯一 | 消息号，`peer.reply` 用它定位原消息 |
-| `task_id` | `INTEGER` | 非空、外键 `tasks` | 消息所属任务 |
-| `sender` | `TEXT` | 非空 | 发送方 |
-| `recipient` | `TEXT` | 非空 | 接收方，单播 |
-| `kind` | `TEXT` | 非空、枚举检查 | `inform` / `request` / `reply` |
-| `body` | `TEXT` | 非空 | 正文，不超过 4 KiB |
-| `refs` | `TEXT` | 非空、默认 `[]` | 引用的消息号、文件或任务号的 JSON 数组 |
-| `created_at` | `TEXT` | 非空 | 发送时间 |
-| `read_at` | `TEXT` | 可空 | 被收件人取走的时间；`NULL` 未读 |
-| `replied_at` | `TEXT` | 可空 | 被回复的时间；仅 `request` |
-| `reply_seq` | `INTEGER` | 可空 | 回复消息的 `seq` |
-| `reply_hash` | `TEXT` | 可空 | 回复正文的哈希，用于重复 `reply` 的幂等判断 |
+| `seq` | `Seq`（`INTEGER`） | 主键、自增；本表内递增，投递顺序 | 无 |
+| `user_task_id` | `UserTaskId`（`INTEGER`） | 非空，外键 `user_tasks(user_task_id)`；触发所属用户任务 | 无 |
+| `task_id` | `TaskId`（`INTEGER`） | 非空，外键 `tasks(task_id)`；触发所属 worker 子任务 | 无 |
+| `kind` | `str`（`TEXT`） | `task_done` / `task_failed` / `task_cancelled` / `awaiting_decision` | 无 |
+| `at` | `Timestamp`（`TEXT`） | 生成时间 | 无 |
+| `delivered_at` | `Timestamp \| None`（`TEXT`） | hub 已通过 ACP `session/prompt` 向宿主提供的 lead session 注入并取得接受的时间；`None` 表示待投递 | `None` |
 
-#### external_events
+约束：
 
-外部事件，一行一个事件；`payload` 超限时只留哈希。
-
-| 列名 | 类型 | 约束 | 用途 |
-| --- | --- | --- | --- |
-| `seq` | `INTEGER` | 主键 | 全局序号，事件游标 |
-| `event_id` | `TEXT` | 非空、唯一 | 事件号，写作 `evt-{seq}` |
-| `type` | `TEXT` | 非空、枚举检查 | 五类事件之一 |
-| `source` | `TEXT` | 非空 | 来源标识，如 `gitea`、`ci`、`timer`、`fs` |
-| `task_id` | `INTEGER` | 可空、外键 `tasks` | 关联任务；不关联时为 `NULL` |
-| `payload_hash` | `TEXT` | 非空 | 载荷规范化 JSON 的哈希 |
-| `payload` | `TEXT` | 可空 | 载荷 JSON；超过 16 KiB 时为 `NULL` |
-| `occurred_at` | `TEXT` | 非空 | 事件发生时间，由事件入口给 |
-| `received_at` | `TEXT` | 非空 | hub 收到事件的时间，由事件入口给；与 `occurred_at` 分开 |
-
-#### progress_events
-
-执行进度，只追加；按任务与游标增量读取。
-
-| 列名 | 类型 | 约束 | 用途 |
-| --- | --- | --- | --- |
-| `seq` | `INTEGER` | 主键 | 全局序号，进度游标 |
-| `task_id` | `INTEGER` | 非空、外键 `tasks` | 所属任务 |
-| `kind` | `TEXT` | 非空、枚举检查 | `text` / `tool` / `state` |
-| `summary` | `TEXT` | 非空 | 一行摘要，不超过 2 KiB |
-| `at` | `TEXT` | 非空 | 发生时间 |
-
-#### agent_event_cursors
-
-每个 Agent 的全局事件游标，一行一个 Agent；只由不带过滤的 `event.inbox` 推进。
-
-| 列名 | 类型 | 约束 | 用途 |
-| --- | --- | --- | --- |
-| `agent_id` | `TEXT` | 主键 | Agent 名 |
-| `last_seq` | `INTEGER` | 非空、默认 `0` | 已看过的事件序号上界 |
-| `updated_at` | `TEXT` | 非空 | 最近推进时间 |
-
-#### seq_counter
-
-全局序号计数器，只有一行。
-
-| 列名 | 类型 | 约束 | 用途 |
-| --- | --- | --- | --- |
-| `id` | `INTEGER` | 主键、检查 `id = 1` | 保证单行 |
-| `value` | `INTEGER` | 非空 | 已分配的最大序号 |
+- `task_done` / `task_failed` / `task_cancelled` 在 worker 子任务进入终态时由调度核心调用 `append_lead_trigger` 生成；`awaiting_decision` 在出现权限或 elicitation 待决策时由调度核心生成。用户任务登记、更新本身不生成触发。
+- `lead_triggers` 的 `seq` 只在本表递增；账本按 `seq` 升序取待投递行。
+- 用户任务进入 `done` / `cancelled` 后，该用户任务未投递的触发不再投递；账本不删除这些行，由 `pending_lead_triggers` 过滤掉（见 5.8）。
+- 触发只面向 lead session，不用于 worker 间通信。
+- 表上没有 `(task_id, kind)` 唯一约束；C7 的「至多一条」由调度核心的生成逻辑保证，账本只记录每次 `append_lead_trigger` 调用。
 
 ### 5.3 索引
 
-| 索引 | 列 | 用途 |
+索引严格按 [datatype.md](../datatype.md) 4.6：
+
+| 索引 | 列与条件 | 功能 |
 | --- | --- | --- |
-| `ux_tasks_active_assignee` | `tasks(assignee)`，条件 `state IN ('running', 'blocked')` | 强制「一个 Agent 同时最多一个 `running` 或 `blocked` 任务」 |
+| `ux_tasks_active_assignee` | `tasks(assignee)`，条件 `state IN ('running', 'blocked')` | 一个 Agent 同时最多一个活动任务 |
+| `ix_tasks_user_task` | `tasks(user_task_id, updated_at DESC, task_id DESC)` | 按用户任务列出 / 分页子任务 |
 | `ix_tasks_state_updated` | `tasks(state, updated_at DESC, task_id DESC)` | 按状态分页 |
 | `ix_tasks_updated` | `tasks(updated_at DESC, task_id DESC)` | 全量分页与游标 |
-| `ix_tasks_assignee_state` | `tasks(assignee, state)` | worker 过滤、未完成任务 |
+| `ix_tasks_assignee_state` | `tasks(assignee, state)` | worker 过滤与未完成任务 |
 | `ix_task_events_task_seq` | `task_events(task_id, seq)` | 状态变化增量 |
-| `ix_peer_recipient_unread` | `peer_messages(recipient, seq)`，条件 `read_at IS NULL` | 收件箱与未读计数 |
-| `ix_peer_task_seq` | `peer_messages(task_id, seq)` | 任务内消息 |
-| `ix_peer_read_at` | `peer_messages(read_at)`，条件 `read_at IS NOT NULL` | 保留期清理 |
-| `ix_external_task_seq` | `external_events(task_id, seq)`，条件 `task_id IS NOT NULL` | 任务相关事件 |
-| `ix_external_type_seq` | `external_events(type, seq)` | 类型过滤 |
-| `ix_external_occurred` | `external_events(occurred_at)` | 保留期清理 |
-| `ix_progress_task_seq` | `progress_events(task_id, seq)` | 进度增量 |
-| `ix_progress_at` | `progress_events(at)` | 保留期清理 |
+| `ix_lead_triggers_pending` | `lead_triggers(seq)`，条件 `delivered_at IS NULL` | 按顺序取待投递的 lead 触发 |
+| `ux_agents_current_task` | `agents(current_task)`，条件 `current_task IS NOT NULL` | 一个任务至多一个持有者 |
+| `ux_agents_session_id` | `agents(session_id)`，条件 `session_id IS NOT NULL` | runtime session 与 worker 一行一一映射 |
 
-### 5.4 事务与序号
+后两条索引属于 `agents` 表，由共享打开流程创建，语义归注册表文档。账本的 `page` 使用 `ix_tasks_updated` / `ix_tasks_state_updated` / `ix_tasks_user_task` / `ix_tasks_assignee_state`；`events` 使用 `ix_task_events_task_seq`；`pending_lead_triggers` 使用 `ix_lead_triggers_pending`。
 
-- **一次写接口调用 = 一个写事务**。用 `BEGIN IMMEDIATE` 先拿写锁，再读当前行、校验、分配序号、写入、`COMMIT`；任何一步失败都 `ROLLBACK`，不允许只写一半。`append_progress` 是唯一例外：它只入缓冲，由 `flush_progress` 把一批放进一个写事务。
-- **一次读接口调用 = 一个读事务**。多语句读（如 `progress` 同时读进度行与任务状态）在同一个读事务里完成，保证看到同一快照；不同接口调用之间不保证原子，调用方按「可能略旧」处理。
-- **序号只增不复用**。`next_seq` 在写事务内执行「把计数器加一，返回新值」；事务回滚时计数器一起回滚，所以不会留下空洞；提交后该号即被占用，即使对应行后来被保留期清理也不回收。
-- **写事务里不等待外部事件**。账本不做长轮询、不 `sleep`、不调用 ACP；等待是 MCP 工具面挂起表的职责。
-- **提交后再写审计**。任务状态迁移的审计记录在 `COMMIT` 成功之后投递；投递失败只影响审计，不改变已提交的业务数据。
-- **锁与超时**。写连接由互斥锁串行，读连接不阻塞写；外部进程（看板）只读时不会阻塞写。`busy_timeout` 到点仍拿不到锁就返回 `unavailable`，不无限等待。
-- **恢复**。进程崩溃后由 SQLite 依据 WAL 自动回滚未提交事务；账本打开时不做「自动修复业务状态」，`unfinished` 只读，怎么处理由调度器决定。
+### 5.4 事务、连接与写锁
 
-### 5.5 时间、序列化与配额
+- **一次写接口调用 = 一个写事务**。先做不依赖数据库的参数校验，再在共享写锁内 `BEGIN IMMEDIATE`；读当前行、校验状态与关系、写表、`COMMIT`。任何一步失败都 `ROLLBACK`，不允许只写一半。
+- **一次读接口调用 = 一个读事务**。多语句读在同一只读快照里完成；不同接口调用之间不保证原子，调用方按「可能略旧」处理。
+- **写锁**：账本与注册表共用同一把进程内写锁/同一条写连接，写事务严格串行；只读连接不阻塞写。`busy_timeout_ms` 到点仍拿不到锁就返回 `unavailable`，不无限等待。
+- **自增序号**：每个追加表的主键由 SQLite 分配；`task_events.seq` 与 `lead_triggers.seq` 各自只在本表内递增，调用方不得自带序号。事务回滚后不留下行；不保证序号连续，也绝不把两张表的 `seq` 互相比较。
+- **事务内不等待外部动作**：不 `sleep`、不做长轮询、不调用 ACP、不调用调度核心或注册表；等待与唤醒是 MCP 工具面 / 调度核心的职责。
+- **提交后再写审计**：账本审计记录在 `COMMIT` 成功后投递；投递失败不回滚业务数据，也不改变返回值。
+- **崩溃恢复**：进程崩溃后由 SQLite 按 WAL 自动回滚未提交事务；打开时不做业务状态修复（见 5.1）。
+- **只读连接**：读接口从只读连接池借连接，用完归还；外部只读客户端不经过账本的连接池，也不参与账本事务。
 
-- 时间一律用 ISO 8601 UTC 毫秒字符串，形如 `2026-12-12T10:21:33.512Z`；只接受带 `Z` 的 UTC 值，拒绝本地时间、无时区或秒级以下精度不一致的输入。事件的两个时间都按这条校验：`occurred_at` 是源头发生时间，`received_at` 是 hub 收到时间，两者都落库；排序只用 `seq`，不按时间重排。
-- 数组与对象以 JSON 文本存列，序列化用「键排序、无多余空格、`ensure_ascii=False`」的规范形式；哈希基于同一规范形式，保证同一内容得到同一摘要。结果哈希覆盖 `summary`、`refs`、`usage` 三个字段，不含 `task_id` 与时间；回复哈希只覆盖正文。
-- 枚举按 `top_design` 的小写字符串值存（`queued`、`inform`、`ci_status` 等），不存 Python 枚举名。
-- 配额在写入前按 UTF-8 字节数校验，不依赖数据库字符长度函数。
+### 5.5 时间、枚举、JSON 与配额
+
+- **时间**：一律用 ISO 8601 UTC 毫秒字符串，形如 `2026-12-12T10:21:33.512Z`；只接受带 `Z` 的 UTC 值，拒绝本地时间、无时区或格式不一致的输入（`invalid_argument`）。`open_user_task` 与 `finish_user_task` 没有 `at` 参数，取调用时的 UTC 毫秒时间；`create_task` 的 `at` 为空时取当前时间。
+- **时间关系**：`tasks.deadline` 必须晚于创建时间；`transition` 的 `at` 与 `attach_result` 首次完成时的 `at` 不得早于任务当前 `updated_at`（等于允许）；重复提交的幂等分支不因 `at` 更晚或更早而改写已完成的 `updated_at`（见 7.6、5.9）。
+- **枚举**：按小写字符串存（`queued`、`open`、`task_done` 等），不存 Python 枚举名；写入前校验枚举值，非法值返回 `invalid_argument`。
+- **JSON**：`capabilities`、`result_refs`、`result_usage` 以 JSON 文本存列；序列化用键排序、无多余空格、`ensure_ascii=False` 的规范形式；元组与数组互转。账本读写时使用同一规范形式，结果幂等比较也基于它。
+- **配额**：写入前按 UTF-8 字节数校验，不依赖数据库字符长度函数；超限返回 `invalid_argument`，不静默截断。
 
 | 字段 | 上限 | 超限行为 |
 | --- | --- | --- |
-| `tasks.goal` | 8 KiB | `invalid_argument` |
-| `tasks.acceptance` | 2 KiB | `invalid_argument` |
-| `tasks.refs` | 32 项、每项 256 B | `invalid_argument` |
-| `transition.cause` | 512 B | `invalid_argument` |
-| `task_results.summary` | 16 KiB | `invalid_argument`；截断策略由 MCP 工具面执行，账本不静默截断 |
-| `task_results.refs` | 32 项、每项 256 B | `invalid_argument` |
-| `peer_messages.body` | 4 KiB | `invalid_argument` |
-| `peer_messages.refs` | 32 项、每项 256 B | `invalid_argument` |
-| `external_events.payload` | 16 KiB | 只存 `payload_hash`，`payload` 置 `NULL`；原始载荷由事件入口另存留档 |
-| `external_events.source` | 128 B | `invalid_argument` |
-| `progress_events.summary` | 2 KiB | `invalid_argument` |
-| `page.limit` | 1..200 | 夹到边界 |
-| `progress.limit` | 1..200 | 夹到边界 |
-| `events` 单次返回 | 200 条 | 取最早的 200 条；更多时调用方按最后一条 `seq` 续取 |
-| `inbox.limit` | 1..200 | 夹到边界 |
-| `event_page.limit` | 1..200 | 夹到边界 |
+| `UserTask.request` | 不设业务上限 | 不摘要、不截断；类型错或空串返回 `invalid_argument`；SQLite 存储失败返回 `unavailable` |
+| `TaskSpec.goal` | 8 KiB | `invalid_argument` |
+| `TaskSpec.acceptance` | 2 KiB | `invalid_argument` |
+| `TaskEvent.cause` | 512 B | `invalid_argument` |
+| `TaskResult.summary` | 16 KiB | `invalid_argument`；`done` 时必须非空 |
+| `TaskResult.refs` | 32 项、每项 256 B | `invalid_argument`；空证据写 `[]` |
+| `TaskFilter.limit` | 1..200 | 夹到边界；MCP 工具面可先按 mcp.md 对越界参数返回 `invalid_argument` |
+| `pending_lead_triggers.limit` | 1..200，默认 50 | 夹到边界（本文件 low design 补充） |
+
+`TaskResult.usage` 的值必须是非负整数、键必须是字符串；不设业务大小上限。`TaskSpec.worker` 必须是非空字符串；`TaskSpec.goal` 与 `TaskSpec.acceptance` 必须是字符串。`events` 本期不设返回条数上限（见 12.4）。
 
 ### 5.6 错误映射
 
-账本只返回 `top_design` 已定义的错误码，不发明新码。
+账本只使用 top_design 4.6 的错误码，不发明新码。
 
-| 错误码 | 触发点 | 调用方该怎么做 |
+| 错误码 | 账本触发点 | 调用方处理 |
 | --- | --- | --- |
-| `invalid_argument` | 枚举值非法、配额超限、时间格式错、`deadline` 不晚于创建时间、游标无法解码、`limit` 非数字 | 修参数后重试；不要用同参数循环重试 |
-| `not_found` | 需要任务行或消息行才能继续，但对应行不存在 | 拉 `task.list` 或重新取消息，确认对象还在 |
-| `conflict` | 非法迁移、终态重复迁移、`assignee` 已被别的 `running` / `blocked` 任务占用、任务已终态还要发消息、`message_id` 相同但内容不同、`reply` 已用不同正文回复 | 刷新状态或换目标；不要循环重试 |
-| `denied` | `inbox` 的 `recipient` 与 `meta.actor` 不一致、`reply` 的回复者不是原接收方 | 用绑定身份重发；这是调用方 bug 或越权 |
-| `unavailable` | 拿不到写锁、磁盘 IO 失败、库文件损坏、`user_version` 高于当前实现 | 退避重试或报给 lead；损坏时走备份，不删库 |
-| `internal` | 未预期异常 | 带 `trace_id` 报给 lead，查账本日志 |
+| `invalid_argument` | 参数类型错、缺失或为空、枚举非法、配额超限、时间格式错、`deadline` 不晚于创建时间、`at` 早于 `updated_at`、游标无法解码、`outcome` 不是 `done` / `cancelled`、任务不归属所给用户任务（见 7.11）、`meta` 缺 `trace_id` / `actor` | 修参数后重试；不要用同参数循环重试 |
+| `not_found` | 需要目标行才能继续但 `user_task_id` / `task_id` / `lead_triggers.seq` 不存在 | 用 `user_task` / `task` / `page` 刷新；不要凭空造号 |
+| `conflict` | 用户任务仍有 `queued` / `running` / `blocked` 子任务；用户任务已是另一个终态；用户任务不是 `open` 时建任务或写触发；非法状态迁移、终态再迁移、同态迁移、`transition` 指向 `done`；C2 唯一索引冲突；`attach_result` 的 actor 不是当前持有者、任务不在 `running`、已完成但结果不同 | 刷新状态、换目标或先处理活动子任务；不要循环重试 |
+| `unavailable` | 共享存储打不开或已关闭、写锁等待超时、磁盘满、IO 失败、库损坏、`quick_check` 失败、schema 版本不认、SQLite 拒绝存储完整 `request`（不静默裁剪）、只读连接池耗尽 | 退避重试；启动期失败按启动错误处理，不删库重建 |
+| `internal` | 未预期异常；通过前面校验后仍命中 CHECK / 外键等内部不变量（属于实现缺陷） | 带 `trace_id` 报给 lead，查日志与审计 |
 
-账本没有 `timeout`：它不做长轮询、不等待外部事件；`timeout` 由 MCP 工具面的挂起表产生。
+补充映射：
+
+- SQLite 写锁超时、IO 错误、磁盘满、库损坏、schema 版本不符 → `unavailable`。
+- `ux_tasks_active_assignee` 唯一约束冲突 → `conflict`（C2）。
+- 外键缺失 → 若已在前一步校验中检查则按 `not_found`；未预料的外键错误按 `internal`。
+- CHECK 约束失败 → 若参数校验完整应到不了数据库；到达时按 `internal`，不伪装成用户参数错误。
+- 用户任务原文过大时，绝不截断：参数本身的类型/空串按 `invalid_argument`，写入时 SQLite 的存储拒绝（含单值长度上限 `SQLITE_TOOBIG`）按 `unavailable`。
+- 账本不产生 `denied` 与 `timeout`：角色/可见性由 MCP 工具面校验，超时由调度核心与 ACP 客户端处理，账本没有长轮询。
 
 ### 5.7 状态机与硬约束
 
-任务状态与允许的迁移：
+用户任务状态：
+
+| 当前状态 | 允许的下一状态 | 触发 | 说明 |
+| --- | --- | --- | --- |
+| 无（新建） | `open` | `open_user_task` | 登记后即为 `open`；不生成 lead 触发 |
+| `open` | `done` / `cancelled` | `finish_user_task` | 必须先没有 `queued` / `running` / `blocked` 子任务 |
+| `done` / `cancelled` | 无 | — | 终态不再迁移；同一 outcome 重复提交按幂等成功处理 |
+
+worker 子任务状态与允许的迁移：
 
 | 当前状态 | 允许的下一状态 | 触发者 | 说明 |
 | --- | --- | --- | --- |
-| 无（新建） | `queued` | `create_task` | 建任务即入队 |
-| `queued` | `running` | 调度器 | 校验通过并占用 worker；`attempts` 加一 |
-| `queued` | `queued` | 调度器 | 派发失败只记原因，状态不变，`attempts` 不变 |
-| `queued` | `cancelled` | lead 或调度器 | 撤回，或超时取消 |
-| `running` | `done` | `attach_result` | 唯一完成入口，轮次结束不触发 |
-| `running` | `failed` | 调度器 | 进程异常退出、重试耗尽 |
-| `running` | `blocked` | 调度器 | 收到权限超时或缺信息事件，暂停推进 |
-| `running` | `cancelled` | lead 或调度器 | 撤回，或超时 `cancel` |
-| `blocked` | `queued` | 调度器 | lead 补完信息后重新排队；清空 `assignee` 释放占用 |
-| `blocked` | `cancelled` | lead 或调度器 | 撤回、确认无法补齐信息，或持有进程退出；释放占用 |
-| `done` / `failed` / `cancelled` | 无 | — | 终态，不再迁移 |
+| 无（新建） | `queued` | `create_task` | 建任务即入队，`assignee = None`、`attempts = 0` |
+| `queued` | `running` | 调度核心 `transition` | 校验通过并占用 worker；`assignee` 必填，`attempts` 加一 |
+| `queued` | `failed` | 调度核心 `transition` | 截止时间到期等；此时 `assignee` 为 `None` |
+| `queued` | `cancelled` | 调度核心（lead 取消） | 尚无执行者 |
+| `running` | `blocked` | 调度核心 `transition` | 权限 / elicitation 超时按拒绝并 `session/cancel` 后；保留当前 `assignee` |
+| `running` | `failed` | 调度核心 `transition` | 轮次失败、worker session 丢失 / 关闭、截止时间到期 |
+| `running` | `cancelled` | 调度核心（lead 取消） | 撤回任务 |
+| `running` | `done` | 仅 `attach_result` | 结果、状态与事件同一事务写入；`transition` 不接受 `to_state = done` |
+| `blocked` | `queued` | 调度核心 `transition` | 账本保留的迁移边；本期没有工具触发、调度核心不调用，lead 以新的 `task.assign` 重新派发；清空 `assignee` |
+| `blocked` | `failed` | 调度核心 `transition` | 截止时间到期、worker session 丢失 / 关闭 |
+| `blocked` | `cancelled` | 调度核心（lead 取消） | 撤回或放弃 |
+| `done` / `failed` / `cancelled` | 无 | — | 终态不可迁移；C1 |
 
-两条硬约束：
+硬约束与规则：
 
-- **C1：一个任务只能有一个终态**。终态没有出边，`transition` 对「终态到任何状态」一律返回 `conflict`；`attach_result` 在 `done` 上重复调用只允许「同一结果哈希」的幂等返回。
-- **C2：一个 Agent 同时最多持有一个 `running` 或 `blocked` 任务**。由 `ux_tasks_active_assignee` 部分唯一索引强制；插入或更新撞索引时返回 `conflict`，不做自动排队。
-- **完成只走 `attach_result`**。`transition` 拒绝 `to = done`，避免出现「状态是 done 但没有结果行」的任务；调用方要用 `attach_result` 交结果。
+- **C1：一个 `task_id` 只有一个终态**。终态没有出边；对终态任务做任何 `transition` 返回 `conflict`。`attach_result` 只在 `running → done` 时写入；同一任务已 `done` 且同一 worker 重复提交同一结果时只返回首次完成事件，不产生第二个终态。
+- **C2：一个 Agent 同时最多持有一个 `running` 或 `blocked` 任务**。由 `ux_tasks_active_assignee` 部分唯一索引兜底；更新撞索引时返回 `conflict` 并回滚，不做自动排队。
+- **完成只走 `attach_result`**。`transition` 拒绝 `to_state = done`，避免出现「状态是 `done` 但没有结果」的任务；`running → done` 只在 `attach_result` 中发生。
+- **轮次结束不等于完成**。worker 的 ACP 轮次结束不会自动调用 `attach_result`，也不会把任务改成 `done`；调度核心按轮次结果与超时规则决定调用 `transition` 置 `failed` / `blocked`，或保持任务等待；完成只能由 worker 的 `task.complete` 经 `attach_result` 落入。
+- **同态迁移不允许**。`transition` 的 `to_state` 等于当前状态时返回 `conflict`，不写任务事件；派发失败留下的 `queued` 不通过重复 `transition(queued)` 记录。
+- **`assignee` 规则**：进入 `running` 时 `assignee` 必填；`blocked` 沿用当前 `assignee`；若启用保留边 `blocked → queued` 则清空 `assignee`；进入终态时保留原持有者，便于事后归因。`running` / `blocked` 必须有 `assignee` 由数据库 CHECK 兜底。
+- **`attempts` 规则**：只在进入 `running` 时加一；`blocked → queued` 不增加；`attempts` 是「进入 running 的次数」，不是派发重试次数（派发重试由调度核心另记）。
+- **`transition` 不触及其他部件**：不写 `lead_triggers`、不修改 `agents`、不释放注册表占用、不取消 ACP 轮次；这些动作分别由调度核心调用 `append_lead_trigger`、注册表接口与 ACP 客户端完成。
 
-`assignee` 与 `attempts` 的规则：
+### 5.8 lead 触发队列语义
 
-- 进入 `running` 时 `assignee` 必填，`attempts` 加一；缺少 `assignee` 返回 `invalid_argument`。
-- `attempts` 是进入 `running` 的次数；进入 `running` 前的派发重试由调度器 `dispatch_tries` 记，不写 `attempts`。`attempts` 只用于 `blocked` 回队列的次数上限（见调度器 5.5）。
-- 从 `blocked` 回到 `queued` 时清空 `assignee`，释放占用；历史归属留在 `task_events`。
-- 进入终态时保留 `assignee`，便于事后归因「谁交的」「谁被取消」。
-- `blocked` 也算持有：C2 覆盖 `running` 与 `blocked`。要接新任务，必须先把 `blocked` 改成 `queued`（清空 `assignee`）或 `cancelled`；这保证等人期间上下文与占用一致，代价是 worker 在等待期间不能接活。持有 `blocked` 任务的进程退出时，调度器必须把它改成 `queued` 或 `cancelled`，否则这个 Agent 名会一直被占。
+- 账本不在 `transition` 或 `attach_result` 内自动写触发；调度核心在 worker 子任务进入终态（`done` / `failed` / `cancelled`）或出现待决策时调用 `append_lead_trigger`，账本只记录这一次调用。C7 的「至多一条」由调度核心保证。
+- `append_lead_trigger` 只在用户任务仍为 `open` 时生成；用户任务已 `done` / `cancelled` 时返回 `conflict`。
+- `pending_lead_triggers` 只返回 `delivered_at IS NULL` 且所属用户任务仍为 `open` 的行，按 `seq` 升序取前 `limit` 条；用户任务结束后未投递的行保留在表中，但不再返回、不再投递。
+- `mark_lead_trigger_delivered` 只由调度核心在 ACP prompt 返回 `delivered` 后调用；账本只填 `delivered_at`，不检查用户任务当前状态，也不发 ACP。
+- `append_lead_trigger` 的 `kind` 与任务当前状态的对应（终态三种 / 待决策）由调度核心保证；账本校验 `kind` 属于四种枚举值、任务存在且归属匹配，但不校验该对应关系，也不阻止同一任务的重复触发行。
+- 触发的载荷（`LeadNotice`）由调度核心从 `user_tasks.request`、`Task` 与 `TaskResult` 组装，账本只提供这三个查询与 `LeadTrigger` 行，不在 `lead_triggers` 中重复存原文或结果。
 
-### 5.8 备份与恢复
+### 5.9 分页、游标与幂等语义
 
-日常备份由 CLI / 运维定时执行，不在账本接口内；账本只保证库是单文件、可在线取一致快照。
+**分页**：
 
-- **方式**：备份前先 `flush_progress()`，确保已受理的进度落盘；再用 `VACUUM INTO 'state/backup/hub-YYYYMMDD.db.tmp'`，完成后对备份跑 `PRAGMA quick_check`，通过后 `rename` 为 `hub-YYYYMMDD.db`。`VACUUM INTO` 生成紧凑的单文件，不带 WAL / SHM。
-- **频率与保留**：每天一次，保留 30 天，与审计保留期对齐；备份目录 `0700`、文件 `0600`，不进仓库。
-- **运行时机**：WAL 下读写不互相阻塞，`VACUUM INTO` 取一致读快照；长读会推迟 WAL checkpoint，建议低峰执行；备份失败不影响 hub 继续服务，但看板应能告警。
-- **恢复**：停 hub → 删除 `hub.db-wal`、`hub.db-shm` → 把备份复制为 `hub.db` → 启动时由 `quick_check` 与 `user_version` 检查把关。备份与恢复都不做审计重放。
+- `page` 按 `updated_at DESC, task_id DESC` 排序；`filter.state` / `filter.worker` / `filter.user_task_id` 之间是 AND；`filter.worker` 匹配 `tasks.assignee`（不匹配 `tasks.worker` 点名目标）。
+- 取 `limit + 1` 行判断是否还有下一页；返回前丢掉多出的一行，有更多时以最后一行的 `(updated_at, task_id)` 编码 `next_cursor`，否则 `next_cursor = None`。
+- 游标对调用方不透明，由账本编码（编码格式是内部约定）；无法解码的游标返回 `invalid_argument`。翻页时 `state` / `worker` / `user_task_id` 必须与首页一致，账本不校验游标是否来自同一组过滤条件。
+- 翻页不是快照：两次查询之间任务状态变化会改变 `updated_at`，同一条任务可能移到下一页或已读页；需要稳定快照时调用方应一次取够或重新查询。
+- `filter.user_task_id` 指向不存在的用户任务时返回空页，不报 `not_found`。
 
-### 5.9 schema 迁移
+**`events` 增量**：
 
-- **版本**：用 `PRAGMA user_version` 记磁盘文件的 schema 版本，当前为 `1`；代码维护「目标版本 + 每个版本一个迁移函数」。
-- **打开时**：文件版本等于当前 → 直接打开；低于当前 → 先备份、再按序迁移；高于当前 → 拒绝启动，旧代码不认新库。
-- **迁移前备份**：`flush_progress()` 后 `VACUUM INTO 'state/backup/hub-pre-v<old>-YYYYMMDD.db'`，并对备份跑 `quick_check`；备份失败就不迁移。
-- **每个迁移一个事务**：`BEGIN IMMEDIATE` → 执行变更 → `PRAGMA user_version = n` → `COMMIT`；任一步失败 `ROLLBACK` 并拒绝启动，不带着半套 schema 服务。
-- **破坏性变更**（改 CHECK、改列类型、改主键/外键、删列）：按 SQLite 标准表重建——事务外 `PRAGMA foreign_keys = OFF`，事务内建新表、复制数据、删旧表、改名、重建索引；提交前跑 `PRAGMA foreign_key_check`，提交后恢复 `PRAGMA foreign_keys = ON`。
-- **优先加法**：加列、加索引用 `ALTER TABLE` / `CREATE INDEX`；能加列就不重建，只有约束或类型必须改时才重建。
-- **不降级**：不提供回退到旧 schema 的脚本；需要回退时停服并恢复迁移前备份。
-- **验证**：迁移脚本用旧版本 fixture 在副本上跑，迁移后 `quick_check` 与关键查询通过；不直接在唯一的生产库上试。
+- 返回 `task_events` 中 `task_id = ?` 且 `seq > since_seq` 的行，按 `seq` 升序。
+- `seq` 只在本表递增；调用方用上一批最后一条的 `seq` 作为下一次的 `since_seq`，不能把 `lead_triggers.seq` 当作同一序列。
+- 任务不存在或没有迁移事件时返回空元组，不报 `not_found`。本期不设返回条数上限（见 12.4）。
+
+**自然幂等**：
+
+- `finish_user_task`：用户任务已是同一终态时返回 `Ack(ok=true)`，不写库、不写审计；已是另一终态时返回 `conflict`；仍为 `open` 且有活动子任务时返回 `conflict`。
+- `attach_result`：任务已 `done`、`meta.actor` 等于当前 `assignee`、本次 `summary` / `refs` / `usage` 与已存结果逐字段等价时，返回该任务首次的 `done` 事件，不写库、不写审计；结果不同或 actor 不同返回 `conflict`。已处 `failed` / `cancelled` 的任务返回 `conflict`。MCP 的 `task.complete` 对同一 worker 已完成任务在工具面直接按幂等成功短路、不调用本接口；这里的等价判定只在直接内部调用时生效，不改变 mcp.md 的幂等成功口径。
+- `mark_lead_trigger_delivered`：触发已有 `delivered_at` 时返回 `Ack(ok=true)`，保留首次时间、不写库、不写审计；`seq` 不存在返回 `not_found`。
+- **其余写接口不做请求键去重**：`open_user_task`、`create_task`、`append_lead_trigger` 每次调用都会插入新行；`transition` 重复同一迁移会因状态已变或终态而返回 `conflict`。`meta.client_request_id` 的跨接口去重由 MCP 工具面处理（见 13.2）。
 
 ## 6. 身份与权限
 
-账本不认证、不授权，只信任进程内调用方传入的 `RequestMeta`；它的防御性校验只针对数据约束，不替代 MCP 工具面的权限矩阵。
+账本不认证、不授权，只信任进程内调用方传入的 `RequestMeta`；它的防御性校验只针对数据约束，不替代 MCP 工具面的角色矩阵与可见性规则。
 
-| 接口 | 账本检查 | 失败码 |
+| 接口 | 账本的数据约束检查 | 失败码 |
 | --- | --- | --- |
-| `attach_result` | `meta.actor` 必须等于当前 `assignee` | `conflict` |
-| `result` | 不校验角色；只读结果，不改状态、不写审计 | 无 |
-| `inbox` | `query.recipient` 必须等于 `meta.actor` | `denied` |
-| `reply` | `meta.actor` 必须是原消息的 `recipient` | `denied` |
-| `event_page` | `meta.actor` 只用于推进自己的游标，不校验别人 | 无 |
-| `page` | 不校验角色；worker 只能看自己的过滤由 MCP 工具面强制 | 无 |
-| `create_task` / `transition` | 不校验角色；调用方是调度器或 lead 侧工具面 | 无 |
+| `open_user_task` / `finish_user_task` / `create_task` / `transition` / `append_lead_trigger` / `mark_lead_trigger_delivered` | 校验 `meta.trace_id` 与 `meta.actor` 非空；不校验角色 | `invalid_argument` |
+| `attach_result` | `meta.actor` 必须等于当前 `tasks.assignee`；已完成任务重复提交还要求 actor 相同 | `conflict` |
+| `user_task` / `task` / `result` / `events` / `page` / `pending_lead_triggers` | 不校验角色；不接收 `meta` | 无（参数类型错为 `invalid_argument`） |
 
 其他边界：
 
-- **只在本机进程内使用**：不监听端口，不暴露 MCP 工具；任何 Agent 都不能直接读写 SQLite 文件。
-- **文件权限**：状态目录 `0700`，库文件 `0600`；备份文件沿用同样权限。库里有任务目标、验收标准、消息正文与结果摘要，按敏感数据对待。
-- **SQL 注入**：所有值走参数绑定；表名、列名、排序方向都来自代码常量，不接受调用方拼字符串。
-- **日志**：只记 `task_id`、`message_id`、`seq`、行数与错误码；不把 `goal`、`body`、`summary` 打进日志。
-- **不加密**：SQLite 文件不加密；需要静态加密时用文件系统或磁盘层，不在账本内做。
+- **角色**：`user_task.open`、`task.assign`、`user_task.finish`、`task.cancel` 等由 MCP 工具面按连接身份 `lead` / `worker` 拒绝越权（`denied`）；`attach_result` 的 worker 归属由 MCP `task.complete` 先校验，账本再以 `meta.actor = assignee` 兜底。
+- **可见性**：worker 只能查自己持有的任务、只能看自己的待决策，由 MCP 工具面强制；账本读接口按入参返回，不按角色过滤。
+- **只在本机进程内使用**：账本不监听端口、不暴露 MCP 工具；Agent 不能经 hub 接口绕过 MCP 角色检查直接写库。
+- **文件权限**：状态目录 `0700`，库文件与 `-wal` / `-shm` 文件 `0600`；库里有用户任务原文、任务目标与结果摘要，按敏感数据对待。外部只读客户端只能只读打开。
+- **SQL 注入**：所有值走参数绑定；表名、列名、排序方向来自代码常量，不接受调用方拼接。
+- **日志**：只记 `user_task_id`、`task_id`、`seq`、行数与错误码；不把 `request`、`goal`、`acceptance`、`summary`、`refs`、`cause` 正文打进日志。
+- **不加密**：SQLite 文件不加密；需要静态加密时使用文件系统或磁盘层，不在账本内做。
+- **`meta` 字段**：账本只看 `trace_id` 与 `actor`；`client_request_id` 由 MCP 工具面用于去重，账本不持久化它。
 
 ## 7. 接口规格
 
-约定：`meta` 是 `top_design` 5.3 的 `RequestMeta`，账本只用 `trace_id` 与 `actor`，`client_request_id` 留给 MCP 工具面去重。所有写接口都在提交后返回；没有异步回调。
+约定：`meta` 是 top_design 5.3 的 `RequestMeta`，账本只用 `trace_id` 与 `actor`。所有写接口在一个写事务里提交后返回，没有异步回调；所有读接口在一个只读快照里完成，不写审计。返回类型不是 `Ack` 的接口在失败时抛 `LedgerError`（内含 `ErrorEnvelope`）；返回 `Ack` 的 `finish_user_task` 与 `mark_lead_trigger_delivered` 把失败放进 `Ack.error` 且 `ok = false`。`user_task` / `task` / `result` 对「不存在」返回 `None`，`events` 返回空元组，`page` 返回空页，不把这些当成错误。下面每个接口列参数、返回、错误与备注。
 
-### 7.1 create_task
+### 7.1 open_user_task
 
 ```python
-create_task(spec: TaskSpec, meta: RequestMeta, refs: tuple[str, ...] = (),
+open_user_task(request: str, meta: RequestMeta) -> UserTask
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `request` | `str` | 用户任务完整原文；不摘要、不截断 | 无 |
+| `meta` | `RequestMeta` | 追踪号与调用方；写接口必备 | 无 |
+
+**返回**：`UserTask`，字段按 top_design 5.8；`state = open`，`created_at = updated_at =` 调用时的 UTC 毫秒时间，`request` 原样保存并返回。
+
+**错误**：
+
+- `invalid_argument`：`request` 不是字符串或为空串；`meta` 缺 `trace_id` / `actor`。
+- `unavailable`：共享存储不可用、写锁超时、IO 或存储失败（包括 SQLite 拒绝存储完整原文）；不截断原文。
+- `internal`：未预期异常。
+
+**备注**：
+
+- 一个写事务只插入 `user_tasks`；不写 `task_events` 或 `lead_triggers`，不触发 lead，也不创建任何子任务。
+- `request` 完整保存；账本不做摘要、不截断、不做规范化。空串在参数校验阶段拒绝。
+- 不在账本内按 `client_request_id` 去重；重复调用会新建一行，去重由 MCP 工具面处理（见 5.9、13.2）。
+- `user_task_id` 由 SQLite 自增分配，调用方不得提供；角色校验由 MCP 工具面完成（worker 调用返回 `denied`）。
+
+### 7.2 finish_user_task
+
+```python
+finish_user_task(user_task_id: UserTaskId, outcome: UserTaskState, meta: RequestMeta) -> Ack
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `user_task_id` | `UserTaskId` | 要结束的用户任务 | 无 |
+| `outcome` | `UserTaskState` | 终态；只接受 `done` 或 `cancelled` | 无 |
+| `meta` | `RequestMeta` | 追踪号与调用方；写接口必备 | 无 |
+
+**返回**：`Ack`；成功时 `ok = true`、`error = None`。
+
+**错误**：
+
+- `invalid_argument`：`user_task_id` 不是正整数；`outcome` 不是 `done` / `cancelled`；`meta` 缺 `trace_id` / `actor`。
+- `not_found`：用户任务不存在。
+- `conflict`：仍有 `queued` / `running` / `blocked` 子任务；或用户任务已以另一个 outcome 结束。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：
+
+- 一个写事务：读用户任务当前状态 → 若已有终态，同一 outcome 走幂等成功、不同 outcome 返回 `conflict` → 若为 `open`，统计该用户任务下 `queued` / `running` / `blocked` 子任务数量，非零返回 `conflict` → 否则更新 `user_tasks.state = outcome` 与 `updated_at` → 提交。
+- 成功结束只改 `user_tasks`；不取消、不修改子任务，不删除也不标记 `lead_triggers`。该用户任务未投递的触发仍留在表中，但被 `pending_lead_triggers` 过滤掉（见 5.8）。
+- 同一 outcome 重复提交返回 `Ack(ok=true)`，不写库、不写审计；这是 C5 在本接口上的自然幂等。
+- 结束后再对这个用户任务调用 `create_task` 返回 `conflict`；`append_lead_trigger` 也返回 `conflict`。
+- 用户任务结束本身不生成 lead 触发。
+
+### 7.3 user_task
+
+```python
+user_task(user_task_id: UserTaskId) -> UserTask | None
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `user_task_id` | `UserTaskId` | 要查的用户任务 | 无 |
+
+**返回**：`UserTask | None`；不存在返回 `None`，不抛 `not_found`。`request` 返回完整原文。
+
+**错误**：
+
+- `invalid_argument`：`user_task_id` 不是正整数。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：只读一个快照；不读子任务、结果或事件，不写审计。需要子任务时另调 `page` 或 `task`。
+
+### 7.4 create_task
+
+```python
+create_task(user_task_id: UserTaskId, spec: TaskSpec, meta: RequestMeta,
             at: Timestamp | None = None) -> Task
 ```
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `spec` | `TaskSpec` | 任务描述，字段见 `top_design` 5.7 | 无 |
+| `user_task_id` | `UserTaskId` | 所属用户任务 | 无 |
+| `spec` | `TaskSpec` | 任务描述；字段见 top_design 5.10，下文拆列 | 无 |
+| `spec.goal` | `str` | 任务目标；UTF-8 ≤ 8 KiB | 无 |
+| `spec.acceptance` | `str` | 验收标准；UTF-8 ≤ 2 KiB | 无 |
+| `spec.deadline` | `Timestamp` | 截止时间；必须晚于创建时间 | 无 |
+| `spec.worker` | `str` | lead 点名的在册 worker session 名或 runtime 宿主 worker profile 名，保留原样 | 无 |
+| `spec.capabilities` | `tuple[Capability, ...]` | 任务要求的能力标签 | `()` |
 | `meta` | `RequestMeta` | 追踪号与调用方 | 无 |
-| `refs` | `tuple[str, ...]` | 指回旧任务、提交或文件 | `()` |
-| `at` | `Timestamp \| None` | 创建时间；空表示当前时间 | `None` |
+| `at` | `Timestamp \| None` | 创建时间；空表示当前 UTC 毫秒时间 | `None` |
 
-- 返回：`Task`，`state = queued`，`assignee = None`，`attempts = 0`，`created_at = updated_at = at`。
-- 错误：`invalid_argument`（配额、`deadline` 不晚于 `at`、`refs` 超限）、`unavailable`、`internal`。
-- 幂等：不幂等；重复调用会建出两个任务。按 `client_request_id` 的去重归 MCP 工具面的内存表（默认 24 小时、TTL 可配置）；hub 重启后窗口内重试仍可能建出两个任务，这是已知限制，需要时升级为在 `tasks` 上持久化 `(request_actor, client_request_id)` 唯一键。
-- 备注：即使 MCP 工具面已经校验过，账本仍重做配额与时间校验，作为最后一道防线；这是有意重复。`refs` 记录的是「这个任务从哪来」（血缘/意图），与 `TaskResult.refs`（交付证据）分开存，不在完成时合并。
+**返回**：`Task`，字段按 top_design 5.11；`state = queued`、`assignee = None`、`attempts = 0`、`created_at = updated_at =` 创建时间；`task_id` 由 SQLite 自增分配；三个 `result_*` 列为 `NULL`。
 
-### 7.2 transition
+**错误**：
+
+- `invalid_argument`：`user_task_id` 不是正整数；`spec` 字段类型错或超配额；`spec.worker` 为空或不是字符串；`deadline` 不晚于创建时间；`at` 时间格式错；`meta` 缺 `trace_id` / `actor`。
+- `not_found`：`user_task_id` 对应的用户任务不存在。
+- `conflict`：用户任务不是 `open`（已 `done` / `cancelled`）。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：
+
+- 一个写事务：校验用户任务存在且 `open` → 插入 `tasks`（`state = queued`、`assignee = NULL`、`attempts = 0`、`created_at = updated_at =` 创建时间）→ 插入 `task_events`（`from_state = NULL`、`to_state = queued`、`cause = "created"`、`at = 创建时间`，`seq` 由本表自增）→ 提交。
+- 不派发、不占用 worker、不写 `lead_triggers`、不调用调度核心；任务停在 `queued` 由调用方后续提交调度。
+- `spec.worker` 原样保存，不在账本里解析为在册 session 或 profile；`capabilities` 按 5.5 规范化。
+- 不按 `client_request_id` 去重；重复调用会建出多个任务。
+- `at` 为空时用当前 UTC 毫秒时间；非空时同时作为任务创建时间与首条事件的 `at`。
+
+### 7.5 transition
 
 ```python
-transition(task_id: TaskId, to: TaskState, cause: str, at: Timestamp,
+transition(task_id: TaskId, to_state: TaskState, cause: str, at: Timestamp,
            meta: RequestMeta, assignee: AgentId | None = None) -> TaskEvent
 ```
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `task_id` | `TaskId` | 要推进的任务 | 无 |
-| `to` | `TaskState` | 目标状态 | 无 |
-| `cause` | `str` | 一句话原因，进 `task_events` | 无 |
-| `at` | `Timestamp` | 发生时间，不能早于 `updated_at` | 无 |
+| `to_state` | `TaskState` | 目标状态 | 无 |
+| `cause` | `str` | 一句话原因；UTF-8 ≤ 512 B，进 `task_events` | 无 |
+| `at` | `Timestamp` | 发生时间；不得早于任务当前 `updated_at` | 无 |
 | `meta` | `RequestMeta` | 追踪号与调用方 | 无 |
-| `assignee` | `AgentId \| None` | `to = running` 时必填；`to = blocked` 沿用当前 `assignee` | `None` |
+| `assignee` | `AgentId \| None` | `to_state = running` 时必填；其他状态必须为 `None` | `None` |
 
-- 返回：`TaskEvent`，含本次 `seq`、`from_state`、`to_state`、`cause`、`at`。
-- 错误：`not_found`、`invalid_argument`（时间倒退、`cause` 超长、`to = running` 缺 `assignee`）、`conflict`（非法迁移、终态重复迁移、`assignee` 已有别的 `running` / `blocked` 任务）、`unavailable`、`internal`。
-- 幂等：不幂等；同一个迁移重复调用返回 `conflict`，由调用方的幂等键或状态判断处理。
-- 备注：`queued → queued` 只用于记录派发失败原因，状态与 `attempts` 都不变；它不代替重试计数——进入 `running` 前的派发重试由调度器的 `dispatch_tries` 记。`transition` 拒绝 `to = done`，完成只能走 `attach_result`。`assignee` 是否在册、能力是否覆盖由调度器校验，账本只校验非空与 C2。`transition` 不释放注册表占用、不取消 ACP 轮次，那些是调度器与 ACP 客户端的动作。
+**返回**：`TaskEvent`，字段按 top_design 5.13；含本次 `seq`、`from_state`、`to_state`、`cause`、`at`。
 
-### 7.3 attach_result
+**错误**：
+
+- `invalid_argument`：`task_id` 不是正整数；`to_state` 非法；`cause` 类型错或超 512 B；`at` 格式错或早于任务当前 `updated_at`；`to_state = running` 缺 `assignee`，或进入其他状态时传了非空 `assignee`；`meta` 缺 `trace_id` / `actor`。
+- `not_found`：任务不存在。
+- `conflict`：5.7 迁移表不允许的迁移；终态再迁移；同态迁移；`to_state = done`（只能由 `attach_result` 完成）；C2 唯一索引冲突。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：
+
+- 一个写事务：按 `task_id` 读当前行 → 用 5.7 的迁移表校验 `current_state → to_state`，并校验 `to_state ≠ done`、时间不倒退、C1 与 `assignee` 规则 → 更新 `tasks`（新状态、按 5.7 处理 `assignee`、进入 `running` 时 `attempts` 加一、`updated_at = at`）→ 追加 `task_events`（`from_state =` 当前状态、`to_state`、`cause`、`at`，`seq` 由本表自增）→ 提交。
+- 返回的 `TaskEvent` 就是刚写入的事件行；C2 由 `ux_tasks_active_assignee` 兜底，撞索引时返回 `conflict` 并回滚。
+- 不写 `lead_triggers`、不修改 `agents`、不释放注册表占用、不取消 ACP 轮次；进入终态后的触发由调度核心调用 `append_lead_trigger`。
+- `to_state = running` 的 `assignee` 是否在册、能力是否覆盖由调度核心校验；账本只校验非空与 C2。
+- 同态迁移不写事件、不更新 `updated_at`，直接返回 `conflict`；派发失败与重试不通过重复 `transition(queued)` 记录。
+
+### 7.6 attach_result
 
 ```python
 attach_result(result: TaskResult, meta: RequestMeta, at: Timestamp) -> TaskEvent
@@ -682,239 +679,51 @@ attach_result(result: TaskResult, meta: RequestMeta, at: Timestamp) -> TaskEvent
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `result` | `TaskResult` | 结果摘要、证据与用量；`task_id` 指向任务 | 无 |
-| `meta` | `RequestMeta` | 追踪号与交结果的 worker | 无 |
+| `result` | `TaskResult` | 结果本体；字段见 top_design 5.14，下文拆列 | 无 |
+| `result.task_id` | `TaskId` | 要交付的任务 | 无 |
+| `result.summary` | `str` | 结果摘要；UTF-8 ≤ 16 KiB 且非空 | 无 |
+| `result.refs` | `tuple[str, ...]` | 交付证据；最多 32 项、每项 256 B | `()` |
+| `result.usage` | `dict[str, int] \| None` | token 或调用次数等用量 | `None` |
+| `meta` | `RequestMeta` | 追踪号与交结果的 worker；`actor` 必须是当前 `assignee` | 无 |
 | `at` | `Timestamp` | 交结果时间 | 无 |
 
-- 返回：`TaskEvent`，`from_state = running`、`to_state = done`。
-- 错误：`not_found`、`invalid_argument`（摘要或 `refs` 超限、`at` 早于 `updated_at`）、`conflict`（任务不在 `running`、`meta.actor` 不是当前 `assignee`、`done` 但结果哈希不同）、`unavailable`、`internal`。
-- 幂等：**是**。任务已是 `done` 且本次结果哈希与 `task_results.result_hash` 相同时，返回首次的 `TaskEvent`，不再写一行；哈希不同返回 `conflict`。
-- 备注：结果、任务状态与 `task_events` 在同一事务里写，避免出现「有结果但状态还是 running」或反过来。`attach_result` 是唯一把任务置 `done` 的入口；轮次结束不调用它。结果里的 `refs` 只写 `task_results`，不回写 `tasks.refs`，保持「意图」与「证据」两种语义分开。
+**返回**：`TaskEvent`，字段按 top_design 5.13；正常交付为 `running → done` 的事件；幂等命中时返回该任务已有的 `to_state = done` 事件。
 
-### 7.4 task
+**错误**：
+
+- `invalid_argument`：`result.task_id` 不是正整数；`summary` 类型错、为空或超 16 KiB；`refs` 类型错、项数超 32 或单项超 256 B；`usage` 类型错、值不是非负整数；`at` 格式错（首次完成时还要求不早于任务当前 `updated_at`）；`meta` 缺 `trace_id` / `actor`。
+- `not_found`：任务不存在。
+- `conflict`：`meta.actor` 不是当前 `assignee`；任务不是 `running` 且不是「同一 actor 已完成并提交同一结果」；任务已是 `failed` / `cancelled`；任务已 `done` 但本次结果与已存结果不同。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：
+
+- 正常路径在一个写事务里：读任务当前行 → 校验 `meta.actor = tasks.assignee` 且 `state = running` → 更新 `tasks` 的 `state = done`、`result_summary`、`result_refs`、`result_usage`、`updated_at = at`（保留 `assignee`）→ 追加 `task_events`（`from_state = running`、`to_state = done`、`cause = "result_attached"`、`at`，`seq` 由本表自增）→ 提交。结果、状态与事件不会出现只写一半。
+- **幂等**：任务已 `done` 且 `meta.actor = assignee` 时，比较本次 `summary` / `refs` / `usage` 与 `tasks` 中的 `result_summary` / `result_refs` / `result_usage`（按 5.5 的规范形式逐字段等价）；相同则返回该任务已有的 `done` 事件，不写库、不写审计；不同则返回 `conflict`。`at` 在幂等分支只校验格式，不改写首次完成时间。
+- 任务处于 `failed` / `cancelled` 时不能交结果；任务处于 `queued` / `blocked` 时不能直接完成，必须回到 `running` 后才能交付。
+- 只有 `done` 时三个 `result_*` 非空（`result_usage` 可为 `NULL`）；`result_summary` 必须非空。结果只写 `tasks`，不另建行；`result()` 直接读这三列。
+- `attach_result` 不写 `lead_triggers`；完成后由调度核心按 C7 调用 `append_lead_trigger`。
+
+### 7.7 task
 
 ```python
 task(task_id: TaskId) -> Task | None
 ```
 
-- 返回：任务当前快照；不存在返回 `None`，由调用方决定映射成 `not_found`。
-- 错误：`unavailable`、`internal`；不因「不存在」报错。
-- 幂等：天然幂等，只读。
-- 备注：不读结果、不读事件；结果与事件各有接口，调用方按需组合。
-
-### 7.5 events
-
-```python
-events(task_id: TaskId, since_seq: Seq = 0) -> tuple[TaskEvent, ...]
-```
-
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `task_id` | `TaskId` | 要查的任务 | 无 |
-| `since_seq` | `Seq` | 只返回 `seq > since_seq` 的行 | `0` |
 
-- 返回：按 `seq` 升序的状态变化；最多 200 条，超过时取最早的 200 条，调用方按最后一条 `seq` 续取。
-- 错误：`unavailable`、`internal`；任务不存在返回空元组，不报 `not_found`。
-- 幂等：天然幂等，只读。
-- 备注：`task.status` 先调 `task()` 判存在，再调 `events()` 取时间线；两个调用各有自己的读事务，不保证跨调用同一快照。
+**返回**：`Task | None`；不存在返回 `None`。`Task` 含 `spec`、`state`、`assignee`、`attempts`、`created_at`、`updated_at` 与 `user_task_id`，不含结果字段。
 
-### 7.6 page
+**错误**：
 
-```python
-page(filter: TaskFilter) -> TaskListPage
-```
+- `invalid_argument`：`task_id` 不是正整数。
+- `unavailable` / `internal`：共享存储或未预期异常。
 
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `filter.state` | `TaskState \| None` | 只看某状态 | `None` |
-| `filter.worker` | `AgentId \| None` | 只看某 worker；`assignee` 或 `worker` 命中都算 | `None` |
-| `filter.limit` | `int` | 返回条数，1..200 | `50` |
-| `filter.cursor` | `str \| None` | 上一页返回的 `next_cursor`，首页为 `None` | `None` |
+**备注**：只读一个快照，不读结果与事件，不写审计。结果另调 `result`，事件另调 `events`。
 
-- 返回：`TaskListPage`，`tasks` 按 `updated_at DESC, task_id DESC` 排序，`next_cursor` 是不透明字符串；没有更多时为 `None`。
-- 错误：`invalid_argument`（状态值非法、游标无法解码、`limit` 非数字）、`unavailable`、`internal`。
-- 幂等：天然幂等，只读。
-- 备注：实现取 `limit + 1` 行判断是否还有下一页，返回前丢掉多出的一行。`worker` 过滤匹配 `assignee`；对 `assignee` 为空的排队任务，再按 `tasks.worker`（lead 点名的在册名或模板名）匹配。这样模板名能查到尚未派发的任务，又不会把已经派给别人的任务算进来。翻页时 `state` 与 `worker` 必须与首页保持一致；游标本身不带过滤条件，账本不校验它是否来自同一组条件。翻页也不是快照：两次查询之间任务状态变化会改变 `updated_at`，同一条任务可能移到已读页或下一页；需要稳定快照时一次取够。
-
-### 7.7 append_progress
-
-```python
-append_progress(task_id: TaskId, kind: str, summary: str, at: Timestamp,
-                meta: RequestMeta) -> Ack
-```
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId` | 所属任务 | 无 |
-| `kind` | `str` | `text` / `tool` / `state` | 无 |
-| `summary` | `str` | 一行摘要，不超过 2 KiB | 无 |
-| `at` | `Timestamp` | 发生时间 | 无 |
-| `meta` | `RequestMeta` | 追踪号与 ACP 客户端 | 无 |
-
-- 返回：`Ack`。`ok = true` 只表示**已受理进缓冲**，不表示已落盘；最多 `progress_flush_ms`（默认 200 ms）或 `progress_batch_size`（默认 1000 条）后由 `flush_progress` 批量提交，`progress()` 才能读到。
-- 错误：`not_found`（入缓冲前查任务不存在）、`invalid_argument`（`kind` 非法、摘要超长）、`unavailable`（缓冲满且同步刷写失败）、`internal`。
-- 幂等：不幂等；重复进度行不影响状态，重复写只是多一行。进度不是权威记录，崩溃丢失最后一批是可接受的。
-- 备注：任务已终态时仍接受晚到的进度，只追加不改状态；进度写入不更新 `tasks.updated_at`，避免「有进度」被误当成「状态变了」。缓冲满时调用线程等待一次同步刷写（背压），不丢事件；关闭、`maintain`、备份前都先 `flush_progress`。后台刷写失败时保留本批、记 `last_error` 并退避重试；连续失败让新调用在缓冲满时收到 `unavailable`，不静默丢进度。
-
-### 7.8 progress
-
-```python
-progress(task_id: TaskId, since_seq: Seq = 0, limit: int = 50) -> TaskProgressPage
-```
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `task_id` | `TaskId` | 要看的任务 | 无 |
-| `since_seq` | `Seq` | 只返回 `seq > since_seq` 的行 | `0` |
-| `limit` | `int` | 返回条数，1..200 | `50` |
-
-- 返回：`TaskProgressPage`，含增量进度、`next_seq` 与当前 `task_state`。
-- 错误：`not_found`（任务不存在，因为要返回 `task_state`）、`invalid_argument`（`limit` 非数字）、`unavailable`、`internal`。
-- 幂等：天然幂等，只读。
-- 备注：`next_seq = max(since_seq, 本次返回的最大 seq)`；空页返回 `next_seq = since_seq`，调用方用同一个游标继续拉即可，不会漏掉后续行。进度是批量提交的，最近 `progress_flush_ms` 内的行可能还没落盘；读不到时稍后重试即可，不要把它当成「任务没有进度」。
-
-### 7.9 append_message
-
-```python
-append_message(message: PeerMessage, meta: RequestMeta) -> Seq
-```
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `message` | `PeerMessage` | 消息本体，`message_id` 由调用方生成 | 无 |
-| `meta` | `RequestMeta` | 追踪号与发送方 | 无 |
-
-- 返回：新消息的 `Seq`，供 MCP 工具面唤醒挂起的收件箱等待者。
-- 错误：`not_found`（`task_id` 不存在）、`invalid_argument`（正文或 `refs` 超限、`sender` 与 `recipient` 相同）、`conflict`（任务已终态、`message_id` 已存在但内容不同）、`unavailable`、`internal`。
-- 幂等：**按键幂等**。`message_id` 已存在且所有字段与本次相同，返回已有 `seq`；内容不同返回 `conflict`。
-- 备注：返回 `Seq` 而不是 `PeerDelivery`；`delivered` / `queued` / `undeliverable` 由 MCP 工具面结合注册表判定，账本不知道 Agent 是否在线。消息只允许挂到非终态任务上，终态任务的后续沟通应新开任务；**唯一例外是给 lead 的系统通知**——`sender = hub`、`recipient = lead`、`kind = inform` 的通知允许挂到终态任务上，因为终态结果必须在任务已经进入终态之后才能投递（见 7.17 与 13.1）。这个例外只放宽收件人与发送方的组合，其它同侪消息仍按终态拒绝。
-
-### 7.10 inbox
-
-```python
-inbox(query: InboxQuery, meta: RequestMeta, limit: int = 50) -> InboxPage
-```
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `query.recipient` | `AgentId` | 谁的收件箱，必须等于 `meta.actor` | 无 |
-| `query.task_id` | `TaskId \| None` | 只取某任务的消息 | `None` |
-| `query.since_seq` | `Seq \| None` | 只取 `seq > since_seq` 的未读 | `None`（按 0） |
-| `query.timeout_s` | `int` | 账本忽略；长轮询由 MCP 挂起表实现 | `30` |
-| `meta` | `RequestMeta` | 追踪号与取件人 | 无 |
-| `limit` | `int` | 本次最多取几条，1..200 | `50` |
-
-- 返回：`InboxPage`，含消息、`next_seq`、`remaining`。
-- 错误：`denied`（`recipient` 不是 `meta.actor`）、`invalid_argument`（`limit` 非数字）、`unavailable`、`internal`。
-- 幂等：不幂等；取走即标记 `read_at`，重复调用返回下一批未读。
-- 备注：只返回 `read_at IS NULL` 且 `seq > since_seq` 的行；在同一个写事务里标记已读，避免「返回了但没标记」导致重复投递。`remaining` 是本次之后还能取到的未读条数（`seq > next_seq`），不是全库未读总数。这是 at-most-once：如果 MCP 响应在账本提交后丢失，这批消息不会重投；它们是协作提示，靠任务重试或 lead 重问补。
-
-### 7.11 reply
-
-```python
-reply(message_id: MessageId, body: str, meta: RequestMeta, at: Timestamp) -> Seq
-```
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `message_id` | `MessageId` | 要回复的原消息 | 无 |
-| `body` | `str` | 回复正文，不超过 4 KiB | 无 |
-| `meta` | `RequestMeta` | 追踪号与回复者 | 无 |
-| `at` | `Timestamp` | 回复时间 | 无 |
-
-- 返回：新回复消息的 `Seq`，供 MCP 工具面唤醒原发送方。
-- 错误：`not_found`、`denied`（回复者不是原 `recipient`）、`invalid_argument`（正文超长）、`conflict`（原消息不是 `request`、已用不同正文回复过）、`unavailable`、`internal`。
-- 幂等：**按键幂等**。原消息已被回复且本次正文哈希与 `reply_hash` 相同，返回已有 `reply_seq`；正文不同返回 `conflict`。
-- 备注：回复本身也是一条 `peer_messages` 行（`message_id = rep-{seq}`，`kind = reply`，`sender = 回复者`，`recipient = 原 sender`，`refs` 含原 `message_id`），进入原发送方的收件箱；同时把原消息的 `replied_at`、`reply_seq`、`reply_hash` 填上。两步在同一事务里完成。任务已经终态时仍允许回复，因为这是对已存在请求的闭环；新消息（`append_message`）则不允许挂到终态任务。
-
-### 7.12 append_event
-
-```python
-append_event(type: EventType, source: str, task_id: TaskId | None,
-             payload: dict[str, object] | None, occurred_at: Timestamp,
-             received_at: Timestamp, meta: RequestMeta) -> ExternalEvent
-```
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `type` | `EventType` | 事件类型 | 无 |
-| `source` | `str` | 来源标识，不超过 128 B | 无 |
-| `task_id` | `TaskId \| None` | 关联任务，可空 | 无 |
-| `payload` | `dict[str, object] \| None` | 事件载荷 | `None` |
-| `occurred_at` | `Timestamp` | 事件发生时间 | 无 |
-| `received_at` | `Timestamp` | hub 收到事件的时间，由事件入口给 | 无 |
-| `meta` | `RequestMeta` | 追踪号与事件入口 | 无 |
-
-- 返回：`ExternalEvent`，含 `event_id = evt-{seq}`、`seq`、`payload_hash`；载荷超限时 `payload = None`。
-- 错误：`not_found`（`task_id` 非空但任务不存在）、`invalid_argument`（类型非法、来源超长、时间格式错）、`unavailable`、`internal`。
-- 幂等：不幂等；同一外部事件重复投递会得到多行。需要去重时由事件入口在调用前按来源与载荷做，账本不猜。
-- 备注：账本只存 `payload_hash`；超过 16 KiB 的原始载荷由事件入口自己落盘留档，账本不承担归档职责。`event_id` 由账本按 `seq` 生成，保证稳定且可读。`occurred_at` 与 `received_at` 都原样写入 `external_events` 的对应列；账本不推断、不改写、不要求 `received_at` 晚于 `occurred_at`，两者只作为时间线索返回给订阅方。
-
-### 7.13 event_page
-
-```python
-event_page(query: EventQuery, meta: RequestMeta, consume: bool = False,
-           limit: int = 50) -> EventPage
-```
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `query.types` | `tuple[EventType, ...]` | 只取这些类型，空表示全部 | `()` |
-| `query.task_id` | `TaskId \| None` | 只取某任务相关事件 | `None` |
-| `query.source` | `str \| None` | 只取某个来源的事件 | `None` |
-| `query.since_seq` | `Seq \| None` | 只取 `seq > since_seq` | `None`（按 0） |
-| `meta` | `RequestMeta` | 追踪号与读取者，用于推进个人游标 | 无 |
-| `consume` | `bool` | 是否推进全局游标；仅当 `types` 为空且 `task_id`、`source` 都为 `None` 时生效，带过滤时忽略 | `False` |
-| `limit` | `int` | 本次最多取几条，1..200 | `50` |
-
-- 返回：`EventPage`，含事件、`next_seq`、`remaining`。
-- 错误：`invalid_argument`（类型或来源值非法、`limit` 非数字）、`unavailable`、`internal`。
-- 幂等：不带过滤且 `consume = False` 时天然幂等；不带过滤且 `consume = True` 时推进全局游标，重复调用会从新游标继续；带 `types`、`task_id` 或 `source` 的查询无论 `consume` 取何值都不写游标，按传入的 `since_seq` 重复读同一批是幂等的。
-- 备注：**只有不带 `types`、`task_id`、`source` 的 `event.inbox` 才推进 `agent_event_cursors`**；带过滤的查询（含 `event.list`）只按 `since_seq` 返回，不写游标，调用方用返回的 `next_seq` 自己续取。`unread.event` 只反映全局游标之后的全量事件，不按过滤条件拆分。不带过滤的 `consume = True` 也是 at-most-once：提交后响应丢失，这批事件不会重投；带过滤不写游标，响应丢失只会重复读、不会漏。
-
-### 7.14 unread
-
-```python
-unread(agent_id: AgentId) -> UnreadCounts
-```
-
-- 返回：`UnreadCounts`，`peer` 是 `recipient = agent_id` 且 `read_at IS NULL` 的条数，`event` 是 `seq > 该 Agent 事件游标` 的条数。
-- 错误：`unavailable`、`internal`。
-- 幂等：天然幂等，只读。
-- 备注：MCP 工具面在每次返回前调用它填 `unread_peer` / `unread_event`；它只读计数，不搬消息体。没有游标的 Agent 视为 `last_seq = 0`。`event` 是全局游标之后的全量事件数，不按 `types` / `task_id` / `source` 过滤拆分。
-
-### 7.15 unfinished
-
-```python
-unfinished() -> tuple[Task, ...]
-```
-
-- 返回：`state` 为 `queued`、`running` 或 `blocked` 的任务，按 `task_id` 升序。
-- 错误：`unavailable`、`internal`。
-- 幂等：天然幂等，只读。
-- 备注：只读，不自动把 `running` 改成别的状态；hub 重启后看到 `running` 任务已经没人执行，怎么处理（重派、置 `failed`、置 `cancelled`）由调度器决定，并调用 `transition` 留下记录。`blocked` 只用于等人，不用于「进程已退出」。
-
-### 7.16 maintain
-
-```python
-maintain(now: Timestamp, meta: RequestMeta, progress_retention_days: int = 7,
-         retention_days: int = 30, full_check: bool = False) -> MaintenanceReport
-```
-
-| 名称 | 类型 | 功能 | 默认值 |
-| --- | --- | --- | --- |
-| `now` | `Timestamp` | 计算保留期的基准时间 | 无 |
-| `meta` | `RequestMeta` | 追踪号与执行者 | 无 |
-| `progress_retention_days` | `int` | 进度行保留天数 | `7` |
-| `retention_days` | `int` | 已读消息与外部事件保留天数 | `30` |
-| `full_check` | `bool` | 是否跑 `integrity_check` | `False` |
-
-- 返回：`MaintenanceReport`，见 4.7。
-- 错误：`invalid_argument`（保留期为负）、`unavailable`（IO 失败、检查不通过）、`internal`。
-- 幂等：可重复执行；保留期边界附近的重复清理只会多删已过期行，结果报告数字不同，但不会破坏仍在保留期内的数据。
-- 备注：执行前先 `flush_progress()`，把已受理的进度落盘。只删 `progress_events`、已读的 `peer_messages`、过期的 `external_events`；**不删** `tasks`、`task_events`、`task_results` 与未读消息。这是已定策略：任务与状态事件是账本的状态权威，永不删除，容量靠监控与后续归档解决。删除过期外部事件后，相关 Agent 的未读数会随之减少，这是保留期的代价。已读消息被清理后，回复消息里的 `refs` 可能指向已删除的原消息；保留期后引用只作线索，不再保证可解析。删除与 `wal_checkpoint(TRUNCATE)` 分开：先提交删除，再做检查点，避免长事务把 WAL 撑大。
-
-### 7.17 result
+### 7.8 result
 
 ```python
 result(task_id: TaskId) -> TaskResult | None
@@ -924,747 +733,793 @@ result(task_id: TaskId) -> TaskResult | None
 | --- | --- | --- | --- |
 | `task_id` | `TaskId` | 要取结果的任务 | 无 |
 
-- 返回：`task_results` 里该任务的结果行，组装成 `TaskResult`；任务存在但尚未交结果（如仍在 `running`、`blocked`，或已 `failed` / `cancelled`）时返回 `None`。
-- 错误：`unavailable`（拿不到读连接、IO 失败、库文件损坏、`user_version` 高于当前实现）、`internal`；**不因为任务不存在或没有结果返回 `not_found`**，与 `task` 的「不存在返回 `None`」口径一致，由调用方决定映射。
-- 幂等：天然幂等，只读。
-- 备注：这是 top_design 6.4 新增的只读接口，供调度器在终态后组 `LeadNotice`、供 MCP 工具面的 `task.wait` 返回结果摘要。它只开一个 `read_tx` 读 `task_results` 一行，**不写审计、不改状态、不读 `task_events` / 进度**；需要状态时调用方另调 `task`。结果行里的 `summary` 最长 16 KiB，调度器与 `task.wait` 各自按自己的上限（`LeadNotice.summary` 2 KiB）截断，账本不替它们截断。
+**返回**：`TaskResult | None`。只有任务 `state = done` 时返回 `TaskResult`（`task_id`、`summary`、`refs`、`usage`，字段按 top_design 5.14）；任务不存在、未完成或已 `failed` / `cancelled` 都返回 `None`。
+
+**错误**：
+
+- `invalid_argument`：`task_id` 不是正整数。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：只读 `tasks` 一行的状态与三个 `result_*` 列，不写审计、不改状态；不返回 `not_found`。结果摘要最长 16 KiB，账本不替调用方截断。
+
+### 7.9 events
+
+```python
+events(task_id: TaskId, since_seq: Seq = 0) -> tuple[TaskEvent, ...]
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `task_id` | `TaskId` | 要查的任务 | 无 |
+| `since_seq` | `Seq` | 只返回 `seq > since_seq` 的事件；按本表 `task_events.seq` 比较 | `0` |
+
+**返回**：按 `task_events.seq` 升序的 `TaskEvent` 元组；任务不存在或没有匹配事件时返回空元组。返回全部匹配行，本期不设条数上限。
+
+**错误**：
+
+- `invalid_argument`：`task_id` 不是正整数；`since_seq` 不是非负整数。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：只读一个快照，不写审计；不报 `not_found`。`seq` 只与 `task_events` 本表比较，不能与 `lead_triggers.seq` 或任务号比较；调用方用最后一条的 `seq` 续取。
+
+### 7.10 page
+
+```python
+page(filter: TaskFilter) -> TaskListPage
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `filter` | `TaskFilter` | 查询条件；字段见 top_design 5.16，下文拆列 | 无 |
+| `filter.state` | `TaskState \| None` | 只看某个状态 | `None` |
+| `filter.worker` | `AgentId \| None` | 只看 `assignee` 等于该 worker 的任务 | `None` |
+| `filter.user_task_id` | `UserTaskId \| None` | 只看某个用户任务下的子任务 | `None` |
+| `filter.limit` | `int` | 每页条数，1..200；越界夹到边界 | `50` |
+| `filter.cursor` | `str \| None` | 上一页返回的 `next_cursor`，首页为 `None` | `None` |
+
+**返回**：`TaskListPage`，字段按 top_design 5.17；`tasks` 按 `updated_at DESC, task_id DESC` 排序，`next_cursor` 为不透明字符串，没有更多时为 `None`。
+
+**错误**：
+
+- `invalid_argument`：`filter.state` 非法；`filter.user_task_id` 不是正整数；`filter.worker` 不是字符串或 `None`；`filter.limit` 不是整数；`filter.cursor` 无法解码。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：
+
+- 过滤条件为 AND；`worker` 只匹配 `tasks.assignee`，不匹配 `tasks.worker` 点名目标。取 `limit + 1` 行判断是否还有下一页，返回前丢掉多出行并编码 `next_cursor`。
+- 用户任务不存在时返回空页，不报 `not_found`。翻页不保证跨调用快照一致；游标不携带过滤条件，调用方应保持过滤条件一致。
+- `limit` 按 top_design 9 在账本层夹到 1..200；MCP 工具面可按 mcp.md 对越界参数先返回 `invalid_argument`，账本仍做边界兜底。
+- 只读，不写审计；`Task` 快照不含结果字段，需要结果时按 `task_id` 另调 `result`。
+
+### 7.11 append_lead_trigger
+
+```python
+append_lead_trigger(user_task_id: UserTaskId, task_id: TaskId,
+                    kind: LeadTriggerKind, at: Timestamp,
+                    meta: RequestMeta) -> LeadTrigger
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `user_task_id` | `UserTaskId` | 触发所属用户任务 | 无 |
+| `task_id` | `TaskId` | 触发所属 worker 子任务 | 无 |
+| `kind` | `LeadTriggerKind` | `task_done` / `task_failed` / `task_cancelled` / `awaiting_decision` | 无 |
+| `at` | `Timestamp` | 生成时间 | 无 |
+| `meta` | `RequestMeta` | 追踪号与调用方 | 无 |
+
+**返回**：`LeadTrigger`，字段按 top_design 5.24；`seq` 由 `lead_triggers` 表自增分配，`delivered_at = None`。
+
+**错误**：
+
+- `invalid_argument`：`user_task_id` / `task_id` 不是正整数；`kind` 不在四种取值内；`at` 格式错；`meta` 缺 `trace_id` / `actor`；任务的 `user_task_id` 与传入的 `user_task_id` 不匹配。
+- `not_found`：用户任务或任务不存在。
+- `conflict`：用户任务不是 `open`（已 `done` / `cancelled`）。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：
+
+- 一个写事务：读用户任务状态 → 读任务所属用户任务 → 校验用户任务 `open` 且任务归属一致 → 插入 `lead_triggers`（`delivered_at = NULL`、`seq` 由本表自增）→ 提交。不修改 `user_tasks`、`tasks` 或 `agents`。
+- 用户任务登记与结束本身不生成触发；只有调度核心在 worker 子任务进入终态或出现待决策时调用本接口。C7 的「至多一条」由调度核心保证；账本不阻止重复触发行，也不校验 `kind` 与任务当前状态的对应关系。
+- 不按 `client_request_id` 去重；不组装 `LeadNotice`、不发 ACP。
+
+### 7.12 pending_lead_triggers
+
+```python
+pending_lead_triggers(limit: int = 50) -> tuple[LeadTrigger, ...]
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `limit` | `int` | 最多返回条数；1..200，越界夹到边界 | `50` |
+
+**返回**：`tuple[LeadTrigger, ...]`；只含 `delivered_at IS NULL` 且所属用户任务仍为 `open` 的行，按 `lead_triggers.seq` 升序；用户任务已结束的未投递行不返回。
+
+**错误**：
+
+- `invalid_argument`：`limit` 不是整数。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：只读，不写审计、不修改 `delivered_at`；`seq` 只在本表内比较。返回的行由调度核心组装 `LeadNotice` 并调用 ACP 客户端；ACP prompt 返回 `delivered` 后再由调度核心调 `mark_lead_trigger_delivered`。
+
+### 7.13 mark_lead_trigger_delivered
+
+```python
+mark_lead_trigger_delivered(seq: Seq, at: Timestamp, meta: RequestMeta) -> Ack
+```
+
+| 名称 | 类型 | 功能 | 默认值 |
+| --- | --- | --- | --- |
+| `seq` | `Seq` | 要标记的 `lead_triggers.seq` | 无 |
+| `at` | `Timestamp` | ACP prompt 被宿主接受并触发下一轮的时间 | 无 |
+| `meta` | `RequestMeta` | 追踪号与调用方 | 无 |
+
+**返回**：`Ack`；成功时 `ok = true`、`error = None`；已投递的重复调用同样返回成功。
+
+**错误**：
+
+- `invalid_argument`：`seq` 不是正整数；`at` 格式错；`meta` 缺 `trace_id` / `actor`。
+- `not_found`：`seq` 对应的触发不存在。
+- `unavailable` / `internal`：共享存储或未预期异常。
+
+**备注**：
+
+- 一个写事务：读该 `seq` 的 `delivered_at` → 不存在返回 `not_found` → 已非 `NULL` 时返回 `Ack(ok=true)`，保留首次时间、不写库、不写审计 → 否则把 `delivered_at` 设为 `at`、提交并写审计。
+- 不检查用户任务当前状态；`delivered_at` 记录的是 ACP prompt 已被接受的事实，是否该投递由调度核心判断。账本不发 ACP、不重试、不删除触发。
+- 重复调用幂等成功。`at` 只在首次写入时生效；不校验 `at` 与触发生成时间的先后。
 
 ## 8. 调用时序
 
-画图与说明的规则：
+规则：
 
-- 参与者取自「设计结构」里的函数、公共流水线与持久化资源；**参与本次调用的元素一个都不能省**。公共流水线（`write_tx`、`read_tx`、`next_seq`、`serde`）按实际出现画成独立参与者，不折叠成黑盒。
-- 读取类接口按使用场景合并：`task` 与 `events` 合成一次 `task.status` 读取，`append_progress` 与 `progress` 合成「入缓冲 + 批量刷写 + 读取」一张图；`result` 单独一张（只读结果，不与 `task` 合并，调用方可能只关心结果）；启动恢复与保留期维护是批处理，用 9 的流程图表达，不硬画成请求响应式的时序图。
-- 每张图先写「过程 / 调用方 / 输入 / 输出」，再给有序列表；列表编号与图中 `autonumber` 的编号一一对应。
-- 每一步写清：① 输入来自前面哪一步的产出；② 对输入做了什么；③ 产出什么。第 1 步先把调用方与请求定义清楚。
-- 图只画成功路径；非法迁移、越权、配额超限等错误分支写在 7 的接口规格与 9.1 的处理流程里，不塞进每张图。
+- 参与者取自 3 的结构：接口函数、共享写事务或读事务、目标表与审计日志；一次调用涉及的元素都画出。
+- 每张图只画成功路径；非法参数、冲突、存储故障等分支写在 7 与 9，不塞进图。
+- 每个图后用编号列表逐步说明；编号与图中 `autonumber` 一致，编号项数等于图中消息数，Note 不占编号。每步写清输入来自哪一步、处理与输出。
 
-### 8.1 create_task
-
-过程：一次建任务；调用方：MCP `task_assign`；输入：`TaskSpec`、`RequestMeta`、`refs`、`at`；输出：`Task(queued)`。
+### 8.1 open_user_task
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as MCP task_assign
-    participant L as create_task
+    participant C as MCP 工具面
+    participant K as open_user_task
     participant W as write_tx
+    participant U as user_tasks
+    participant A as 审计日志
+
+    C->>K: open_user_task(request, meta)
+    K->>K: 校验 request 非空、meta 完整
+    K->>W: begin_immediate()
+    W->>U: INSERT request、state=open、created_at、updated_at
+    U-->>W: user_task_id
+    W-->>K: commit()
+    K->>A: emit(AuditRecord(layer=ledger, kind=open_user_task))
+    K-->>C: UserTask(user_task_id, request, open, ...)
+```
+
+1. 输入：MCP 工具面收到 lead 的 `user_task.open`，把 `request` 与 `meta` 交给 `open_user_task`；输出：调用进入账本。
+2. 输入：第 1 步的 `request` 与 `meta`；处理：校验 `request` 是非空字符串、`meta` 有 `trace_id` 与 `actor`，不通过则在开事务前返回 `invalid_argument`；输出：校验通过。
+3. 输入：第 2 步的校验结果；处理：在共享写锁内对写连接执行 `BEGIN IMMEDIATE`；输出：`WriteTx`。
+4. 输入：第 3 步的写事务与第 1 步的 `request`；处理：向 `user_tasks` 插入完整原文、`state = open`、`created_at = updated_at =` 当前 UTC 毫秒时间；输出：待分配的 `user_task_id`。
+5. 输入：第 4 步的插入；处理：SQLite 自增分配 `user_task_id`；输出：新编号。
+6. 输入：第 3 步的事务与第 4、5 步的写入；处理：`COMMIT`；输出：提交成功。
+7. 输入：第 6 步的提交结果与第 1 步的 `meta`；处理：投递 `AuditRecord(layer=ledger, kind=open_user_task)`；输出：审计入队。
+8. 输入：第 4 至 6 步写入的行与第 5 步的编号；处理：组装 `UserTask`；输出：返回给 MCP 工具面。
+
+### 8.2 finish_user_task
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP 工具面
+    participant K as finish_user_task
+    participant W as write_tx
+    participant U as user_tasks
     participant T as tasks
-    participant Q as seq_counter
+    participant A as 审计日志
+
+    C->>K: finish_user_task(user_task_id, outcome, meta)
+    K->>K: 校验 outcome 为 done 或 cancelled
+    K->>W: begin_immediate()
+    W->>U: SELECT state FROM user_tasks WHERE user_task_id = ?
+    U-->>W: state = open
+    W->>T: SELECT count(*) WHERE user_task_id = ? AND state IN (queued, running, blocked)
+    T-->>W: 0
+    W->>U: UPDATE state = outcome, updated_at
+    W-->>K: commit()
+    K->>A: emit(AuditRecord(layer=ledger, kind=finish_user_task))
+    K-->>C: Ack(ok=true)
+```
+
+1. 输入：MCP 工具面把 `user_task_id`、`outcome` 与 `meta` 交给 `finish_user_task`；输出：调用进入账本。
+2. 输入：第 1 步的参数；处理：校验 `user_task_id` 为正整数、`outcome` 仅取 `done` / `cancelled`、`meta` 完整，不通过则返回 `invalid_argument`；输出：校验通过。
+3. 输入：第 2 步的校验结果；处理：在共享写锁内执行 `BEGIN IMMEDIATE`；输出：`WriteTx`。
+4. 输入：第 3 步的事务与第 1 步的 `user_task_id`；处理：读取该用户任务当前状态；输出：`state`。
+5. 输入：第 4 步的读取；处理：成功路径下状态为 `open`（终态与冲突分支不画，见 9.4）；输出：状态值。
+6. 输入：第 5 步的 `open` 与第 3 步的事务；处理：统计该用户任务下 `queued` / `running` / `blocked` 子任务数；输出：活动子任务数。
+7. 输入：第 6 步的统计；处理：成功路径下数量为 `0`（非零返回 `conflict` 的回滚分支不画）；输出：可结束。
+8. 输入：第 7 步的可结束状态与第 1 步的 `outcome`；处理：更新 `user_tasks.state = outcome`、`updated_at`；输出：待提交的更新。
+9. 输入：第 8 步的更新；处理：`COMMIT`；输出：提交成功。
+10. 输入：第 9 步的提交结果与第 1 步的 `meta`；处理：投递 `AuditRecord(layer=ledger, kind=finish_user_task)`；输出：审计入队。
+11. 输入：第 9 步的提交结果；处理：返回 `Ack(ok=true, error=None)`；输出：MCP 工具面得到成功回执。
+
+### 8.3 user_task
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP 工具面
+    participant K as user_task
+    participant R as read_tx
+    participant U as user_tasks
+
+    C->>K: user_task(user_task_id)
+    K->>R: begin_read()
+    R->>U: SELECT * FROM user_tasks WHERE user_task_id = ?
+    U-->>R: UserTaskRow 或空
+    R-->>K: end_read()
+    K-->>C: UserTask | None
+```
+
+1. 输入：MCP 工具面把 `user_task_id` 交给 `user_task`；输出：调用进入账本。
+2. 输入：第 1 步的 `user_task_id`；处理：从只读连接池借连接并开启读事务；输出：`ReadTx`。
+3. 输入：第 2 步的读事务与第 1 步的编号；处理：查询 `user_tasks` 一行；输出：行或空结果。
+4. 输入：第 3 步的查询；处理：数据库返回 `UserTaskRow` 或空（不存在不报 `not_found`）；输出：行数据。
+5. 输入：第 4 步的结果；处理：结束读事务并归还连接；输出：快照结果。
+6. 输入：第 4、5 步的行；处理：原样组装 `UserTask`（含完整 `request`），空结果返回 `None`；输出：返回给 MCP 工具面。
+
+### 8.4 create_task
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP 工具面
+    participant K as create_task
+    participant W as write_tx
+    participant U as user_tasks
+    participant T as tasks
     participant E as task_events
     participant A as 审计日志
 
-    C->>L: create_task(TaskSpec, meta, refs, at)
-    L->>W: begin_immediate()
-    W->>W: 校验配额、时间与 refs
-    W->>T: 插入 tasks(queued)
-    W->>Q: next_seq()
-    Q-->>W: seq
-    W->>E: 插入 task_events(NULL → queued)
-    W-->>L: commit()
-    L-->>C: Task(task_id, queued)
-    L->>A: emit(ledger.create)
+    C->>K: create_task(user_task_id, spec, meta, at)
+    K->>K: 校验 spec 配额、worker、deadline
+    K->>W: begin_immediate()
+    W->>U: SELECT state FROM user_tasks WHERE user_task_id = ?
+    U-->>W: state = open
+    W->>T: INSERT tasks(state=queued, assignee=NULL, attempts=0, ...)
+    T-->>W: task_id
+    W->>E: INSERT task_events(from_state=NULL, to_state=queued, cause=created)
+    E-->>W: seq
+    W-->>K: commit()
+    K->>A: emit(AuditRecord(layer=ledger, kind=create_task))
+    K-->>C: Task(task_id, user_task_id, spec, queued, ...)
 ```
 
-1. MCP `task_assign` 收到 `TaskSpec` 后，把 `TaskSpec`、`RequestMeta`、可选的 `refs` 与 `at` 交给 `create_task`，并带入本次请求的追踪号。
-2. `create_task` 调 `write_tx` 开 `BEGIN IMMEDIATE` 写事务；输入是本次写入的闭包，输出事务句柄 `WriteTx`。
-3. 在事务里按 5.5 的配额校验 `goal`、`acceptance`、`refs` 与 `deadline`；输入是第 1 步的 `TaskSpec` 与 `at`，输出「校验通过」或回滚用的 `invalid_argument`。
-4. 校验通过后向 `tasks` 插入一行：`state = queued`、`assignee = NULL`、`attempts = 0`、`created_at = updated_at = at`（`at` 为空时取当前时间）。
-5. `create_task` 调 `next_seq()`，请求为新建的状态变化分配序号；输入是当前写事务。
-6. `seq_counter` 把计数器加一并返回新 `seq`。
-7. 用这个 `seq` 向 `task_events` 插入 `from_state = NULL`、`to_state = queued`、`cause = "created"`、`at = created_at` 的一行。
-8. `write_tx` 提交事务，把成功结果交回 `create_task`。
-9. `create_task` 把 `Task(task_id, queued)` 返回给 `task_assign`。
-10. 提交成功后，`create_task` 向审计日志投递 `AuditRecord(layer = hub, kind = ledger.create)`；投递失败不回滚第 3–8 步。
+1. 输入：MCP 工具面把 `user_task_id`、`spec`、`meta` 与可选的 `at` 交给 `create_task`；输出：调用进入账本。
+2. 输入：第 1 步的 `spec` 与 `at`；处理：校验各项配额、`spec.worker` 非空、`deadline` 晚于创建时间、`at` 格式与 `meta` 完整，不通过则在开事务前返回 `invalid_argument`；输出：校验通过。
+3. 输入：第 2 步的校验结果；处理：在共享写锁内执行 `BEGIN IMMEDIATE`；输出：`WriteTx`。
+4. 输入：第 3 步的事务与第 1 步的 `user_task_id`；处理：读取用户任务状态；输出：`state`。
+5. 输入：第 4 步的读取；处理：成功路径下仍在 `open`（不存在或已结束的回滚分支不画）；输出：允许创建。
+6. 输入：第 5 步的允许、第 1 步的 `spec` 与创建时间；处理：插入 `tasks` 行，写入 `goal` / `acceptance` / `deadline` / `worker` / `capabilities`、`state = queued`、`assignee = NULL`、`attempts = 0`、`created_at = updated_at =` 创建时间；输出：待分配的 `task_id`。
+7. 输入：第 6 步的插入；处理：SQLite 自增分配 `task_id`；输出：新任务号。
+8. 输入：第 7 步的 `task_id` 与创建时间；处理：追加 `task_events` 行，`from_state = NULL`、`to_state = queued`、`cause = "created"`、`at =` 创建时间；输出：待分配的 `seq`。
+9. 输入：第 8 步的插入；处理：`task_events` 本表自增分配 `seq`；输出：新事件号。
+10. 输入：第 6 至 9 步的写入；处理：`COMMIT`；输出：提交成功。
+11. 输入：第 10 步的提交结果与第 1 步的 `meta`；处理：投递 `AuditRecord(layer=ledger, kind=create_task)`；输出：审计入队。
+12. 输入：第 6、7 步的任务行与第 1 步的入参；处理：组装 `Task`（`state = queued`）并返回；输出：MCP 工具面得到任务快照。
 
-### 8.2 transition
-
-过程：一次状态迁移；调用方：任务调度器或 `task_cancel` 处理器；输入：`TaskId`、目标 `TaskState`、`cause`、`at`、`RequestMeta`、可选 `assignee`；输出：`TaskEvent`。
+### 8.5 transition
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as 调度器 / task_cancel
-    participant L as transition
+    participant C as 调度核心
+    participant K as transition
     participant W as write_tx
     participant T as tasks
-    participant Q as seq_counter
     participant E as task_events
     participant A as 审计日志
 
-    C->>L: transition(task_id, to, cause, at, meta, assignee?)
-    L->>W: begin_immediate()
-    W->>T: 读当前行
-    T-->>W: Task(current_state)
-    W->>W: 校验迁移表与 C2
-    W->>T: 更新 state / assignee / attempts / updated_at
-    W->>Q: next_seq()
-    Q-->>W: seq
-    W->>E: 插入 task_events(from → to)
-    W-->>L: commit()
-    L-->>C: TaskEvent(seq)
-    L->>A: emit(ledger.transition)
+    C->>K: transition(task_id, to_state, cause, at, meta, assignee)
+    K->>K: 校验 to_state、cause、assignee 规则
+    K->>W: begin_immediate()
+    W->>T: SELECT state, assignee, attempts, updated_at WHERE task_id = ?
+    T-->>W: TaskRow
+    W->>W: 校验迁移表、C1、时间与 C2
+    W->>T: UPDATE state、assignee、attempts、updated_at
+    W->>E: INSERT task_events(from_state, to_state, cause, at)
+    E-->>W: seq
+    W-->>K: commit()
+    K->>A: emit(AuditRecord(layer=ledger, kind=transition))
+    K-->>C: TaskEvent(seq, from_state, to_state, cause, at)
 ```
 
-1. 调用方（调度器或 `task_cancel` 处理器）把 `task_id`、目标 `to`、`cause`、`at`、`RequestMeta` 与可选的 `assignee` 交给 `transition`。
-2. `transition` 调 `write_tx` 开写事务；输入是本次迁移的闭包，输出 `WriteTx`。
-3. 在事务里按 `task_id` 读 `tasks` 当前行。
-4. `tasks` 返回 `Task(current_state, assignee, attempts)`。
-5. `transition` 用 5.7 的迁移表校验 `current_state → to`；`to = running` 时检查 `assignee` 非空，`to = blocked` 时检查任务已有 `assignee`，并由部分唯一索引兜住 C2；不合法就回滚并返回 `conflict` 或 `invalid_argument`。
-6. 校验通过后更新 `tasks`：写入新 `state`、按 5.7 处理 `assignee`、`to = running` 时 `attempts` 加一、`updated_at = at`。
-7. `transition` 调 `next_seq()` 为这次状态变化取号。
-8. `seq_counter` 返回新 `seq`。
-9. 用这个 `seq` 向 `task_events` 插入 `from_state`、`to_state`、`cause`、`at`。
-10. `write_tx` 提交事务，把结果交回 `transition`。
-11. `transition` 把 `TaskEvent(seq)` 返回给调用方。
-12. 提交成功后向审计日志投递 `AuditRecord(layer = hub, kind = ledger.transition)`。
+1. 输入：调度核心把 `task_id`、`to_state`、`cause`、`at`、`meta` 与可选的 `assignee` 交给 `transition`；输出：调用进入账本。
+2. 输入：第 1 步的参数；处理：校验枚举、`cause` 配额、`assignee` 规则与 `at` 格式，参数错误在开事务前返回 `invalid_argument`；输出：参数通过。
+3. 输入：第 2 步的校验结果；处理：在共享写锁内执行 `BEGIN IMMEDIATE`；输出：`WriteTx`。
+4. 输入：第 3 步的事务与第 1 步的 `task_id`；处理：读取任务当前行；输出：状态、`assignee`、`attempts`、`updated_at`。
+5. 输入：第 4 步的查询；处理：数据库返回当前行（不存在返回 `not_found` 的分支不画）；输出：`TaskRow`。
+6. 输入：第 5 步的当前行与第 1 步的目标状态；处理：按 5.7 的迁移表校验 `current → to_state`、C1（终态/同态/`to_state = done`）、`at` 不早于 `updated_at` 与 C2；输出：允许迁移。
+7. 输入：第 6 步的允许与第 1 步的目标状态；处理：更新 `tasks` 的 `state`、按 5.7 处理 `assignee`、进入 `running` 时 `attempts` 加一、`updated_at = at`；输出：待提交的任务更新。
+8. 输入：第 7 步的更新与第 1 步的 `cause` / `at`；处理：追加 `task_events`（`from_state`、`to_state`、`cause`、`at`），`seq` 由本表自增；输出：待分配的 `seq`。
+9. 输入：第 8 步的插入；处理：`task_events` 自增分配 `seq`；输出：新事件号。
+10. 输入：第 7 至 9 步的写入；处理：`COMMIT`；输出：提交成功。
+11. 输入：第 10 步的提交结果与第 1 步的 `meta`；处理：投递 `AuditRecord(layer=ledger, kind=transition)`；输出：审计入队。
+12. 输入：第 8、9 步的事件行与第 5 步的旧状态；处理：组装 `TaskEvent` 并返回；输出：调度核心得到本次迁移事件。
 
-### 8.3 attach_result
-
-过程：一次交结果并置 `done`；调用方：MCP `task_complete`；输入：`TaskResult`、`RequestMeta`、`at`；输出：`TaskEvent(running → done)`。
+### 8.6 attach_result
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as MCP task_complete
-    participant L as attach_result
+    participant C as MCP 工具面
+    participant K as attach_result
     participant W as write_tx
     participant T as tasks
-    participant R as task_results
-    participant Q as seq_counter
     participant E as task_events
     participant A as 审计日志
 
-    C->>L: attach_result(TaskResult, meta, at)
-    L->>W: begin_immediate()
-    W->>T: 读任务
-    T-->>W: Task(running, assignee)
-    W->>W: 校验 actor=assignee 与结果哈希
-    W->>R: 插入 task_results
-    W->>T: 更新 state=done
-    W->>Q: next_seq()
-    Q-->>W: seq
-    W->>E: 插入 task_events(running → done)
-    W-->>L: commit()
-    L-->>C: TaskEvent(seq)
-    L->>A: emit(ledger.complete)
+    C->>K: attach_result(result, meta, at)
+    K->>K: 校验 summary、refs、usage、at
+    K->>W: begin_immediate()
+    W->>T: SELECT state, assignee, result_* WHERE task_id = ?
+    T-->>W: TaskRow
+    W->>W: 校验 actor=assignee、state=running 或同一结果幂等
+    W->>T: UPDATE state=done、result_summary、result_refs、result_usage、updated_at
+    W->>E: INSERT task_events(from_state=running, to_state=done, cause=result_attached)
+    E-->>W: seq
+    W-->>K: commit()
+    K->>A: emit(AuditRecord(layer=ledger, kind=attach_result))
+    K-->>C: TaskEvent(seq, running, done, result_attached, at)
 ```
 
-1. MCP `task_complete` 把 `TaskResult`、`RequestMeta` 与 `at` 交给 `attach_result`。
-2. `attach_result` 调 `write_tx` 开写事务。
-3. 在事务里按 `result.task_id` 读 `tasks` 当前行。
-4. `tasks` 返回 `Task(running, assignee)`。
-5. `attach_result` 校验 `meta.actor` 等于 `assignee`、任务处于 `running`、`at` 不早于 `updated_at`；不满足就回滚并返回 `conflict` 或 `invalid_argument`（`done` 上的人工重试走 7.3 的幂等分支）。
-6. 校验通过后向 `task_results` 插入结果行：摘要、`refs`、`usage`、规范化结果的 `result_hash`、`at`。
-7. 更新 `tasks`：`state = done`、`updated_at = at`，保留 `assignee`。
-8. `attach_result` 调 `next_seq()` 为完成事件取号。
-9. `seq_counter` 返回新 `seq`。
-10. 用这个 `seq` 向 `task_events` 插入 `running → done`、`cause = "result_attached"`、`at`。
-11. `write_tx` 提交事务，把结果交回 `attach_result`。
-12. `attach_result` 把 `TaskEvent(seq)` 返回给 `task_complete`。
-13. 提交成功后向审计日志投递 `AuditRecord(layer = hub, kind = ledger.complete)`。
+1. 输入：MCP 工具面把 `TaskResult`、`meta` 与 `at` 交给 `attach_result`；输出：调用进入账本。
+2. 输入：第 1 步的 `result` 与 `at`；处理：校验 `task_id`、`summary` 非空且不超 16 KiB、`refs` 项数与单项长度、`usage` 值类型、`at` 格式与 `meta` 完整，不通过则在开事务前返回 `invalid_argument`；输出：参数通过。
+3. 输入：第 2 步的校验结果；处理：在共享写锁内执行 `BEGIN IMMEDIATE`；输出：`WriteTx`。
+4. 输入：第 3 步的事务与第 1 步的 `result.task_id`；处理：读取任务当前状态、`assignee` 与三个 `result_*` 列；输出：当前行。
+5. 输入：第 4 步的查询；处理：数据库返回当前行（不存在返回 `not_found` 的分支不画）；输出：`TaskRow`。
+6. 输入：第 5 步的当前行与第 1 步的 `meta` / `result`；处理：校验 `meta.actor = assignee`；成功路径要求 `state = running`，或 `done` 且同 actor 同结果的幂等分支；输出：允许写入。
+7. 输入：第 6 步的允许与第 1 步的结果；处理：更新 `tasks` 为 `state = done`、写入 `result_summary` / `result_refs` / `result_usage`、`updated_at = at`、保留 `assignee`；输出：待提交的结果与状态。
+8. 输入：第 7 步的更新与第 1 步的 `at`；处理：追加 `task_events`（`from_state = running`、`to_state = done`、`cause = "result_attached"`、`at`），`seq` 由本表自增；输出：待分配的 `seq`。
+9. 输入：第 8 步的插入；处理：`task_events` 自增分配 `seq`；输出：新事件号。
+10. 输入：第 7 至 9 步的写入；处理：`COMMIT`；输出：提交成功。
+11. 输入：第 10 步的提交结果与第 1 步的 `meta`；处理：投递 `AuditRecord(layer=ledger, kind=attach_result)`；输出：审计入队。
+12. 输入：第 8、9 步的事件行与第 5 步的旧状态；处理：组装 `TaskEvent` 并返回；输出：MCP 工具面得到完成事件。
 
-### 8.4 task.status 的读取路径
-
-过程：一次任务状态查询；调用方：MCP `task_status`；输入：`TaskId` 与可选 `since_seq`；输出：`Task | None` 与 `TaskEvent` 列表。`task.status` 还要取进度，进度走 8.6 的 `progress`，本图不重复画。
+### 8.7 task
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as MCP task_status
-    participant K1 as task
-    participant K2 as events
+    participant C as MCP 工具面
+    participant K as task
     participant R as read_tx
     participant T as tasks
-    participant E as task_events
 
-    C->>K1: task(task_id)
-    K1->>R: begin_read()
-    R->>T: SELECT ... WHERE task_id = ?
+    C->>K: task(task_id)
+    K->>R: begin_read()
+    R->>T: SELECT * FROM tasks WHERE task_id = ?
     T-->>R: TaskRow 或空
-    R-->>K1: end_read()
-    K1-->>C: Task | None
-    C->>K2: events(task_id, since_seq)
-    K2->>R: begin_read()
-    R->>E: SELECT ... WHERE task_id = ? AND seq > ? ORDER BY seq LIMIT 200
+    R-->>K: end_read()
+    K-->>C: Task | None
+```
+
+1. 输入：MCP 工具面把 `task_id` 交给 `task`；输出：调用进入账本。
+2. 输入：第 1 步的 `task_id`；处理：借只读连接并开启读事务；输出：`ReadTx`。
+3. 输入：第 2 步的读事务与第 1 步的任务号；处理：查询 `tasks` 一行；输出：行或空结果。
+4. 输入：第 3 步的查询；处理：数据库返回 `TaskRow` 或空；输出：行数据。
+5. 输入：第 4 步的结果；处理：结束读事务并归还连接；输出：快照结果。
+6. 输入：第 4、5 步的行；处理：把 `goal` / `acceptance` / `deadline` / `worker` / `capabilities` 组装为 `TaskSpec`，其余列组装为 `Task`，空结果返回 `None`；输出：返回给 MCP 工具面。
+
+### 8.8 result
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP 工具面 / 调度核心
+    participant K as result
+    participant R as read_tx
+    participant T as tasks
+
+    C->>K: result(task_id)
+    K->>R: begin_read()
+    R->>T: SELECT state, result_summary, result_refs, result_usage WHERE task_id = ?
+    T-->>R: Row 或空
+    R-->>K: end_read()
+    K-->>C: TaskResult | None（仅 done）
+```
+
+1. 输入：MCP 工具面或调度核心把 `task_id` 交给 `result`；输出：调用进入账本。
+2. 输入：第 1 步的 `task_id`；处理：借只读连接并开启读事务；输出：`ReadTx`。
+3. 输入：第 2 步的读事务与第 1 步的任务号；处理：读取任务状态与三个 `result_*` 列；输出：行或空结果。
+4. 输入：第 3 步的查询；处理：数据库返回行或空；输出：行数据。
+5. 输入：第 4 步的结果；处理：结束读事务并归还连接；输出：快照结果。
+6. 输入：第 4、5 步的行；处理：仅当 `state = done` 时把三个结果列组装为 `TaskResult`（`refs` 转元组、`usage` 转字典），其余返回 `None`；输出：返回给调用方。
+
+### 8.9 events
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP 工具面 / 调度核心
+    participant K as events
+    participant R as read_tx
+    participant E as task_events
+
+    C->>K: events(task_id, since_seq)
+    K->>K: 校验 since_seq 非负
+    K->>R: begin_read()
+    R->>E: SELECT * WHERE task_id = ? AND seq > ? ORDER BY seq
     E-->>R: TaskEventRow[]
-    R-->>K2: end_read()
-    K2-->>C: tuple[TaskEvent, ...]
+    R-->>K: end_read()
+    K-->>C: tuple[TaskEvent, ...]
 ```
 
-1. MCP `task_status` 把 `task_id` 交给 `task`。
-2. `task` 从连接池借只读连接，开 `begin_read()` 读事务。
-3. 在读事务里按 `task_id` 查 `tasks`。
-4. `tasks` 返回一行 `TaskRow`，或空结果。
-5. `read_tx` 结束读事务，把快照交回 `task`。
-6. `task` 把 `Task | None` 返回给 `task_status`。
-7. `task_status` 把 `task_id` 与 `since_seq` 交给 `events`。
-8. `events` 借只读连接，开 `begin_read()` 读事务。
-9. 在读事务里查 `task_events`：`task_id` 相等、`seq > since_seq`，按 `seq` 升序取最多 200 条。
-10. `task_events` 返回 `TaskEventRow[]`。
-11. `read_tx` 结束读事务。
-12. `events` 把 `tuple[TaskEvent, ...]` 返回给 `task_status`。
+1. 输入：MCP 工具面或调度核心把 `task_id` 与 `since_seq` 交给 `events`；输出：调用进入账本。
+2. 输入：第 1 步的 `since_seq`；处理：校验它是非负整数，否则返回 `invalid_argument`；输出：校验通过。
+3. 输入：第 2 步的校验结果；处理：借只读连接并开启读事务；输出：`ReadTx`。
+4. 输入：第 3 步的读事务与第 1 步的参数；处理：查询 `task_events` 中该任务且 `seq > since_seq` 的行，按 `seq` 升序；输出：行集合。
+5. 输入：第 4 步的查询；处理：数据库返回 `TaskEventRow[]` 或空；输出：行数据。
+6. 输入：第 5 步的结果；处理：结束读事务并归还连接；输出：快照结果。
+7. 输入：第 5、6 步的行；处理：逐行组装 `TaskEvent` 元组（空结果返回空元组）；输出：返回给调用方。
 
-### 8.5 page
-
-过程：一次任务分页查询；调用方：MCP `task_list` 或 CLI；输入：`TaskFilter`；输出：`TaskListPage`。
+### 8.10 page
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as MCP task_list / CLI
-    participant L as page
+    participant C as MCP 工具面
+    participant K as page
     participant R as read_tx
     participant T as tasks
 
-    C->>L: page(TaskFilter)
-    L->>R: begin_read()
-    R->>T: SELECT ... ORDER BY updated_at DESC, task_id DESC LIMIT ? + 1
+    C->>K: page(TaskFilter)
+    K->>K: 校验过滤、夹取 limit、解码 cursor
+    K->>R: begin_read()
+    R->>T: SELECT * WHERE 过滤 AND (updated_at, task_id) < cursor ORDER BY updated_at DESC, task_id DESC LIMIT limit + 1
     T-->>R: TaskRow[]
-    R-->>L: end_read()
-    L->>L: 解码 cursor、裁剪并编码 next_cursor
-    L-->>C: TaskListPage
+    R-->>K: end_read()
+    K->>K: 裁掉多取行、编码 next_cursor
+    K-->>C: TaskListPage
 ```
 
-1. 调用方把 `TaskFilter`（状态、worker、limit、`cursor`）交给 `page`；首页 `cursor = None`。
-2. `page` 借只读连接，开 `begin_read()` 读事务。
-3. 在读事务里按 `filter` 拼参数化查询：按 `updated_at DESC, task_id DESC` 排序，取 `limit + 1` 行；带游标时加上 `(updated_at, task_id) < (cursor.updated_at, cursor.task_id)`。
-4. `tasks` 返回最多 `limit + 1` 行。
-5. `read_tx` 结束读事务，把行交回 `page`。
-6. `page` 解码 `next_cursor`（若有）、裁掉多取的一行、按最后一行的 `(updated_at, task_id)` 编码新的 `next_cursor`。
-7. `page` 把 `TaskListPage` 返回给调用方。
+1. 输入：MCP 工具面把 `TaskFilter` 交给 `page`；输出：调用进入账本。
+2. 输入：第 1 步的 `filter`；处理：校验 `state` / `worker` / `user_task_id` / `limit` 类型，把 `limit` 夹到 1..200，解码 `cursor`；输出：规范化后的过滤条件。
+3. 输入：第 2 步的过滤条件；处理：借只读连接并开启读事务；输出：`ReadTx`。
+4. 输入：第 3 步的读事务与第 2 步的过滤条件；处理：按 AND 拼参数化查询，按 `updated_at DESC, task_id DESC` 排序取 `limit + 1` 行；输出：最多 `limit + 1` 行。
+5. 输入：第 4 步的查询；处理：数据库返回 `TaskRow[]` 或空；输出：行数据。
+6. 输入：第 5 步的结果；处理：结束读事务并归还连接；输出：快照结果。
+7. 输入：第 5、6 步的行与第 2 步的 `limit`；处理：若多于 `limit` 行则裁掉多出的一行并编码 `next_cursor`，否则 `next_cursor = None`；输出：任务列表与游标。
+8. 输入：第 7 步的结果；处理：组装 `TaskListPage`；输出：返回给 MCP 工具面。
 
-### 8.6 进度写入与读取
-
-过程：ACP 客户端把一条进度放入缓冲，后台批量刷写；再由 lead 侧按游标读取。调用方：ACP 客户端与 MCP `task_progress`；输入：进度字段与 `TaskId`；输出：`Ack`（已受理）与 `TaskProgressPage`。
+### 8.11 append_lead_trigger
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant ACP as ACP 客户端
-    participant AP as append_progress
-    participant PR as progress
-    participant M as MCP task_progress
-    participant B as progress_buffer
-    participant F as flush_progress
+    participant C as 调度核心
+    participant K as append_lead_trigger
     participant W as write_tx
-    participant R as read_tx
+    participant U as user_tasks
     participant T as tasks
-    participant Q as seq_counter
-    participant P as progress_events
+    participant L as lead_triggers
+    participant A as 审计日志
 
-    ACP->>AP: append_progress(task_id, kind, summary, at, meta)
-    AP->>T: 校验 task_id 存在
-    T-->>AP: 存在
-    AP->>B: enqueue(ProgressDraft)
-    B-->>AP: 已入缓冲
-    AP-->>ACP: Ack（已受理）
-    Note over AP,M: 以下为后台批量刷写
-    F->>B: take_batch()
-    B-->>F: ProgressDraft[]
-    F->>W: begin_immediate()
-    W->>Q: next_seq() × N
-    Q-->>W: seqs
-    W->>P: 批量插入 progress_events
-    W-->>F: commit()
-    F->>B: 标记已提交
-    Note over F,M: 以下为读取
-    M->>PR: progress(task_id, since_seq, limit)
-    PR->>R: begin_read()
-    R->>P: SELECT ... WHERE task_id = ? AND seq > ? ORDER BY seq LIMIT ?
-    P-->>R: ProgressRow[]
-    R->>T: SELECT state FROM tasks WHERE task_id = ?
-    T-->>R: TaskState
-    R-->>PR: end_read()
-    PR-->>M: TaskProgressPage(events, next_seq, task_state)
+    C->>K: append_lead_trigger(user_task_id, task_id, kind, at, meta)
+    K->>K: 校验 kind 枚举、at 格式、meta 完整
+    K->>W: begin_immediate()
+    W->>U: SELECT state FROM user_tasks WHERE user_task_id = ?
+    U-->>W: state = open
+    W->>T: SELECT user_task_id FROM tasks WHERE task_id = ?
+    T-->>W: 任务所属 user_task_id
+    W->>W: 校验用户任务 open 且归属一致
+    W->>L: INSERT lead_triggers(..., delivered_at=NULL)
+    L-->>W: seq
+    W-->>K: commit()
+    K->>A: emit(AuditRecord(layer=ledger, kind=append_lead_trigger))
+    K-->>C: LeadTrigger(seq, user_task_id, task_id, kind, at, None)
 ```
 
-1. ACP 客户端把 `task_id`、`kind`、`summary`、`at` 与 `RequestMeta` 交给 `append_progress`。
-2. `append_progress` 按 `task_id` 读 `tasks`，确认任务存在；这是读，不开写事务。
-3. `tasks` 返回「存在」或空；空则返回 `not_found`，不入缓冲。
-4. `append_progress` 把 `ProgressDraft` 放进 `progress_buffer`；如果缓冲已满（`progress_batch_size`），先触发一次同步刷写并等待，形成背压。
-5. `progress_buffer` 返回「已入缓冲」。
-6. `append_progress` 把 `Ack` 返回给 ACP 客户端；此时**尚未落盘**。
-7. 后台 `flush_progress` 在 `progress_flush_ms` 到点或缓冲满时醒来，向 `progress_buffer` 取一批草稿。
-8. `progress_buffer` 返回本批 `ProgressDraft[]`。
-9. `flush_progress` 调 `write_tx` 开 `BEGIN IMMEDIATE` 写事务。
-10. 在事务里按本批行数 N 调 `next_seq()` N 次，为每条进度分配序号；同一事务内取号，提交后连续。
-11. `seq_counter` 返回 N 个 `seq`。
-12. 用这些 `seq` 向 `progress_events` 批量插入 `task_id`、`kind`、`summary`、`at`。
-13. `write_tx` 提交事务；一批只做一次 `COMMIT` 与 fsync。
-14. `flush_progress` 通知 `progress_buffer` 本批已提交，缓冲移除这些草稿。
-15. 另一次调用：MCP `task_progress` 把 `task_id`、`since_seq`、`limit` 交给 `progress`。
-16. `progress` 借只读连接，开 `begin_read()` 读事务。
-17. 在读事务里查 `progress_events`：`task_id` 相等、`seq > since_seq`，按 `seq` 升序取最多 `limit` 行。
-18. `progress_events` 返回 `ProgressRow[]`。
-19. 在同一个读事务里查 `tasks.state`，保证进度与状态来自同一快照。
-20. `tasks` 返回当前 `TaskState`。
-21. `read_tx` 结束读事务，把行与状态交回 `progress`。
-22. `progress` 计算 `next_seq = max(since_seq, 最大 seq)`，把 `TaskProgressPage` 返回给 `task_progress`；最近一批可能还没刷写，读不到时稍后重试。
+1. 输入：调度核心把 `user_task_id`、`task_id`、`kind`、`at` 与 `meta` 交给 `append_lead_trigger`；输出：调用进入账本。
+2. 输入：第 1 步的参数；处理：校验 `kind` 属于四种枚举、`at` 格式、整数编号与 `meta` 完整，参数错误在开事务前返回 `invalid_argument`；输出：参数通过。
+3. 输入：第 2 步的校验结果；处理：在共享写锁内执行 `BEGIN IMMEDIATE`；输出：`WriteTx`。
+4. 输入：第 3 步的事务与第 1 步的 `user_task_id`；处理：读取用户任务当前状态；输出：`state`。
+5. 输入：第 4 步的读取；处理：成功路径下状态为 `open`（不存在或已结束的分支不画）；输出：状态值。
+6. 输入：第 3 步的事务与第 1 步的 `task_id`；处理：读取任务的所属用户任务；输出：`tasks.user_task_id`。
+7. 输入：第 6 步的查询；处理：数据库返回任务的 `user_task_id`（不存在返回 `not_found` 的分支不画）；输出：归属值。
+8. 输入：第 5 步的状态与第 7 步的归属；处理：校验用户任务为 `open` 且与第 1 步的 `user_task_id` 一致；输出：允许插入。
+9. 输入：第 8 步的允许与第 1 步的参数；处理：插入 `lead_triggers`（`user_task_id`、`task_id`、`kind`、`at`、`delivered_at = NULL`），`seq` 由本表自增；输出：待分配的 `seq`。
+10. 输入：第 9 步的插入；处理：`lead_triggers` 自增分配 `seq`；输出：新序号。
+11. 输入：第 9、10 步的写入；处理：`COMMIT`；输出：提交成功。
+12. 输入：第 11 步的提交结果与第 1 步的 `meta`；处理：投递 `AuditRecord(layer=ledger, kind=append_lead_trigger)`；输出：审计入队。
+13. 输入：第 9、10 步的行与第 1 步的参数；处理：组装 `LeadTrigger`（`delivered_at = None`）并返回；输出：调度核心得到触发行。
 
-### 8.7 append_message
-
-过程：一次消息入收件箱；调用方：MCP `peer_send`；输入：`PeerMessage`、`RequestMeta`；输出：新消息的 `Seq`。
+### 8.12 pending_lead_triggers
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as MCP peer_send
-    participant L as append_message
-    participant W as write_tx
-    participant T as tasks
-    participant M as peer_messages
-    participant Q as seq_counter
-
-    C->>L: append_message(PeerMessage, meta)
-    L->>W: begin_immediate()
-    W->>T: 校验 task_id 存在且非终态
-    T-->>W: Task(state)
-    W->>M: 按 message_id 查重
-    M-->>W: 无重复
-    W->>Q: next_seq()
-    Q-->>W: seq
-    W->>M: 插入 peer_messages(read_at=NULL)
-    W-->>L: commit()
-    L-->>C: Seq
-```
-
-1. MCP `peer_send` 把 `PeerMessage`（含 `message_id`、`task_id`、发送方、接收方、正文）与 `RequestMeta` 交给 `append_message`。
-2. `append_message` 调 `write_tx` 开写事务。
-3. 在事务里按 `task_id` 查 `tasks`，确认任务存在且不是终态；终态任务返回 `conflict`。
-4. `tasks` 返回 `Task(state)`。
-5. `append_message` 按 `message_id` 查 `peer_messages`；已存在且字段相同则走幂等返回，字段不同返回 `conflict`。
-6. `peer_messages` 返回「无重复」。
-7. `append_message` 调 `next_seq()` 为消息取号。
-8. `seq_counter` 返回新 `seq`。
-9. 用这个 `seq` 向 `peer_messages` 插入一行，`read_at = NULL`、`replied_at = NULL`。
-10. `write_tx` 提交事务，把结果交回 `append_message`。
-11. `append_message` 把 `Seq` 返回给 `peer_send`，供它唤醒收件箱等待者。
-
-### 8.8 inbox
-
-过程：一次取未读并标记已读；调用方：MCP `peer_inbox`；输入：`InboxQuery` 与 `RequestMeta`；输出：`InboxPage`。
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as MCP peer_inbox
-    participant L as inbox
-    participant W as write_tx
-    participant M as peer_messages
-
-    C->>L: inbox(InboxQuery, meta, limit)
-    L->>L: 校验 actor = recipient
-    L->>W: begin_immediate()
-    W->>M: SELECT 未读 ... LIMIT ?
-    M-->>W: MessageRow[]
-    W->>M: UPDATE read_at
-    W->>M: count 剩余未读
-    M-->>W: remaining
-    W-->>L: commit()
-    L->>L: 计算 next_seq
-    L-->>C: InboxPage
-```
-
-1. MCP `peer_inbox` 把 `InboxQuery`、`RequestMeta` 与 `limit` 交给 `inbox`。
-2. `inbox` 校验 `query.recipient` 等于 `meta.actor`；不等就返回 `denied`，不查库。
-3. `inbox` 调 `write_tx` 开写事务，因为要标记已读。
-4. 在事务里查 `peer_messages`：`recipient` 相等、`read_at IS NULL`、`seq > since_seq`，按 `seq` 升序取最多 `limit` 行。
-5. `peer_messages` 返回 `MessageRow[]`。
-6. 对本次返回的 `seq` 集合执行 `UPDATE`，把 `read_at` 设为当前时间；空结果时不更新。
-7. 在同一个事务里统计剩余未读：`recipient` 相等、`read_at IS NULL`、`seq > max(since_seq, 本批最大 seq)`；没有消息时用 `since_seq`。
-8. `peer_messages` 返回 `remaining`。
-9. `write_tx` 提交事务，把消息行与剩余数交回 `inbox`。
-10. `inbox` 计算 `next_seq = max(since_seq, 本次返回的最大 seq)`；没有消息时等于 `since_seq`。
-11. `inbox` 把 `InboxPage(messages, next_seq, remaining)` 返回给 `peer_inbox`。
-
-### 8.9 reply
-
-过程：一次回复并闭环原请求；调用方：MCP `peer_reply`；输入：`MessageId`、正文、`RequestMeta`、`at`；输出：回复消息的 `Seq`。
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as MCP peer_reply
-    participant L as reply
-    participant W as write_tx
-    participant M as peer_messages
-    participant Q as seq_counter
-
-    C->>L: reply(message_id, body, meta, at)
-    L->>W: begin_immediate()
-    W->>M: 读原消息
-    M-->>W: MessageRow
-    W->>W: 校验 actor=recipient、kind=request、未回复
-    W->>M: 标记 replied_at / reply_seq / reply_hash
-    W->>Q: next_seq()
-    Q-->>W: seq
-    W->>M: 插入 reply 行
-    W-->>L: commit()
-    L-->>C: Seq
-```
-
-1. MCP `peer_reply` 把 `message_id`、回复正文、`RequestMeta` 与 `at` 交给 `reply`。
-2. `reply` 调 `write_tx` 开写事务。
-3. 在事务里按 `message_id` 读原消息。
-4. `peer_messages` 返回 `MessageRow`。
-5. `reply` 校验 `meta.actor` 等于原消息的 `recipient`、原消息 `kind = request`；若已回复，比较本次正文哈希与 `reply_hash`，相同则走幂等返回，不同则返回 `conflict`。
-6. 校验通过后先标记原消息：`replied_at = at`、`reply_seq` 等新回复号（下一步取到后再回填）、`reply_hash = 正文哈希`。
-7. `reply` 调 `next_seq()` 为回复消息取号。
-8. `seq_counter` 返回新 `seq`。
-9. 用这个 `seq` 向 `peer_messages` 插入回复行：`message_id = rep-{seq}`、`sender = meta.actor`、`recipient = 原 sender`、`kind = reply`、`refs` 含原 `message_id`，并把原消息的 `reply_seq` 回填为这个 `seq`。
-10. `write_tx` 提交事务，把结果交回 `reply`。
-11. `reply` 把回复消息的 `Seq` 返回给 `peer_reply`，供它唤醒原发送方。
-
-### 8.10 append_event
-
-过程：一次外部事件入库；调用方：事件入口；输入：类型、来源、任务号、载荷、发生时间、收到时间、`RequestMeta`；输出：`ExternalEvent`。
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as 事件入口
-    participant L as append_event
-    participant W as write_tx
-    participant T as tasks
-    participant Q as seq_counter
-    participant E as external_events
-
-    C->>L: append_event(type, source, task_id, payload, occurred_at, received_at, meta)
-    L->>L: 计算 payload_hash，超限只留哈希
-    L->>W: begin_immediate()
-    W->>T: task_id 非空时校验任务
-    T-->>W: 存在
-    W->>Q: next_seq()
-    Q-->>W: seq
-    W->>E: 插入 external_events(event_id = evt-{seq}, occurred_at, received_at)
-    W-->>L: commit()
-    L-->>C: ExternalEvent(seq)
-```
-
-1. 事件入口把 `type`、`source`、`task_id`、`payload`、`occurred_at`、`received_at` 与 `RequestMeta` 交给 `append_event`。
-2. `append_event` 用 5.5 的规范 JSON 计算 `payload_hash`；载荷超过 16 KiB 时只保留哈希，`payload` 置空，并在返回的 `ExternalEvent` 里保留 `payload_hash`，事件入口据此归档原文。
-3. `append_event` 调 `write_tx` 开写事务。
-4. 在事务里：`task_id` 非空时查 `tasks` 确认任务存在；不存在返回 `not_found`。
-5. `tasks` 返回「存在」。
-6. `append_event` 调 `next_seq()` 为事件取号。
-7. `seq_counter` 返回新 `seq`。
-8. 用这个 `seq` 向 `external_events` 插入一行，`event_id = evt-{seq}`，写入 `type`、`source`、`task_id`、`payload_hash`、`payload`、`occurred_at`、`received_at`。
-9. `write_tx` 提交事务，把结果交回 `append_event`。
-10. `append_event` 把 `ExternalEvent(seq, event_id, payload_hash, ...)` 返回给事件入口。
-
-### 8.11 event_page
-
-过程：一次按游标取事件；调用方：MCP `event_inbox`（无过滤时 `consume = True`）或 `event_list`（`consume = False`）；输入：`EventQuery`、`RequestMeta`、`consume`、`limit`；输出：`EventPage`。
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as MCP event_inbox / event_list
-    participant L as event_page
-    participant W as write_tx
-    participant E as external_events
-    participant K as agent_event_cursors
-
-    C->>L: event_page(EventQuery, meta, consume, limit)
-    L->>W: begin_immediate()
-    W->>E: SELECT ... WHERE types / task_id / source / seq LIMIT ? + 1
-    E-->>W: EventRow[]
-    W->>K: consume=true 且无过滤时推进游标
-    K-->>W: last_seq
-    W->>E: count 剩余匹配
-    E-->>W: remaining
-    W-->>L: commit()
-    L->>L: 计算 next_seq
-    L-->>C: EventPage
-```
-
-1. MCP `event_inbox` 或 `event_list` 把 `EventQuery`、`RequestMeta`、`consume` 与 `limit` 交给 `event_page`。
-2. `event_page` 调 `write_tx` 开写事务；即使 `consume = False` 也用写事务，保证读与（可能的）游标推进在同一路径上，代价是事件查询不并发。
-3. 在事务里按 `types`、`task_id`、`source`、`seq > since_seq` 过滤，按 `seq` 升序取 `limit + 1` 行。
-4. `external_events` 返回最多 `limit + 1` 行。
-5. 仅当 `consume = True` 且 `types` 为空、`task_id` 为 `None`、`source` 为 `None` 时，把 `agent_event_cursors` 中该 Agent 的行推进到 `max(现有 last_seq, 本次返回的最大 seq)`，并写 `updated_at`；没有行则插入一行。带过滤的查询不写游标。
-6. `agent_event_cursors` 返回推进后的 `last_seq`。
-7. 在同一个事务里统计过滤条件下 `seq > max(since_seq, 本批最大 seq)` 的剩余条数；没有事件时用 `since_seq`。
-8. `external_events` 返回 `remaining`。
-9. `write_tx` 提交事务，把事件行、`last_seq` 与剩余数交回 `event_page`。
-10. `event_page` 计算 `next_seq = max(since_seq, 本次返回的最大 seq)`；没有事件时等于 `since_seq`。
-11. `event_page` 把 `EventPage(events, next_seq, remaining)` 返回给调用方。
-
-### 8.12 unread
-
-过程：一次未读计数；调用方：MCP 工具面的 `inject_unread`；输入：`AgentId`；输出：`UnreadCounts`。
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as MCP inject_unread
-    participant L as unread
+    participant C as 调度核心
+    participant K as pending_lead_triggers
     participant R as read_tx
-    participant M as peer_messages
-    participant K as agent_event_cursors
-    participant E as external_events
+    participant L as lead_triggers
 
-    C->>L: unread(agent_id)
-    L->>R: begin_read()
-    R->>M: count 未读 peer
-    M-->>R: peer_count
-    R->>K: 读事件游标
-    K-->>R: last_seq
-    R->>E: count seq > last_seq
-    E-->>R: event_count
-    R-->>L: end_read()
-    L-->>C: UnreadCounts
+    C->>K: pending_lead_triggers(limit)
+    K->>K: 校验并夹取 limit
+    K->>R: begin_read()
+    R->>L: SELECT l.* JOIN user_tasks u ON l.user_task_id = u.user_task_id WHERE l.delivered_at IS NULL AND u.state = open ORDER BY l.seq LIMIT ?
+    L-->>R: LeadTriggerRow[]
+    R-->>K: end_read()
+    K-->>C: tuple[LeadTrigger, ...]
 ```
 
-1. MCP 工具面的 `inject_unread` 把 `agent_id` 交给 `unread`。
-2. `unread` 借只读连接，开 `begin_read()` 读事务。
-3. 在读事务里统计 `peer_messages`：`recipient = agent_id`、`read_at IS NULL`。
-4. `peer_messages` 返回 `peer_count`。
-5. 在同一个读事务里读 `agent_event_cursors` 的 `last_seq`；没有行视为 `0`。
-6. `agent_event_cursors` 返回 `last_seq`。
-7. 统计 `external_events` 中 `seq > last_seq` 的条数。
-8. `external_events` 返回 `event_count`。
-9. `read_tx` 结束读事务。
-10. `unread` 把 `UnreadCounts(peer, event)` 返回给 `inject_unread`。
+1. 输入：调度核心把 `limit` 交给 `pending_lead_triggers`；输出：调用进入账本。
+2. 输入：第 1 步的 `limit`；处理：校验为整数并夹到 1..200（默认 50）；输出：有效条数。
+3. 输入：第 2 步的有效条数；处理：借只读连接并开启读事务；输出：`ReadTx`。
+4. 输入：第 3 步的读事务与第 2 步的条数；处理：查询 `delivered_at IS NULL` 且所属用户任务 `open` 的触发，按 `seq` 升序取前 `limit` 条；输出：行集合。
+5. 输入：第 4 步的查询；处理：数据库返回 `LeadTriggerRow[]` 或空；输出：行数据。
+6. 输入：第 5 步的结果；处理：结束读事务并归还连接；输出：快照结果。
+7. 输入：第 5、6 步的行；处理：逐行组装 `LeadTrigger` 元组（空结果返回空元组）；输出：返回给调度核心。
 
-### 8.13 result
-
-过程：一次结果读取；调用方：任务调度器（终态后组通知）或 MCP 工具面（`task.wait` 返回结果）；输入：`TaskId`；输出：`TaskResult | None`。
+### 8.13 mark_lead_trigger_delivered
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as 调度器 / MCP task_wait
-    participant L as result
-    participant R as read_tx
-    participant T as task_results
+    participant C as 调度核心
+    participant K as mark_lead_trigger_delivered
+    participant W as write_tx
+    participant L as lead_triggers
+    participant A as 审计日志
 
-    C->>L: result(task_id)
-    L->>R: begin_read()
-    R->>T: SELECT summary, refs, usage WHERE task_id = ?
-    T-->>R: ResultRow 或空
-    R-->>L: end_read()
-    L-->>C: TaskResult | None
+    C->>K: mark_lead_trigger_delivered(seq, at, meta)
+    K->>K: 校验 seq、at、meta
+    K->>W: begin_immediate()
+    W->>L: SELECT delivered_at FROM lead_triggers WHERE seq = ?
+    L-->>W: delivered_at = NULL
+    W->>W: 校验行存在；已投递则幂等成功
+    W->>L: UPDATE lead_triggers SET delivered_at = at WHERE seq = ? AND delivered_at IS NULL
+    W-->>K: commit()
+    K->>A: emit(AuditRecord(layer=ledger, kind=mark_lead_trigger_delivered))
+    K-->>C: Ack(ok=true)
 ```
 
-1. 调用方（任务调度器在 `release_agent` 的 `done` 分支，或 MCP 工具面的 `task_wait` 在任务终态时）把 `task_id` 交给 `result`。
-2. `result` 从只读连接池借连接，开 `begin_read()` 读事务。
-3. 在读事务里按 `task_id` 查 `task_results` 一行，取 `summary`、`refs`、`usage`。
-4. `task_results` 返回一行 `ResultRow`，或空结果。
-5. `read_tx` 结束读事务，把行交回 `result`。
-6. `result` 把行组装成 `TaskResult` 返回；空结果返回 `None`，由调用方自行决定是「还没交结果」还是「任务不存在」。
+1. 输入：调度核心把 `seq`、`at` 与 `meta` 交给 `mark_lead_trigger_delivered`；输出：调用进入账本。
+2. 输入：第 1 步的参数；处理：校验 `seq` 为正整数、`at` 格式与 `meta` 完整，参数错误在开事务前返回 `invalid_argument`；输出：参数通过。
+3. 输入：第 2 步的校验结果；处理：在共享写锁内执行 `BEGIN IMMEDIATE`；输出：`WriteTx`。
+4. 输入：第 3 步的事务与第 1 步的 `seq`；处理：读取该触发的 `delivered_at`；输出：字段值或空。
+5. 输入：第 4 步的查询；处理：成功路径下 `delivered_at` 为 `NULL`（不存在返回 `not_found`、已投递走幂等成功，分支不画）；输出：待投递状态。
+6. 输入：第 5 步的字段；处理：确认行存在且尚未投递；若已投递则直接返回 `Ack(ok=true)` 而不写库、不写审计；输出：允许更新。
+7. 输入：第 6 步的允许与第 1 步的 `at`；处理：把 `delivered_at` 设为 `at`（条件 `delivered_at IS NULL`）；输出：待提交的更新。
+8. 输入：第 7 步的更新；处理：`COMMIT`；输出：提交成功。
+9. 输入：第 8 步的提交结果与第 1 步的 `meta`；处理：投递 `AuditRecord(layer=ledger, kind=mark_lead_trigger_delivered)`；输出：审计入队。
+10. 输入：第 8 步的提交结果；处理：返回 `Ack(ok=true, error=None)`；输出：调度核心得到成功回执。
 
 ## 9. 处理流程
 
-### 9.1 一次写请求的处理流程
+### 9.1 一次写接口调用
 
 ```mermaid
 flowchart TD
-    A["收到写接口调用"] --> B{"参数、时间、配额合法？"}
-    B -- 否 --> E1["invalid_argument，未开事务"]
-    B -- 是 --> C["BEGIN IMMEDIATE"]
-    C --> D{"目标行存在且状态允许？"}
-    D -- 否 --> E2["ROLLBACK，返回 not_found / conflict / denied"]
-    D -- 是 --> F{"唯一约束冲突？"}
-    F -- 是 --> E2
-    F -- 否 --> G["需要新行时 next_seq()"]
-    G --> H["写 tasks / task_events / task_results / peer_messages / external_events / progress_events"]
-    H --> I["COMMIT"]
-    I --> J{"是任务状态迁移？"}
-    J -- 是 --> K["emit AuditRecord(layer=hub)"]
-    J -- 否 --> L["返回结果"]
-    K --> L
+    A["收到写接口调用"] --> B{"参数类型、配额、时间格式合法？"}
+    B -- 否 --> E1["返回 invalid_argument；未开事务"]
+    B -- 是 --> C["BEGIN IMMEDIATE（共享写锁）"]
+    C --> D{"目标行存在、状态与关系允许？"}
+    D -- 否 --> E2["ROLLBACK；返回 not_found 或 conflict"]
+    D -- "幂等命中，无需写入" --> E3["结束事务；返回既有结果或 Ack(ok=true)"]
+    D -- 是 --> F["INSERT / UPDATE 目标表；追加表 seq 由本表自增"]
+    F --> G{"C1、C2、CHECK 与唯一约束通过？"}
+    G -- 否 --> E2
+    G -- 是 --> H["COMMIT"]
+    H --> I["emit AuditRecord(layer=ledger)"]
+    I --> J["返回 UserTask / Task / TaskEvent / LeadTrigger / Ack"]
+    C --> E4["写锁超时、IO 失败、磁盘满：ROLLBACK，返回 unavailable"]
+    F --> E4
+    H --> E4
 ```
 
-`append_progress` 不走这条主流程：它只做参数与任务存在校验，然后把草稿入缓冲；真正的写入由 `flush_progress` 按 8.6 批量执行。其余写接口按上面的流程一次调用一个事务。
-
-### 9.2 启动与恢复
+### 9.2 一次读接口调用
 
 ```mermaid
 flowchart TD
-    A["open_db()"] --> B{"库文件存在？"}
-    B -- 否 --> C["建目录与库、建表、user_version = 1"]
-    B -- 是 --> D["quick_check"]
-    D -- 失败 --> E["拒绝启动：unavailable，不删库重建"]
-    D -- 通过 --> F{"user_version"}
-    F -- 低于当前 --> G["先备份再按序迁移"]
-    F -- 等于当前 --> H["打开写连接与只读连接"]
-    F -- 高于当前 --> E
-    G --> H
-    H --> I["调度器调 unfinished()"]
-    I --> J["返回 queued / running / blocked 任务"]
-    J --> K["调度器决定：重派、置 failed 或置 cancelled"]
-    K --> L["账本只执行 transition，不自行判定"]
+    A["收到读接口调用"] --> B{"参数与游标合法？"}
+    B -- 否 --> E1["返回 invalid_argument"]
+    B -- 是 --> C["开启读事务（只读快照）"]
+    C --> D["按过滤条件查询目标表"]
+    D --> E{"查询或存储失败？"}
+    E -- 是 --> E2["结束事务；返回 unavailable 或 internal"]
+    E -- 否 --> F["组装结果；不存在或空结果返回 None 或空页"]
+    F --> G["结束读事务并归还连接"]
+    G --> H["返回 UserTask / Task / TaskResult / tuple / TaskListPage"]
 ```
 
-### 9.3 维护与保留
+### 9.3 共享存储打开与校验
 
 ```mermaid
 flowchart TD
-    A["maintain(now, ...)"] --> A2["flush_progress()"]
-    A2 --> B["删 progress_events：at < now - 7d"]
-    B --> C["删 peer_messages：read_at 非空且 < now - 30d"]
-    C --> D["删 external_events：occurred_at < now - 30d"]
-    D --> E{"full_check？"}
-    E -- 是 --> F["PRAGMA integrity_check"]
-    E -- 否 --> G["跳过全量检查"]
-    F --> H["wal_checkpoint(TRUNCATE)"]
-    G --> H
-    H --> I["返回 MaintenanceReport"]
+    A["装配层按启动顺序初始化任务账本"] --> B["确保 state 目录存在（0700）"]
+    B --> C["打开 state/hub.db 共享写连接与只读连接"]
+    C --> D["设置 PRAGMA：WAL、synchronous=FULL、foreign_keys=ON、busy_timeout"]
+    D --> E["PRAGMA quick_check"]
+    E -- 失败 --> X["拒绝启动：unavailable；不删库重建"]
+    E -- 通过 --> F{"PRAGMA user_version"}
+    F -- "0 且无业务表" --> G["一个事务建 5 张表与索引；置 user_version=1"]
+    F -- "1" --> H["校验 5 张表与索引存在"]
+    H -- 缺失或不一致 --> X
+    H -- 通过 --> I["返回共享 StorageHandle"]
+    G --> I
+    F -- "其他版本" --> X
+    I --> J["注册表复用同一 StorageHandle 与写锁"]
+    I --> K["不改 user_tasks / tasks 业务状态；不补投 lead_triggers"]
 ```
 
-### 9.4 游标与未读规则
+### 9.4 用户任务结束与触发投递边界
 
-- **游标取本批最大值**，不取全局计数器：`next_seq = max(since_seq, 本批最大 seq)`。空批返回输入 `since_seq`，这样调用方不会跳过下一批；C4「`next_seq` 只增不减」由 `max` 保证。这是已定口径：游标代表「实际读到哪」，空批不前进，避免调用方把「全库水位前进」误判成「有新事件」；两种口径都不漏行，但不改成全局计数器。
-- **剩余数按同一过滤条件算**：`remaining` 统计 `seq > next_seq` 且满足 `recipient` / `types` / `task_id` / `source` 的行，不是全库未读。
-- **同侪未读按行标记**：`inbox` 取走即写 `read_at`，未读计数是 `read_at IS NULL` 的行数；不需要单独的游标表。
-- **外部事件未读按 Agent 游标**：`agent_event_cursors.last_seq` 是「这个 Agent 看到的全局事件上界」，只有**不带** `types` / `task_id` / `source` 的 `event.inbox` 推进；带过滤的查询用调用方传的 `since_seq`，不写游标，`unread.event` 保持全量口径。这样不会因为先查一种类型或一个来源而跳过另一种历史事件。
-- **长轮询不在这里**：账本不做等待与唤醒；MCP 工具面在空批之后挂起，事件或消息到达时由写入方拿到新 `seq` 去唤醒。账本只保证「新行一定拿到更大的 `seq`」。
-- **投递语义是 at-most-once**：`inbox` 返回即标记、不带过滤的 `event.inbox` 返回即推进游标；提交后响应丢失，这一批不会重投。消息与事件是协作提示，不是权威状态；需要补信息时由任务重试或 lead 重新询问。带过滤的事件查询不写游标，响应丢失只会重复读、不会漏。
-- **过滤与游标已定**：带过滤的事件读取是「游标由调用方自己用 `next_seq` 维护」，账本不替它记；如果将来需要按类型独立未读，再按（Agent，事件类型）拆游标，见 13.1 的事件游标决策。
+```mermaid
+flowchart TD
+    A["finish_user_task(user_task_id, outcome)"] --> B{"outcome 为 done 或 cancelled？"}
+    B -- 否 --> E1["Ack(ok=false, invalid_argument)"]
+    B -- 是 --> C{"用户任务存在？"}
+    C -- 否 --> E2["Ack(ok=false, not_found)"]
+    C -- 是 --> D{"当前状态"}
+    D -- "已是同一终态" --> E3["Ack(ok=true)；不写库、不写审计"]
+    D -- "已是其他终态" --> E4["Ack(ok=false, conflict)"]
+    D -- open --> E{"存在 queued / running / blocked 子任务？"}
+    E -- 是 --> E5["Ack(ok=false, conflict)"]
+    E -- 否 --> F["写 user_tasks.state=outcome、updated_at"]
+    F --> G["提交并写审计"]
+    G --> H["Ack(ok=true)"]
+    H --> I["之后 create_task 与 append_lead_trigger 返回 conflict"]
+    H --> J["pending_lead_triggers 不再返回该用户任务的触发"]
+```
 
 ## 10. 审计
 
-账本只为**任务状态迁移**写审计，不为每次进度、消息、事件写入写审计；后者由各自的生产者按 `structure.md` 的审计表负责，避免同一次动作出现两条不同视角的记录。
+账本只为自己实际写入的事务投递审计记录；读接口不写审计。审计通过审计日志的 `emit(AuditRecord)`，`layer = ledger`。
 
-| 字段 | 取值 |
-| --- | --- |
-| `layer` | `hub` |
-| `kind` | `ledger.create` / `ledger.transition` / `ledger.complete` |
-| `actor` | `meta.actor`（建任务时通常是 lead 侧工具面，迁移时是调度器或 `task_cancel`） |
-| `target` | `ledger` |
-| `task_id` | 本次迁移的任务号 |
-| `trace_id` | `meta.trace_id`，与 MCP 工具面的 `tools/call` 记录可对上 |
-| `direction` | `internal` |
-| `method` | 接口名，如 `transition` |
-| `args` | `{table, action, task_id, from_state, to_state, seq}`，不含任务正文 |
-| `result` | `ok`（失败由调用方写） |
-| `duration_ms` | 写事务从 `BEGIN IMMEDIATE` 到 `COMMIT` 的耗时 |
+| 接口 / `kind` | 触发时机 | `task_id` | `user_task_id` | `args` 要点 |
+| --- | --- | --- | --- | --- |
+| `open_user_task` | `user_tasks` 插入提交后 | `None` | 新编号 | `state = open`、`request_bytes` |
+| `finish_user_task` | 用户任务状态更新提交后 | `None` | 目标编号 | `from_state`、`to_state` |
+| `create_task` | `tasks` 与首条 `task_events` 提交后 | 新任务号 | 所属用户任务 | `state = queued`、`task_events.seq` |
+| `transition` | `tasks` 更新与 `task_events` 提交后 | 任务号 | 任务所属用户任务 | `from_state`、`to_state`、`cause`、`task_events.seq` |
+| `attach_result` | `tasks` 结果与 `done` 事件提交后 | 任务号 | 任务所属用户任务 | `from_state`、`to_state`、`summary_bytes`、`refs_count`、`usage_key_count`、`task_events.seq` |
+| `append_lead_trigger` | `lead_triggers` 插入提交后 | 任务号 | 用户任务号 | `kind`、`lead_triggers.seq` |
+| `mark_lead_trigger_delivered` | `delivered_at` 首次写入提交后 | 任务号 | 用户任务号 | `seq`、`delivered_at` |
 
 规则：
 
-- 只在 `COMMIT` 成功后投递；投递失败不回滚业务写入，但审计日志会按自己的背压与兜底策略处理，账本不重试。
-- 读接口（`task`、`result`、`events`、`page`、`progress`、`inbox`、`event_page`、`unread`、`unfinished`）不写审计，因此不带 `trace_id`；它们随调用方的 `tools/call` 记录留痕，账本不重复记。
-- 调度器自己也会写 `layer = sched` 的派发记录；账本的 `layer = hub` 记录是「状态已落库」的视角，两者用同一个 `trace_id` 串起来，不互相替代。
-- 审计里不出现 `goal`、`acceptance`、`summary`、`body` 等正文；需要正文时看任务结果或收件箱，不在审计里重复。
-- 失败（`invalid_argument`、`conflict`、`denied`）不在这里写；MCP 工具面按每次 `tools/call` 写一条带错误码的记录，避免一次失败出现两条审计。
+- 通用字段：`layer = ledger`、`actor = meta.actor`、`target = "ledger"`、`direction = internal`、`method = None`、`result = ok`、`trace_id = meta.trace_id`；`duration_ms` 为写事务耗时。`seq`、`prev_hash`、`hash`、`args_hash` 由审计日志的 `emit` 覆盖与重算，账本不填。
+- 只在 `COMMIT` 成功且本次调用实际改写了行时投递；幂等命中（同一终态重复 `finish_user_task`、同结果重复 `attach_result`、已投递重复 `mark_lead_trigger_delivered`）不写库也不追加账本审计；`invalid_argument` / `not_found` / `conflict` 等失败由失败调用方（如 MCP 工具面）在自己的层记录，账本不重复记。
+- 审计里不写入 `request`、`goal`、`acceptance`、`summary`、`refs` 等正文；`request_bytes`、`summary_bytes`、`refs_count` 只记长度或数量；状态迁移的短 `cause` 按结构图要求保留。
+- 投递失败不回滚已提交的业务数据；账本不重试、不等待 `flush`。审计写盘失败的处理归审计日志组件，不静默丢失由它负责。
+- 读接口不写审计；它们随调用方的 `tools/call` 或调度记录留痕，账本不重复记。调度核心自己的 `sched` / `lead` 层记录与账本 `ledger` 层使用同一 `trace_id` 串联，互不替代。
 
 ## 11. 测试要点
 
 | 层次 | 用例 |
 | --- | --- |
-| 状态机 | 5.7 的每条允许边都能走通；每条禁止边都返回 `conflict`；终态不能再迁移；`queued → queued` 不增加 `attempts` |
-| C2 | 同一 `assignee` 已有 `running` 或 `blocked` 任务时，第二个 `transition(to = running)` 返回 `conflict`；索引在并发下仍生效 |
-| 序号 | 事务回滚后 `seq` 不被消耗；并发追加时序号唯一且严格递增；保留期清理不回收序号 |
-| 分页 | 同一 `updated_at` 的多行按 `task_id` 稳定排序；游标翻页不重不漏；非法游标返回 `invalid_argument` |
-| 配额 | 8 KiB / 2 KiB / 16 KiB / 4 KiB / 32 项 / 200 条边界；超限返回 `invalid_argument`；`payload` 超限只留哈希 |
-| 时间 | 非 UTC、无 `Z`、格式错、`deadline` 不晚于创建时间都被拒；`transition.at` 早于 `updated_at` 被拒 |
-| 幂等 | 同一 `message_id` 重复入箱返回同一 `seq`；同一 `(message_id, body)` 重复回复返回同一 `seq`；`done` 上同一结果哈希返回首次事件、不同哈希返回 `conflict` |
-| 收件箱 | `inbox` 返回与标记已读在同一事务；重复调用取下一批；`remaining` 与 `next_seq` 一致；`recipient` 与 `actor` 不一致返回 `denied` |
-| 事件 | 不带过滤的 `event.inbox` 推进游标；带 `types` / `task_id` 的查询与 `event.list` 都不推进；`unread.event` 只在全局游标推进后下降 |
-| 投递 | `inbox` 返回即标记、响应丢失不重投；不带过滤的 `event.inbox` 同样；带过滤查询不写游标、可重复读 |
-| 进度批量 | `append_progress` 返回 `Ack` 时未落盘；满 1000 条或 200 ms 后由 `flush_progress` 一次提交；flush 后 `progress` 可见；崩溃丢最后一批；缓冲满背压不丢事件；关闭、维护、备份前先 flush |
-| 迁移 | 旧版本库按序迁移；迁移前有 `VACUUM INTO` 备份；失败回滚并拒绝启动；`user_version` 高于当前拒绝启动；迁移后 `quick_check` 与关键查询通过 |
-| 未读 | `unread` 的 `peer` 与 `event` 分别对应未读行与游标之后的行；没有游标视为 0 |
-| 结果只读 | `result` 对未交结果的任务返回 `None`，对 `done` 返回与 `attach_result` 写入一致的字段；不写审计、不改状态；`unavailable` 与 `task` 一致 |
-| 终态通知 | `sender = hub`、`recipient = lead`、`kind = inform` 的消息允许挂到终态任务上并返回 `Seq`；其它发送方/接收方组合挂终态任务仍返回 `conflict` |
-| 恢复 | 用含 `queued` / `running` / `blocked` 的库启动，`unfinished` 全部列出；`open_db` 不自动改状态；`quick_check` 失败时拒绝启动 |
-| 备份 | 用 SQLite 在线备份恢复到新文件后能正常打开；不提供审计重建接口 |
-| 维护 | 保留期边界（刚过期、刚进保留期）；只删旁路行，不删任务与状态事件；检查点后 WAL 被截断 |
-| 依赖 | 库不可写、磁盘满、只读文件时返回 `unavailable` 而不是抛裸异常；不留下半行 |
-| 契约 | 每次成功迁移恰好一条审计；审计不含正文；`trace_id` 与调用方一致；DB 文件权限 `0600` |
+| 表与 schema | 新库打开时建齐 5 张表与 9 条索引并置 `user_version = 1`；版本不符、缺表、`quick_check` 失败都拒绝启动；库中不存在独立结果表、消息表、进度表、事件表、事件游标表或全局序号表 |
+| 共享存储 | 账本与注册表打开同一文件并共用一把写锁/写连接；注册表不另开写连接；外部只读连接只读且能看到已提交状态；`agents` 业务行由注册表操作 |
+| 打开行为 | 打开含 `running` / `blocked` 任务的库时不改任务状态、不追加事件、不补投触发；不自动创建或重建会话 |
+| 用户任务 | `open_user_task` 原样保存超长 `request`（含多字节字符），不截断；空串返回 `invalid_argument`；`finish_user_task` 在仍有 `queued` / `running` / `blocked` 子任务时返回 `conflict`；同 outcome 重复提交成功且不写库；不同 outcome 返回 `conflict`；结束后 `create_task` 与 `append_lead_trigger` 返回 `conflict`；读写用户任务原文逐字节一致 |
+| 建任务 | 用户任务不存在返回 `not_found`；非 `open` 返回 `conflict`；配额 8 KiB / 2 KiB 边界；`deadline` 不晚于创建时间返回 `invalid_argument`；成功时 `state = queued`、`assignee = NULL`、`attempts = 0`、三个 `result_*` 为 `NULL`，并追加一条 `NULL → queued` 事件 |
+| 状态机 | 5.7 的每条允许边都能走通；每条禁止边返回 `conflict`；终态不能再迁移；`to_state = done` 被 `transition` 拒绝；同态迁移返回 `conflict`；进入 `running` 时 `attempts` 加一；`blocked → queued` 清空 `assignee`；终态保留 `assignee` |
+| C1 / C2 | 终态任务再次 `attach_result` 或 `transition` 不产生第二个终态；同一 `assignee` 已有 `running` 或 `blocked` 任务时，第二个 `transition(running)` 撞唯一索引返回 `conflict`；索引在并发下仍生效 |
+| 结果 | `attach_result` 在 `running` 时把三个 `result_*`、`state = done` 与 `running → done` 事件写入同一事务；结果与状态不会只写一半；`summary` 为空或超 16 KiB、`refs` 超 32 或单项超 256 B 返回 `invalid_argument`；`meta.actor` 不是 `assignee` 返回 `conflict`；`done` 时 `result()` 返回与原值一致的 `TaskResult`，非 `done` 或任务不存在返回 `None` |
+| 结果幂等 | 同一 worker 对已完成任务重复提交等价 `summary` / `refs` / `usage` 时返回首次 `done` 事件，不新增事件、不写审计；结果不同返回 `conflict`；`failed` / `cancelled` 任务不能再交结果；`queued` / `blocked` 不能直接完成 |
+| 分页 | 同一 `updated_at` 的多行按 `task_id` 稳定排序；游标翻页不重不漏；非法游标返回 `invalid_argument`；`state` / `worker` / `user_task_id` 组合过滤为 AND；`worker` 只匹配 `assignee`；`limit` 夹到 1..200；不存在的用户任务返回空页；翻页不保证快照 |
+| 事件 | `events` 按 `task_events.seq` 升序返回 `seq > since_seq` 的增量；任务不存在返回空元组；`since_seq` 非法返回 `invalid_argument`；`task_events.seq` 与 `lead_triggers.seq` 独立，不参与跨表比较 |
+| lead 触发 | 只有用户任务 `open` 时 `append_lead_trigger` 成功；已结束返回 `conflict`；用户任务不存在或任务不存在返回 `not_found`；任务归属不匹配返回 `invalid_argument`；`kind` 只接受四种枚举；`pending_lead_triggers` 按 `seq` 升序、排除已投递与已结束用户任务的行；`limit` 夹取；`mark_lead_trigger_delivered` 写 `delivered_at`、重复调用幂等成功且不改首次时间、未知 `seq` 返回 `not_found` |
+| 时间与序列化 | 非 UTC、无 `Z`、格式错的时间被拒；`at` 早于 `updated_at` 被拒；`capabilities` / `result_refs` / `result_usage` 写入后从库中读出与规范化 JSON 一致；元组与数组互转；枚举按小写字符串存 |
+| 存储故障 | 写锁超时、磁盘满、库只读、IO 失败返回 `unavailable` 且不留下半行；`request` 写入被 SQLite 拒绝时返回 `unavailable` 而非截断；未预料异常返回 `internal` 且不泄露正文 |
+| 审计 | 每次实际写入恰好一条 `layer = ledger` 记录，`trace_id` 与调用方一致，`task_id` / `user_task_id` 正确；幂等命中与失败不追加账本审计；读接口不写审计；审计不含 `request` / `goal` / `acceptance` / `summary` / `refs` 正文；审计投递失败不回滚业务 |
+| 身份与权限 | `attach_result` 以 `meta.actor` 校验持有者；只读接口不按角色过滤，可见性由 MCP 工具面负责；库文件权限 `0600`、目录 `0700`；SQL 参数绑定；日志不含正文 |
 
 ## 12. 覆盖与对应
 
-### 12.1 与 structure.md 的对应
+### 12.1 structure.md 对应
 
 | structure.md 的部件或链路 | 本文对应 |
 | --- | --- |
-| 任务账本的职责：落 SQLite、供重启恢复、只存当前状态 | 1、5、7.15 |
-| 一次派活：建任务、写进度、交结果 | 7.1、7.3、7.7、8.1、8.3、8.6 |
-| 一次派活：调度器终态后读结果并投递 lead | 7.17、8.13 |
-| worker 之间通信：落消息、取未读、回复 | 7.9–7.11、8.7–8.9 |
-| 订阅与直通：事件落库、按游标补取 | 7.12–7.14、8.10–8.12、9.4 |
-| 状态、持久化与失败模式 | 5.4、5.7、9.2 |
-| 审计日志：状态迁移留痕 | 10 |
+| 任务账本：把用户任务、子任务、状态迁移、结果与 lead 触发写入 SQLite，只存当前状态 | 1、5.2、5.7、5.8、7 |
+| 一次用户任务：`user_task.open` 登记 → `task.assign` 建任务 → `task.complete` 交结果 → lead 触发 → `user_task.finish` | 7.1、7.4、7.6、7.11、7.13、8.1、8.4、8.6、8.11、8.13、9.4 |
+| 状态、持久化与失败模式：`state/hub.db` 的 5 张表、重启不自动恢复 | 5.1、5.2、5.4、1.2 |
+| worker session 丢失或关闭：任务置 `failed` 并写 lead 触发 | 5.7 的 `running` / `blocked → failed`、7.5、7.11；调用方是调度核心 |
+| 权限与人工决策：待决策写 `awaiting_decision` 触发 | 5.8、7.11、7.12 |
+| 审计日志：`layer = ledger` 的任务与用户任务迁移、结果记录 | 10 |
+| 当前 worker 状态由 `agents` 表直接查看，任务详情关联 `tasks` | 1.1、5.2（`agents` 归注册表）、5.3；账本不提供 `agents` 接口 |
+| 启动顺序：审计 → 任务账本 → 注册表 → ACP 客户端 → 调度核心 → MCP 工具面 | 2、5.1、9.3 |
 
-### 12.2 与 top_design.md 的对应
+### 12.2 top_design.md 对应
 
-| top_design 6.4 的接口 | 本文 | 说明 |
-| --- | --- | --- |
-| `create_task` | 7.1 | 增加 `meta`、`refs`、`at` |
-| `transition` | 7.2 | 增加 `meta`、`assignee` |
-| `attach_result` | 7.3 | 返回值从 `Ack` 改为 `TaskEvent`，增加 `meta`、`at` |
-| `task` | 7.4 | 一致 |
-| `result` | 7.17 | 新增只读接口；不存在或未交结果都返回 `None`，不写审计 |
-| `events` | 7.5 | 增加 200 条上限 |
-| `page` | 7.6 | 一致；`TaskFilter` 增加 `cursor`，`worker` 过滤对排队任务再匹配 `tasks.worker` |
-| 未列：同侪消息 | 7.9–7.11 | 补齐 `append_message` / `inbox` / `reply` |
-| 未列：外部事件 | 7.12–7.13 | 补齐 `append_event` / `event_page` |
-| 未列：进度 | 7.7–7.8 | 补齐 `append_progress` / `progress` |
-| 未列：未读与恢复 | 7.14–7.15 | 补齐 `unread` / `unfinished` |
-| 未列：维护 | 7.16 | 补齐 `maintain` |
-| `rebuild_from_audit` | — | 本文移除；灾备只靠 SQLite 备份，`top_design` 6.4 与 structure 已删掉该接口 |
+| top_design 内容 | 本文对应 |
+| --- | --- |
+| 6.4 的 13 个接口 | 7.1 至 7.13，签名与返回类型一致 |
+| 5.8 `UserTask` / 5.10 `TaskSpec` / 5.11 `Task` / 5.13 `TaskEvent` / 5.14 `TaskResult` | 5.2 的 `user_tasks` / `tasks` / `task_events` 与 4.7 的映射 |
+| 5.16 `TaskFilter` / 5.17 `TaskListPage` | 7.10、5.9 |
+| 5.24 `LeadTrigger` | 5.2.4、5.8、7.11 至 7.13 |
+| C1 单终态、C2 一个 Agent 最多一个活动任务 | 5.7、5.6（唯一约束冲突映射） |
+| C4 各追加表自增 `seq`、不跨表比较 | 5.2.3、5.2.4、5.4、5.9 |
+| C5 同 `(actor, client_request_id)` 重复调用返回同一结果 | 5.9 的自然幂等与 13.2 的幂等键边界 |
+| C7 lead 触发至多一条、prompt 被接受后才写 `delivered_at` | 5.8、7.11、7.13；账本只记录调用，C7 由调度核心保证 |
+| C8 结束用户任务的条件与结束后不再接受任务/不再投递触发 | 5.7、5.8、7.2、7.4、7.11、7.12 |
+| C9 每个子任务归属用户任务、`request` 不截断 | 5.2.1、5.2.2、5.5、7.1、7.4 |
+| 3、4 的类型与枚举 | 4.7、5.2、5.5、7 的参数类型 |
+| top_design 8 的错误码与 9 的配额 | 5.6、5.5、7 的各接口错误 |
 
 ### 12.3 函数覆盖表
 
-| 函数 / 元素 | 出现的图或流程 |
-| --- | --- |
-| `create_task` | 8.1 |
-| `transition` | 8.2 |
-| `attach_result` | 8.3 |
-| `task` / `events` | 8.4 |
-| `result` | 8.13 |
-| `page` | 8.5 |
-| `append_progress` / `flush_progress` / `progress` | 8.6 |
-| `append_message` | 8.7 |
-| `inbox` | 8.8 |
-| `reply` | 8.9 |
-| `append_event` | 8.10 |
-| `event_page` | 8.11 |
-| `unread` | 8.12 |
-| `unfinished` | 9.2 |
-| `maintain` | 9.3 |
-| `write_tx` / `read_tx` / `next_seq` | 8.1–8.12、9.1 |
-| `serde` / `open_db` / `close` | 3（结构图）、9.2、5.4 |
-| 审计日志 | 8.1–8.3、10 |
-| 看板导出 / CLI | 看板走 5.1 的独立只读连接；CLI 走 8.5（`page`）与 9.3（`maintain`） |
+| 接口 / 元素 | 接口规格 | 调用时序 | 其他 |
+| --- | --- | --- | --- |
+| `open_user_task` | 7.1 | 8.1 | 5.2.1、5.5、9.1 |
+| `finish_user_task` | 7.2 | 8.2 | 5.7、5.8、9.4 |
+| `user_task` | 7.3 | 8.3 | 5.9 |
+| `create_task` | 7.4 | 8.4 | 5.2.2、5.7 |
+| `transition` | 7.5 | 8.5 | 5.7、9.1 |
+| `attach_result` | 7.6 | 8.6 | 5.2.2、5.7、5.9 |
+| `task` | 7.7 | 8.7 | 4.7 |
+| `result` | 7.8 | 8.8 | 5.2.2、5.9 |
+| `events` | 7.9 | 8.9 | 5.2.3、5.9 |
+| `page` | 7.10 | 8.10 | 5.3、5.9 |
+| `append_lead_trigger` | 7.11 | 8.11 | 5.2.4、5.8 |
+| `pending_lead_triggers` | 7.12 | 8.12 | 5.3、5.8 |
+| `mark_lead_trigger_delivered` | 7.13 | 8.13 | 5.8、5.9 |
+| 共享写事务 / 写锁（`write_tx`） | 5.4 | 8.1 至 8.6、8.11、8.13 | 9.1 |
+| 共享读事务（`read_tx`） | 5.4 | 8.3、8.7 至 8.10、8.12 | 9.2 |
+| 共享打开校验（`StorageHandle` / `open`） | 4.2、5.1 | — | 9.3 |
+| 序列化（`serde`） | 5.5 | 全部读写的行互转 | 4.7 |
+| 审计投递 | 10 | 8.1、8.2、8.4、8.5、8.6、8.11、8.13 | 10 |
 
-### 12.4 与上游文档的差异
+### 12.4 与上游文档的差异与 low design 说明
 
-以下是本文与上游文档（`top_design.md`、`structure.md`、`spec.md`、`mcp_tool_surface.md`）的差异；已同步的标「已同步」，仍需上游 MR 跟进的标「待同步」，本文以账本的职责边界为准。
+**已按 golden 对齐**：
 
-- **已同步：C2 的范围**：`top_design` C2 已改为「一个 `agent_id` 同时最多持有 1 个 `running` 或 `blocked` 任务」，与本文 5.7 一致；调度器的占用与释放也按此处理。
-- **已同步：`result` 的落点**：`top_design` 6.4 已列 `result(task_id) -> TaskResult | None`；本文 7.17 / 8.13 给出明细。它只读、不写审计，与 `task` 的口径一致。
-- **已同步：终态任务上的 lead 通知**：`top_design` 6.4 已注明 `hub → lead` 的 `inform` 通知允许挂在终态任务上；本文 7.9 的例外与之一致，其余同侪消息仍拒绝终态任务。
-- **已同步：`ExternalEvent.received_at`**：`top_design` 5.20 已有 `received_at`；本文 5.2 的 `external_events` 增列、7.12 增参、8.10 写入都按它落库，值由事件入口给。
-- **已同步：`EventQuery.source`**：`top_design` 5.21 已加 `source`；本文 7.13 / 8.11 的过滤、以及「只有不带 `types` / `task_id` / `source` 的 `event.inbox` 才推进游标」按它执行。
-- **已同步：6.4 的 `meta` 与签名扩展**：top_design 6.4 已按本文补上 `create_task` / `transition` / `attach_result` / `append_progress` / `event_page` 等接口的 `meta`（以及 `refs` / `at` / `consume`），12.2 的对应表不需要再当差异处理。
-- **已同步：`PeerDelivery` 的归属**：`mcp_tool_surface` 3.7 已改成「账本只返回 `Seq`，`delivered` / `queued` / `undeliverable` 由 MCP 工具面结合注册表与任务状态判定」，与本文 7.9 / 7.11 的返回类型一致；账本不知道 Agent 是否在线。
-- **已同步：`attach_result` 的返回值**：`top_design` 6.4 已改成 `attach_result(result, meta, at) -> TaskEvent`，与本文 7.3 一致。
-- **已同步且仍保持移除：`rebuild_from_audit`**：`top_design` 6.4 已删掉这个接口，structure 也已改成「账本从 SQLite 备份恢复，审计只做追溯」；本文 5.8 与 13.1 的结论不变——灾备只靠 SQLite 在线备份，审计不做状态重建。
-- **已同步：`attempts` 的口径**：`top_design` 5.8 已改为「进入 `running` 的次数，派发重试由调度器 `dispatch_tries` 记」；本文 5.7 与之一致。
-- **已同步：账本与审计的分工**：structure 的权限时序图已把审计写到独立的审计日志；本文明确账本只在任务状态迁移后投递摘要，权限决策的审计由 ACP 客户端直接写。
-- **旧模型**：`spec.md` 里的房间、待办与 `waiting_reply` 已被 `structure.md` 的 `peer.*` 与六态状态机取代；本文只对齐 `structure.md` / `top_design.md`，不实现房间模型。
+- 持久化只保留 5 张表；账本负责 `user_tasks` / `tasks` / `task_events` / `lead_triggers`，`agents` 归注册表并与账本共用 `state/hub.db`、打开校验与写锁（datatype D1 至 D8）。
+- 结果并入 `tasks.result_*`，不建独立结果表；删除 `tasks.refs`；`seq` 改为各追加表自增，不再有全局序号；旧版的同侪消息、外部事件、进度、事件游标与消息表不进入本期 schema 和接口。
+- 接口严格取 top_design 6.4 的 13 个，没有额外方法；`Task` / `TaskSpec` / `TaskResult` / `TaskEvent` / `TaskFilter` / `TaskListPage` / `LeadTrigger` 字段与 top_design 5.x 一致。
+- 表、字段、索引、约束按 datatype 4.1 至 4.6；配额按 top_design 9；错误码按 top_design 4.6 与 8。
+- 语义按 mcp.md 与 structure.md：`task.complete` 以 `attach_result` 落结果并置 `done`；`user_task.finish` 校验活动子任务；用户任务结束后的触发不再投递；worker 轮次结束不等于完成；不引入新状态、新工具或新错误码。
+- 不再实现重启恢复、保留期清理、进度查询、worker 间通信或外部事件（proposal）；打开只做当前 schema 的建表与校验。
+
+**low design 补充与决策**：
+
+1. **共享存储打开入口**：启动顺序要求任务账本先于注册表；本文约定账本初始化时通过共享存储层打开 `state/hub.db`，按 datatype 建齐 5 张表与索引，注册表复用同一 `StorageHandle` 与写锁。共享层可拆为独立模块，接口与行为不变。
+2. **当前 schema 版本**：采用 `PRAGMA user_version = 1` 作为当前 schema 标志，只做建表与版本/表存在性校验，不做迁移、备份、修复；版本不符或 `quick_check` 失败拒绝启动。datatype 只写了「共用 schema 版本」，具体数值由本文补充。
+3. **打开不改业务状态**：不把 `running` / `blocked` 改成别的状态，不补投触发；与注册表自己复位 `agents` 行（注册表文档负责）分开。
+4. **用户任务结束与触发**：`finish_user_task` 不删除也不标记未投递的触发，由 `pending_lead_triggers` 过滤「用户任务仍为 `open`」来兑现「结束后不再投递」。被过滤的行保留在表中，本期不做保留期清理（运维边界见 proposal）。
+5. **投递标记幂等**：`mark_lead_trigger_delivered` 对已投递的重复调用返回 `Ack(ok=true)`、保留首次 `delivered_at`、不再写审计。
+6. **结果幂等**：schema 没有结果哈希列；`attach_result` 用 `summary` / `refs` / `usage` 的规范化等价比较判断重复提交，等价时返回该任务已有的 `done` 事件。重复提交要求 `meta.actor` 等于当前 `assignee`。
+7. **状态迁移边**：5.7 是账本执行的完整迁移表；同态迁移拒绝、`transition` 不接受 `to_state = done`、`blocked → failed` 用于截止时间到期或 worker session 丢失 / 关闭。`attempts` 只在进入 `running` 时加一；终态保留 `assignee`。`blocked → queued` 是账本保留的迁移边，本期末开放（无工具触发，调度核心不调用），未来启用时清空 `assignee`。
+8. **时间顺序**：`transition.at` 与首次 `attach_result.at` 不得早于任务当前 `updated_at`；`create_task.deadline` 必须晚于创建时间。这是账本的防御性校验，调用方仍按 mcp.md 校验 `deadline` 晚于当前时间。
+9. **`page` 的 `worker` 过滤**：只匹配 `tasks.assignee`，不匹配 `tasks.worker` 的点名目标；理由是 datatype 只提供 `ix_tasks_assignee_state` 索引，`TaskFilter.worker` 的类型是 `AgentId`。`limit` 在账本层按 top_design 9 夹到 1..200；mcp.md 对工具参数越界写 `invalid_argument`，由 MCP 工具面在调用前拒绝，账本仍保留边界兜底。
+10. **`events` 上限**：本文不设单次返回条数上限（top_design 6.4 未定义），调用方按最后一条 `seq` 续取；旧设计中的 200 条批上限不再保留。
+11. **原文存储失败**：`request` 为空或类型错返回 `invalid_argument`；SQLite 写入拒绝完整原文返回 `unavailable`，绝不截断。`TaskSpec.goal` / `acceptance` 与 `TaskResult.summary` / `refs` 的超限一律返回 `invalid_argument`。
+12. **审计**：`layer = ledger`，`kind` 取接口名；只在提交且实际写入行时投递；`args` 不含正文，但保留短 `cause`；`request_bytes` / `summary_bytes` / `refs_count` 只记长度或数量。
+13. **`pending_lead_triggers` 限额**：`limit` 默认 50，账本层夹到 1..200；该限额是内部防御，不新增 MCP 参数。
+14. **错误承载**：除两个返回 `Ack` 的接口外，失败抛 `LedgerError`；`user_task` / `task` / `result` 的「不存在」用 `None` 表达，`events` 用空元组，`page` 用空页，不把查询无结果映射成 `not_found`。
+15. **事件/结果空语义**：`events` 不因任务不存在报 `not_found`；`result` 只在 `done` 时返回 `TaskResult`；`attach_result` 的 `result_summary` 必须非空，`refs` 为空时存空数组，`usage` 可为 `NULL`。
+16. **内部原因常量**：`create_task` 的创建事件 `cause` 固定为 `"created"`，`attach_result` 的完成事件 `cause` 固定为 `"result_attached"`；这些是账本内部约定的短句，不是业务枚举。`transition` 的 `cause` 由调用方传入并按 512 B 校验。
+
+### 12.5 与 proposal.md 的边界
+
+proposal 中列出的外部事件输入、进度、专用可视化、运维管理、容灾与自动恢复、独立 ACP 子进程 worker 模式以及 worker 间通信，本文均不实现、不建表、不提供接口。本文的 5 张表与 13 个接口是本期的冻结范围；恢复其中一项前需先改 [structure.md](../structure.md) 与 [datatype.md](../datatype.md)，再同步本文。
 
 ## 13. 未决问题
 
 ### 13.1 已决策
 
-- **事件游标粒度（2026-12-12）**：一个 Agent 一条全局游标；只有不带 `types` / `task_id` / `source` 的 `event.inbox` 推进游标，带过滤的查询只按调用方传的 `since_seq` 返回、不写游标；`unread.event` 保持全量口径。理由：避免先查一种类型后跳过另一种类型的历史事件，同时不把游标表扩成按查询组合增长。需要按类型独立未读时再升级。
-- **`next_seq` 口径（2026-12-12）**：保持「本批最大值与 `since_seq` 的较大者」，空批返回 `since_seq`，不改成全局计数器水位。理由：游标代表实际读到的位置，空批不前进，调用方不会误判有新事件；两种口径都不漏行。
-- **幂等去重表落点（2026-12-12）**：留在 MCP 工具面的内存表，默认 24 小时，TTL 可配置；账本不实现通用去重。只缓存成功结果与确定性错误（`invalid_argument` / `conflict` / `denied`），不缓存 `unavailable` / `internal` / `timeout`；同一个 `client_request_id` 带不同参数返回 `conflict`。hub 重启后内存表丢失，窗口内重发 `task.assign` 可能建两个任务，这是已知风险；真出现时升级为在 `tasks` 上持久化 `(request_actor, client_request_id)` 唯一键。
-- **`blocked` 占用 worker（2026-12-12）**：C2 覆盖 `running` 与 `blocked`；`blocked` 的 `assignee` 是当前持有者，回答后任务回 `queued` 时清空并释放。理由：等人期间保留上下文与占用一致，代价是 worker 等待期间不能接活；持有进程退出时由调度器改成 `queued` / `cancelled` 释放。
-- **任务保留（2026-12-12）**：`tasks`、`task_events`、`task_results` 永不删除；只清理进度、已读消息与过期事件。理由：任务与状态事件是账本的状态权威，体量又小；先用监控看增长，真需要时再做归档，不提前引入归档查询。
-- **灾备方式（2026-12-12）**：移除 `rebuild_from_audit`；账本损坏只从 SQLite 在线备份恢复，审计日志只做追溯，不做状态重建。理由：默认审计脱敏，重建只能得到任务骨架，保留一个半成品接口会制造错误预期；SQLite 在线备份能完整恢复。`top_design` 6.4 与 `structure.md` 的审计重放描述已删除。
-- **备份方式（2026-12-12）**：每天用 `VACUUM INTO` 生成 `state/backup/hub-YYYYMMDD.db`，保留 30 天，备份后跑 `quick_check`；恢复时停 hub、清 WAL/SHM、替换 `hub.db`。理由：内置、一致、单文件，不依赖部署环境的快照能力。
-- **进度批量（2026-12-12）**：`append_progress` 只入有界缓冲（1000 条 / 200 ms），由 `flush_progress` 批量提交，返回 `Ack` 不代表落盘；崩溃丢最后一批，关闭、维护、备份前先 flush。理由：进度是摘要不是权威记录，批量把每行一次 fsync 降到每批一次；合并留在账本内，ACP 客户端可以继续按 `session/update` 调用。
-- **投递语义（2026-12-12）**：`inbox` 返回即标记、不带过滤的 `event.inbox` 返回即推进游标，接受 at-most-once；提交后响应丢失则这一批不重投。理由：与 `spec.md` 的「不重复投递」一致，消息与事件是协作提示、不是权威状态，丢了可由任务重试或 lead 重问补；改成确认机制会把重复处理引进来。
-- **两处 refs（2026-12-12）**：`Task.refs` 与 `TaskResult.refs` 分开存；前者是建任务时的血缘/意图，后者是完成时的交付证据，不在 `attach_result` 时合并。理由：两者写入时间与角色不同，合并会失去「原因 vs 结果」的区分；需要一起看时扩读模型，不复制存储。
-- **schema 迁移（2026-12-12）**：向前迁移 + 表重建；用 `user_version` 版本化；迁移前 `VACUUM INTO` 备份；每个迁移一个事务；失败回滚并停服恢复；不提供降级。理由：状态机与接口会演进，必须能改 CHECK/类型；只做加法会让约束永远改不动。
-- **终态结果的读接口与通知例外（2026-12-13）**：新增只读 `result(task_id)`，并在 `append_message` 上给 `hub → lead` 的 `inform` 通知开终态例外。理由：终态通知必须携带最终状态与结果，只能在 `done` / `failed` / `cancelled` 之后生成；若不开口子，lead 永远收不到结果，或者只能收到「迁移前」的旧状态。代价：收件箱里会出现挂在终态任务上的消息，读侧要按 `refs` 里的 `task:<id>` 自行判断；这个例外只放宽这一种发送方/接收方组合，同侪消息的终态限制不变。
+- **5 张表与共享存储**：结果并入 `tasks`，不建独立结果表；不建全局序号表，各追加表自增 `seq`；`agents` 归注册表，与账本共用文件、打开校验与写锁（2026-12-27）。
+- **账本只做当前 schema**：打开时建表/校验；不做 schema 迁移、备份、恢复、保留期清理与重启恢复；打开不改业务状态（2026-12-27）。
+- **接口与契约**：采用 top_design 6.4 的 13 个接口与类型；不新增接口；`TaskFilter.worker` 只匹配 `assignee`；`events` 按 `task_events.seq` 增量（2026-12-27）。
+- **状态机**：5.7 的迁移表；同态迁移拒绝；`transition` 不接收 `to_state = done`；`attach_result` 是唯一完成入口；C1 单终态与 C2 唯一索引由数据库兜底；进入 `running` 时 `attempts` 加一（2026-12-27）。
+- **用户任务**：`request` 不截断；`finish_user_task` 先校验没有 `queued` / `running` / `blocked` 子任务，同一 outcome 重复提交幂等成功；结束后新 `create_task` 与 `append_lead_trigger` 返回 `conflict`（2026-12-27）。
+- **结果与幂等**：结果三列与 `state = done`、`running → done` 事件同一事务；无结果哈希列时以三字段规范化等价判断幂等，等价返回首次 `done` 事件；结果只允许 `done` 时非空（2026-12-27）。
+- **lead 触发**：账本不在 `transition` / `attach_result` 中自动写触发，由调度核心调用 `append_lead_trigger`；只在用户任务 `open` 时生成；`pending_lead_triggers` 按 `seq` 升序、仅取未投递且用户任务仍 `open` 的行；C7 的至多一条由调度核心保证（2026-12-27）。
+- **投递标记**：`mark_lead_trigger_delivered` 填 `delivered_at`，重复调用幂等成功、保留首次时间、不写审计；不检查用户任务状态（2026-12-27）。
+- **分页**：`page` 按 `updated_at DESC, task_id DESC`，取 `limit + 1` 行判断下一页，游标不透明、解码失败返回 `invalid_argument`；`limit` 夹到 1..200（2026-12-27）。
+- **错误与审计**：错误码只用 top_design 4.6 的 `invalid_argument` / `not_found` / `conflict` / `unavailable` / `internal`，不产生 `denied` / `timeout`；审计 `layer = ledger`，只在实际写入提交后投递，不写正文（2026-12-27）。
+- **旧模型清除**：旧版的任务结果独立表、消息表、事件表、事件游标、进度表、全局序号表、任务血缘 `tasks.refs`、旧分期口径与本文件之外的同侪/事件/进度接口全部不进入本期设计（2026-12-27）。
 
 ### 13.2 仍未决
 
-暂无。12 项已全部在 13.1 决策；实现中若出现新问题，再补到本节。
+- **跨重启的请求幂等**：C5 要求同 `(actor, client_request_id)` 重复调用返回同一结果，但本期 5 张表没有持久化请求键的位置，本文明确账本不按 `client_request_id` 去重；`open_user_task`、`create_task`、`append_lead_trigger` 的重复提交去重依赖 MCP 工具面的内存表。hub 重启后内存表丢失，窗口内重发可能新建用户任务、子任务或触发。是否在后续增加持久化幂等键（需要改 schema）尚未决定。

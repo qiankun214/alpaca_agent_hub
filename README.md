@@ -1,19 +1,12 @@
 # alpaca_agent_hub
 
-多 Agent 编排中枢：用 ACP（Agent Client Protocol，智能体客户端协议）拉起并指挥编码 Agent 子进程，用 MCP（Model Context Protocol，模型上下文协议）给这些 Agent 提供房间与任务工具，让一个主 Agent 接活、多个 worker 分工。
+多 Agent 编排中枢：hub 作为常驻进程，通过 ACP（Agent Client Protocol，智能体客户端协议）接入外部 runtime 宿主的多会话入口，为 worker session 建会话、派活，并把状态变化注入 lead session；同时用 MCP（Model Context Protocol，模型上下文协议）向 lead 与 worker session 提供任务与人工决策工具。状态落 SQLite，审计另落文件，不开 TCP 端口。worker 之间的通信不在本项目范围，后续由其他信息模块处理。
 
-完整规格见 [docs/spec.md](docs/spec.md)，仓库速查见 [AGENTS.md](AGENTS.md)，文件级一句话架构见 [docs/structure.md](docs/structure.md)。
+完整规格见 [docs/spec.md](docs/spec.md)，仓库速查见 [AGENTS.md](AGENTS.md)，架构视图见 [docs/structure.md](docs/structure.md)，接口见 [docs/top_design.md](docs/top_design.md) 与 [docs/mcp.md](docs/mcp.md)，数据结构见 [docs/datatype.md](docs/datatype.md)，非本期提案见 [docs/proposal.md](docs/proposal.md)。
 
 ## 现在能做什么
 
-骨架已就位，可以直接读代码与跑单元测试：
-
-- 领域模型：消息、待办、Agent 描述（`src/agent_hub/domain.py`）
-- 配置加载：TOML → 不可变对象，带校验（`src/agent_hub/config.py`）
-- 房间服务：发消息、增量拉取、@ 待办闭环（`src/agent_hub/hub/rooms.py`）
-- 投递决策：空闲推送 / 运行中拉取（`src/agent_hub/hub/delivery.py`）
-
-尚未实现（按 docs/spec.md 的里程碑推进）：ACP 客户端、MCP 服务端与工具、SQLite 存储、运行时装配与命令行 `run`。
+仓库目前还是早期骨架，与 `docs/` 中的目标设计尚未对齐；实现以 `docs/spec.md` 与 golden 文档为准。当前代码包含配置加载、领域模型、`hub/rooms.py` 与 `hub/delivery.py` 等早期模块（`domain` 中的 Message/Mention、`mcp_server` 的 room 工具、`acp` 的子进程适配、`configs/agents.example.toml` 的启动模板与 P0/P1 注释），以及 ACP/MCP 包骨架；完整编排闭环尚未实现。这些旧模型模块待按新架构清理。
 
 ## 快速开始
 
@@ -29,22 +22,13 @@ make check                          # 跑 lint 与单元测试
 ```bash
 make test      # 单元测试
 make fmt       # 格式化
-make run       # 启动 hub（P0 完成后可用）
+make run       # 启动 hub（按目标设计实现后可用）
 ```
 
 ## 配置
 
-复制示例并改成本机实际情况：
+hub 配置给出 lead 身份、权限规则、runtime 宿主 ACP 入口与 hub 自身设置；worker profile 由 runtime 宿主预定义并只读提供，hub 只读取与传递，不在 hub 配置里保存 `command` / `args` / `cwd` / `env`。密钥只放 `.env`，不写进配置文件。仓库里的配置示例仍是早期模板，待按新设计调整。
 
-```bash
-cp configs/agents.example.toml configs/agents.toml
-cp .env.example .env
-```
+## 默认不占端口（目标设计）
 
-- `configs/agents.toml`：每个 Agent 怎么启动（命令、参数、环境变量、角色），不入库。
-- `.env`：密钥，不入库。
-- `configs/agents.toml` 里必须恰好有一个 `role = "lead"` 的主 Agent。
-
-## 默认不占端口
-
-Agent 子进程走 stdio 传输，hub 的 MCP 也默认走 stdio，全流程不监听任何端口。只有显式启用 Streamable HTTP 传输时才监听 `127.0.0.1:7341`（只绑回环地址，需要令牌）。
+按 `docs/` 的目标设计，hub 的 MCP 工具面只监听本机 Unix 域套接字 `state/run/mcp.sock`（目录 `0700`、文件 `0600`），lead 与 worker session 都通过 `alpaca_agent_hub mcp --stdio` shim 接入；全流程不开 TCP 端口。当前代码尚未实现该传输（见「现在能做什么」）。
