@@ -1,5 +1,8 @@
-"""编排核心：注册表、房间、调度与投递。
+"""编排核心：任务账本、注册表与调度核心。
 
-依赖方向：本包只依赖 ``agent_hub.domain`` 与 ``agent_hub.errors``，
-不 import ``acp`` 或 ``mcp_server``，避免循环依赖。
+依赖方向：本包只依赖 domain / errors / storage / audit，不 import acp 或 mcp_server。
 """
+
+from __future__ import annotations
+
+__all__ = []

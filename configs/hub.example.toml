@@ -1,0 +1,26 @@
+# 复制为 configs/hub.toml 后按本机实际环境修改；hub.toml 不入库。
+# 这里只描述 hub 自身与 runtime 宿主入口，不保存 worker 的启动命令、参数、工作目录或环境变量。
+
+[hub]
+state_dir = "state"
+# Unix 域套接字，目录 0700、文件 0600；路径不超过 100 字节
+mcp_socket = "state/run/mcp.sock"
+log_level = "info"
+shutdown_grace_s = 10
+start_timeout_s = 30
+question_timeout_s = 180
+
+# 唯一可接受的 lead 身份；lead 不登记进 agents 表。
+[lead]
+agent_id = "lead-main"
+
+# runtime 宿主多会话 ACP 入口。默认适配器支持 unix:/path/to/host.sock。
+# 宿主还需实现 host/binding，返回已有 lead session 句柄与只读 worker profile 目录。
+[runtime_host]
+acp_entry = "unix:/run/user/1000/alpaca-agent-host.sock"
+
+# 权限规则：deny 只能加严，不能放宽；lead_autonomous 是交由 lead 自治判断的类别。
+[permissions]
+allow = []
+deny = []
+lead_autonomous = []

@@ -1,11 +1,10 @@
 """alpaca_agent_hub：多 Agent 编排中枢。
 
-对外提供两类接口：
+hub 是常驻进程：通过 ACP 连接 runtime 宿主的多会话入口，通过 MCP 向 lead / worker
+session 提供任务与人工决策工具；状态落 SQLite，审计另落 JSON Lines，不开 TCP 端口。
 
-- 面向 Agent 进程的 ACP（智能体客户端协议）客户端：启动、派活、收流、取消；
-- 面向 Agent 的 MCP（模型上下文协议）工具：房间、任务、消息。
-
-设计规格见 docs/spec.md，仓库速查见 AGENTS.md。
+规格见 docs/spec.md，架构见 docs/structure.md，接口见 docs/top_design.md，
+工具契约见 docs/mcp.md，数据结构见 docs/datatype.md。
 """
 
 __version__ = "0.1.0"
