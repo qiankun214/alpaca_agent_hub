@@ -22,11 +22,11 @@
 
 - **不决定状态往哪走**：`transition` 只校验调用方给的 `to_state` 是否在允许迁移表里，不根据业务推断下一状态，不自动完成、自动改派或自动重试。
 - **不派发、不占用 Agent**：派给谁、占用与释放由 lead 与调度核心决定，`agents` 由注册表维护；账本只守 C2 的数据库唯一约束。
-- **不组装 lead 通知、不发 ACP（Agent Client Protocol，Agent 客户端协议）**：`LeadNotice` 组装与 `notify_lead` 归调度核心与 ACP 客户端，账本只落 `lead_triggers`。
+- **不组装 lead 通知、不调用 lead 注入插件**：`LeadNotice` 组装与 `notify_lead` 归调度核心与 lead 注入适配器，账本只落 `lead_triggers`。
 - **不做幂等去重**：`meta.client_request_id` 的去重归 MCP 工具面；账本只在 `finish_user_task`、`attach_result`、`mark_lead_trigger_delivered` 上提供自身的自然幂等语义（见 5.9）。
 - **不认证、不授权**：角色与可见性由 MCP 工具面与调度核心处理，账本只做数据约束（见 6）。
 - **不提供网络接口**：账本不是独立服务，只在 hub 进程内被调用；读侧可由外部只读 SQLite 客户端直接打开 `state/hub.db`。
-- **不做重启恢复、保留期清理、备份与 schema 迁移**：这些属于非本期边界（见 1.2）。
+- **不做自动重启恢复、保留期清理、备份与 schema 迁移**：账本自身不在打开时修改业务状态；hub 重启恢复由装配层 / 调度核心经既有接口完成（见 5.1、9.5），自动恢复在途任务等容灾能力属于非本期边界（见 1.2）。
 
 ### 1.1 本期范围
 
@@ -34,7 +34,7 @@
 - 结果并入 `tasks.result_summary` / `tasks.result_refs` / `tasks.result_usage` 三列，没有独立结果表；任务血缘 `tasks.refs` 删除（见 [datatype.md](../datatype.md) 1.1）。
 - 每张追加表（`task_events`、`lead_triggers`）使用本表自增 `seq`，不设全库序号，`Seq` 不跨表比较。
 - 任务账本接口严格为 [top_design.md](../top_design.md) 6.4 的 13 个：`open_user_task`、`finish_user_task`、`user_task`、`create_task`、`transition`、`attach_result`、`task`、`result`、`events`、`page`、`append_lead_trigger`、`pending_lead_triggers`、`mark_lead_trigger_delivered`。
-- 启动只做当前 schema 的建表与打开校验（见 5.1、9.3）；不把上次运行留下的业务状态改写成别的状态，不补投触发。
+- 账本自身启动只做当前 schema 的建表与打开校验（见 5.1、9.3），不直接把上次运行留下的业务状态改写成别的状态，也不补投触发；hub 重启时把上一运行仍在 `running` / `blocked` 的任务置 `failed` 并写 lead 触发，由装配层 / 调度核心在打开后调用账本的 `transition` 与 `append_lead_trigger` 完成（见 5.1、9.5），`queued` 任务保持且不自动派发，休眠 worker 与未投递触发保留。
 - 用户任务的 `request` 保存完整原文，不摘要、不截断（见 5.5、7.1）。
 
 ### 1.2 非本期与提案边界
@@ -46,10 +46,11 @@
 - worker 之间的通信与消息投递。
 - 专用可视化界面、导出文件与运维查询命令。
 - 备份、恢复、schema 迁移、保留期清理、完整性检查运维、WAL（Write-Ahead Logging，预写日志）检查点。
-- 自动重建会话、重启恢复、触发重投、审计跨重启补写等容灾能力。
-- 由 hub 启动、停止或管理独立 ACP 子进程的 worker 模式（进程管理、启动配置、进程资源配额）。
+- 自动重建会话、hub 重启后自动 resume worker、自动派发 `queued` 任务、自动重投 lead 触发、审计跨重启补写等容灾能力。
 
 因此本期 schema 中不包含外部事件表、进度表、消息表、事件游标表、全局序号表或独立结果表；结果字段已在 `tasks`，事件历史已在 `task_events`，lead 唤醒已在 `lead_triggers`。
+
+worker runtime 的启动、恢复与结束由 hub 的 worker 适配器完成，不属于账本接口。
 
 ## 2. 依赖与调用方向
 
@@ -60,9 +61,9 @@
 | 账本 → 审计日志 | `emit(AuditRecord)` | 单向投递 | 只在成功写入事务提交后投递；入队即返回，失败不回滚业务写入 |
 | 账本 ↔ 注册表 | 共享 `StorageHandle`（同一 `state/hub.db`、同一写连接/写锁） | 共享资源 | 账本不读写 `agents` 业务行；注册表不另开写连接，打开与校验走同一流程 |
 | 只读 SQLite 客户端 | 直接读 `state/hub.db` | 旁路读取 | 不经过账本接口、不参与业务事务；只开只读连接 |
-| 装配层 | 打开共享存储并构造账本 | 启动 / 关闭 | 启动顺序为审计 → 任务账本 → 注册表 → ACP 客户端 → 调度核心 → MCP 工具面，关闭反向 |
+| 装配层 | 打开共享存储并构造账本；交接启动恢复 | 启动 / 关闭 | 启动顺序为审计 → 任务账本 → 注册表 → worker 适配器与 lead 注入适配器 → 调度核心 → MCP 工具面，关闭反向；启动恢复由装配层 / 调度核心经账本既有接口完成（见 5.1） |
 
-账本只依赖共享存储（SQLite 文件、单写连接/写锁）、审计日志的 `emit` 与进程内调用方；它不 import ACP 客户端、MCP 工具面、注册表或调度核心，也不反向调用它们。账本与注册表通过共享存储层协作，而不是互相调用：账本初始化时通过共享存储层打开 `state/hub.db`，按 datatype 建齐 5 张表与索引，随后注册表复用同一 `StorageHandle`；该存储层是否拆成独立模块属于实现放置，行为契约不变（见 12.4）。
+账本只依赖共享存储（SQLite 文件、单写连接/写锁）、审计日志的 `emit` 与进程内调用方；它不 import MCP 工具面、worker 适配器、lead 注入适配器、注册表或调度核心，也不反向调用它们。账本与注册表通过共享存储层协作，而不是互相调用：账本初始化时通过共享存储层打开 `state/hub.db`，按 datatype 建齐 5 张表与索引，随后注册表复用同一 `StorageHandle`；该存储层是否拆成独立模块属于实现放置，行为契约不变。
 
 ## 3. 设计结构
 
@@ -231,7 +232,7 @@ flowchart TB
 | 类型 | 来源 | 账本映射 |
 | --- | --- | --- |
 | `UserTask` | top_design 5.8 | `user_tasks` 行；`request` 原样返回，`state` 为 `UserTaskState` |
-| `TaskSpec` | top_design 5.10 | `tasks` 的 `goal` / `acceptance` / `deadline` / `worker` / `capabilities` 列；由 `task()` 组装 |
+| `TaskSpec` | top_design 5.10 | `tasks` 的 `goal` / `acceptance` / `deadline` / `workspace` / `worker` / `capabilities` 列；由 `task()` 组装 |
 | `Task` | top_design 5.11 | `tasks` 行去掉三个 `result_*` 列；含 `user_task_id` 与 `spec` |
 | `TaskResult` | top_design 5.14 | `result()` 在 `done` 时读 `tasks.result_summary` / `result_refs` / `result_usage` 组装；`task_id` 取自任务号 |
 | `TaskEvent` | top_design 5.13 | `task_events` 行 |
@@ -247,7 +248,7 @@ flowchart TB
 
 - 数据库路径默认 `state/hub.db`（`LedgerConfig.db_path`），与注册表共用。状态目录权限 `0700`，库文件与 `-wal` / `-shm` 文件权限 `0600`；数据库文件不进仓库。
 - 账本与注册表共用共享存储层：只有一条写连接和一把进程内写锁，写操作在锁内串行；读操作走只读连接池（最多 `read_pool_size` 条），用完归还。二者不得各自打开独立写连接。该共享层可由实现拆成独立模块，行为契约见本节与 5.4。
-- 启动顺序由装配层保证：审计 → 任务账本 → 注册表 → ACP 客户端 → 调度核心 → MCP 工具面；关闭反向。任务账本在初始化时通过共享存储层打开数据库、按 datatype 建齐 5 张表与索引并完成校验，随后注册表复用同一 `StorageHandle`。账本不修改 `agents` 业务行。
+- 启动顺序由装配层保证：审计 → 任务账本 → 注册表 → worker 适配器与 lead 注入适配器 → 调度核心 → MCP 工具面；关闭反向。任务账本在初始化时通过共享存储层打开数据库、按 datatype 建齐 5 张表与索引并完成校验，随后注册表复用同一 `StorageHandle`。账本不修改 `agents` 业务行。
 - 打开流程：
 
   1. 确保状态目录存在（`0700`），以读写模式打开数据库文件；打开失败拒绝启动。
@@ -260,7 +261,8 @@ flowchart TB
   5. 返回 `StorageHandle`，注册表复用。
 
 - 本期只认当前 schema（`LedgerConfig.schema_version = 1`）。没有 schema 迁移、备份、恢复、完整性修复或自动重建；任何版本不符或库损坏都让 hub 启动失败，由运维按 proposal 的边界处理。
-- 打开时不改业务状态：不把 `running` / `blocked` 任务改成别的状态，不给 `task_events` 追加行，不重发或补投 `lead_triggers`，不调用 `transition` / `attach_result`。上一轮留下的任务与用户任务原样保留；是否继续处理由调用方决定（本期调度核心不做自动恢复）。
+- 账本打开本身不改业务状态：不把 `running` / `blocked` 任务改成别的状态，不给 `task_events` 追加行，不重发或补投 `lead_triggers`，不调用 `transition` / `attach_result`。上一轮留下的任务、用户任务、休眠 worker 与未投递触发原样保留。
+- **hub 重启恢复经既有接口完成**：装配层 / 调度核心在账本打开后，对上一运行仍在 `running` / `blocked` 的任务逐条调用 `transition(task_id, failed, cause, at, meta)`（`transition` 进入终态时保留原 `assignee` 供归因）并 `append_lead_trigger(user_task_id, task_id, task_failed, at, meta)`；`queued` 任务保持 `queued` 且不自动派发；有 `session_id` 的 worker 由注册表置 `idle` + `hibernated = true`，不自动恢复 runtime 进程；未投递的 `lead_triggers` 保留，lead 注入插件连接后按 `seq` 继续投递。账本不为重启另设接口、状态或表（见 9.5）。
 - 关闭时只关闭连接与连接池；没有进度缓冲需要刷写，不修改业务状态。
 
 ### 5.2 表定义与约束
@@ -273,7 +275,7 @@ flowchart TB
 | `tasks` | 任务账本 | worker 子任务当前状态、任务描述与结果 |
 | `task_events` | 任务账本 | 子任务状态迁移历史，只追加 |
 | `lead_triggers` | 任务账本 | hub 给 lead session 的状态变化触发队列 |
-| `agents` | 注册表 | 当前 worker session 身份、profile、会话号、能力、忙闲与占用 |
+| `agents` | 注册表 | 当前 worker session 身份、profile、runtime、workspace、会话号、能力、忙闲、休眠与占用 |
 
 `agents` 的字段与约束按 [datatype.md](../datatype.md) 4.5 与 [registry.md](registry.md)，本文不重复；账本与它只共享文件、打开校验、schema 版本与写锁。字段、类型、可空性、默认值与表级约束严格按 datatype 4.1 至 4.4。
 
@@ -298,7 +300,7 @@ flowchart TB
 
 #### 5.2.2 `tasks`
 
-worker 子任务，一行一个；保存当前状态、任务描述与结果。结果是一任务一份，所以直接放本表；只有 `done` 时 `result_*` 非空。
+worker 子任务，一行一个；保存当前状态、任务描述、workspace 与结果。结果是一任务一份，所以直接放本表；只有 `done` 时 `result_*` 非空。
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
@@ -307,7 +309,8 @@ worker 子任务，一行一个；保存当前状态、任务描述与结果。�
 | `goal` | `str`（`TEXT`） | 任务目标；UTF-8 ≤ 8 KiB | 无 |
 | `acceptance` | `str`（`TEXT`） | 验收标准；UTF-8 ≤ 2 KiB | 无 |
 | `deadline` | `Timestamp`（`TEXT`） | 截止时间；晚于创建时间 | 无 |
-| `worker` | `str`（`TEXT`） | lead 点名的在册 worker session 名或 runtime 宿主 worker profile 名，保留原样 | 无 |
+| `workspace` | `WorkspacePath`（`TEXT`） | lead 传入并经校验的绝对工作目录；任务只能派给同一 workspace 的 worker；UTF-8 ≤ 4096 B | 无 |
+| `worker` | `str`（`TEXT`） | lead 点名的在册 worker 名或 hub 配置中的 worker profile 名，保留原样 | 无 |
 | `capabilities` | `tuple[Capability, ...]`（`TEXT`，JSON 数组） | 任务要求的能力标签 | `()` |
 | `state` | `TaskState`（`TEXT`） | 六态之一 | 无 |
 | `assignee` | `AgentId \| None`（`TEXT`） | 当前持有者；`running` / `blocked` 时必填 | `None` |
@@ -321,10 +324,11 @@ worker 子任务，一行一个；保存当前状态、任务描述与结果。�
 表级约束：
 
 - `state` 只允许六态；`state IN ('running', 'blocked')` 时 `assignee` 必须非空；`attempts >= 0`。
+- `workspace` 非空、必须是绝对路径且不超过 4096 B；`task.assign` 的允许根目录校验由 MCP 工具面按 hub 配置完成，账本只保存与读取，不读取 hub 配置。
 - `state = 'done'` 时 `result_summary` 必须非空，`result_refs` 必须非 `NULL`（没有证据时写空数组 `[]`）；其余状态三个 `result_*` 必须为 `NULL`。`done` 时 `result_usage` 仍可为 `NULL`。
 - `assignee` 上的部分唯一索引只覆盖 `running` / `blocked`，保证一个 Agent 同时最多持有一个活动任务（C2）。
 - `deadline` 必须晚于创建时间，由账本在写入前校验，不依赖数据库时间函数。
-- `task()` 读取后把 `goal`、`acceptance`、`deadline`、`worker`、`capabilities` 组装成 `TaskSpec`，其余字段（含 `user_task_id`）组装成 `Task`；`result()` 读取三个 `result_*` 列组装成 `TaskResult`。任务血缘字段已不在表里。
+- `task()` 读取后把 `goal`、`acceptance`、`deadline`、`workspace`、`worker`、`capabilities` 组装成 `TaskSpec`，其余字段（含 `user_task_id`）组装成 `Task`；`result()` 读取三个 `result_*` 列组装成 `TaskResult`。任务血缘字段已不在表里。
 
 #### 5.2.3 `task_events`
 
@@ -352,12 +356,13 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 | `task_id` | `TaskId`（`INTEGER`） | 非空，外键 `tasks(task_id)`；触发所属 worker 子任务 | 无 |
 | `kind` | `str`（`TEXT`） | `task_done` / `task_failed` / `task_cancelled` / `awaiting_decision` | 无 |
 | `at` | `Timestamp`（`TEXT`） | 生成时间 | 无 |
-| `delivered_at` | `Timestamp \| None`（`TEXT`） | hub 已通过 ACP `session/prompt` 向宿主提供的 lead session 注入并取得接受的时间；`None` 表示待投递 | `None` |
+| `delivered_at` | `Timestamp \| None`（`TEXT`） | lead 注入适配器把触发交给对应 lead 注入插件并取得 `accepted` / 写入的时间；`None` 表示待投递。它不是模型已处理时间 | `None` |
 
 约束：
 
-- `task_done` / `task_failed` / `task_cancelled` 在 worker 子任务进入终态时由调度核心调用 `append_lead_trigger` 生成；`awaiting_decision` 在出现权限或 elicitation 待决策时由调度核心生成。用户任务登记、更新本身不生成触发。
+- `task_done` / `task_failed` / `task_cancelled` 在 worker 子任务进入终态时由调度核心调用 `append_lead_trigger` 生成；`awaiting_decision` 在出现权限请求（DSH `approval/request`、Claude `can_use_tool`）或原生提问（DSH `user-question/ask`、Claude `AskUserQuestion`）待决策时由调度核心生成。用户任务登记、更新本身不生成触发。
 - `lead_triggers` 的 `seq` 只在本表递增；账本按 `seq` 升序取待投递行。
+- 调度核心经 lead 注入适配器把 `LeadNotice` 渲染成 `LeadInjection` 并交给对应插件；插件 accepted 或写入后调度核心才调 `mark_lead_trigger_delivered`。`accepted` 只表示已进入 lead 队列 / 已写入传输层，不等待模型处理，也没有处理确认；`unavailable` 时触发留在队列。插件侧按 `trigger_seq` 去重，账本不重试、不删除触发。
 - 用户任务进入 `done` / `cancelled` 后，该用户任务未投递的触发不再投递；账本不删除这些行，由 `pending_lead_triggers` 过滤掉（见 5.8）。
 - 触发只面向 lead session，不用于 worker 间通信。
 - 表上没有 `(task_id, kind)` 唯一约束；C7 的「至多一条」由调度核心的生成逻辑保证，账本只记录每次 `append_lead_trigger` 调用。
@@ -377,8 +382,9 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 | `ix_lead_triggers_pending` | `lead_triggers(seq)`，条件 `delivered_at IS NULL` | 按顺序取待投递的 lead 触发 |
 | `ux_agents_current_task` | `agents(current_task)`，条件 `current_task IS NOT NULL` | 一个任务至多一个持有者 |
 | `ux_agents_session_id` | `agents(session_id)`，条件 `session_id IS NOT NULL` | runtime session 与 worker 一行一一映射 |
+| `ix_agents_profile_workspace_state` | `agents(profile, workspace, state, hibernated)` | 按 profile 与 workspace 找空闲 / 休眠 worker |
 
-后两条索引属于 `agents` 表，由共享打开流程创建，语义归注册表文档。账本的 `page` 使用 `ix_tasks_updated` / `ix_tasks_state_updated` / `ix_tasks_user_task` / `ix_tasks_assignee_state`；`events` 使用 `ix_task_events_task_seq`；`pending_lead_triggers` 使用 `ix_lead_triggers_pending`。
+后三条索引属于 `agents` 表，由共享打开流程创建，语义归注册表文档；其中 `ix_agents_profile_workspace_state` 支撑调度核心按同 profile、同 workspace 找空闲 / 休眠 worker。账本的 `page` 使用 `ix_tasks_updated` / `ix_tasks_state_updated` / `ix_tasks_user_task` / `ix_tasks_assignee_state`；`events` 使用 `ix_task_events_task_seq`；`pending_lead_triggers` 使用 `ix_lead_triggers_pending`。
 
 ### 5.4 事务、连接与写锁
 
@@ -386,9 +392,9 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 - **一次读接口调用 = 一个读事务**。多语句读在同一只读快照里完成；不同接口调用之间不保证原子，调用方按「可能略旧」处理。
 - **写锁**：账本与注册表共用同一把进程内写锁/同一条写连接，写事务严格串行；只读连接不阻塞写。`busy_timeout_ms` 到点仍拿不到锁就返回 `unavailable`，不无限等待。
 - **自增序号**：每个追加表的主键由 SQLite 分配；`task_events.seq` 与 `lead_triggers.seq` 各自只在本表内递增，调用方不得自带序号。事务回滚后不留下行；不保证序号连续，也绝不把两张表的 `seq` 互相比较。
-- **事务内不等待外部动作**：不 `sleep`、不做长轮询、不调用 ACP、不调用调度核心或注册表；等待与唤醒是 MCP 工具面 / 调度核心的职责。
+- **事务内不等待外部动作**：不 `sleep`、不做长轮询、不调用 worker 适配器 / lead 注入适配器、不调用调度核心或注册表；等待与唤醒是 MCP 工具面 / 调度核心的职责。
 - **提交后再写审计**：账本审计记录在 `COMMIT` 成功后投递；投递失败不回滚业务数据，也不改变返回值。
-- **崩溃恢复**：进程崩溃后由 SQLite 按 WAL 自动回滚未提交事务；打开时不做业务状态修复（见 5.1）。
+- **崩溃恢复**：进程崩溃后由 SQLite 按 WAL 自动回滚未提交事务；账本打开时不做业务状态修复，hub 启动恢复由装配层 / 调度核心经既有接口完成（见 5.1、9.5）。
 - **只读连接**：读接口从只读连接池借连接，用完归还；外部只读客户端不经过账本的连接池，也不参与账本事务。
 
 ### 5.5 时间、枚举、JSON 与配额
@@ -404,13 +410,14 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 | `UserTask.request` | 不设业务上限 | 不摘要、不截断；类型错或空串返回 `invalid_argument`；SQLite 存储失败返回 `unavailable` |
 | `TaskSpec.goal` | 8 KiB | `invalid_argument` |
 | `TaskSpec.acceptance` | 2 KiB | `invalid_argument` |
+| `TaskSpec.workspace` | 4096 B | `invalid_argument` |
 | `TaskEvent.cause` | 512 B | `invalid_argument` |
 | `TaskResult.summary` | 16 KiB | `invalid_argument`；`done` 时必须非空 |
 | `TaskResult.refs` | 32 项、每项 256 B | `invalid_argument`；空证据写 `[]` |
 | `TaskFilter.limit` | 1..200 | 夹到边界；MCP 工具面可先按 mcp.md 对越界参数返回 `invalid_argument` |
 | `pending_lead_triggers.limit` | 1..200，默认 50 | 夹到边界（本文件 low design 补充） |
 
-`TaskResult.usage` 的值必须是非负整数、键必须是字符串；不设业务大小上限。`TaskSpec.worker` 必须是非空字符串；`TaskSpec.goal` 与 `TaskSpec.acceptance` 必须是字符串。`events` 本期不设返回条数上限（见 12.4）。
+`TaskResult.usage` 的值必须是非负整数、键必须是字符串；不设业务大小上限。`TaskSpec.worker` 必须是非空字符串；`TaskSpec.goal` 与 `TaskSpec.acceptance` 必须是字符串；`TaskSpec.workspace` 必须是非空绝对路径字符串。`events` 本期不设返回条数上限。
 
 ### 5.6 错误映射
 
@@ -418,7 +425,7 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 
 | 错误码 | 账本触发点 | 调用方处理 |
 | --- | --- | --- |
-| `invalid_argument` | 参数类型错、缺失或为空、枚举非法、配额超限、时间格式错、`deadline` 不晚于创建时间、`at` 早于 `updated_at`、游标无法解码、`outcome` 不是 `done` / `cancelled`、任务不归属所给用户任务（见 7.11）、`meta` 缺 `trace_id` / `actor` | 修参数后重试；不要用同参数循环重试 |
+| `invalid_argument` | 参数类型错、缺失或为空、枚举非法、配额超限、时间格式错、`deadline` 不晚于创建时间、`at` 早于 `updated_at`、`spec.workspace` 不是非空绝对路径或超 4096 B、游标无法解码、`outcome` 不是 `done` / `cancelled`、任务不归属所给用户任务（见 7.11）、`meta` 缺 `trace_id` / `actor` | 修参数后重试；不要用同参数循环重试 |
 | `not_found` | 需要目标行才能继续但 `user_task_id` / `task_id` / `lead_triggers.seq` 不存在 | 用 `user_task` / `task` / `page` 刷新；不要凭空造号 |
 | `conflict` | 用户任务仍有 `queued` / `running` / `blocked` 子任务；用户任务已是另一个终态；用户任务不是 `open` 时建任务或写触发；非法状态迁移、终态再迁移、同态迁移、`transition` 指向 `done`；C2 唯一索引冲突；`attach_result` 的 actor 不是当前持有者、任务不在 `running`、已完成但结果不同 | 刷新状态、换目标或先处理活动子任务；不要循环重试 |
 | `unavailable` | 共享存储打不开或已关闭、写锁等待超时、磁盘满、IO 失败、库损坏、`quick_check` 失败、schema 版本不认、SQLite 拒绝存储完整 `request`（不静默裁剪）、只读连接池耗尽 | 退避重试；启动期失败按启动错误处理，不删库重建 |
@@ -431,7 +438,8 @@ hub 给 lead session 的状态变化触发队列，一行一次待注入的唤�
 - 外键缺失 → 若已在前一步校验中检查则按 `not_found`；未预料的外键错误按 `internal`。
 - CHECK 约束失败 → 若参数校验完整应到不了数据库；到达时按 `internal`，不伪装成用户参数错误。
 - 用户任务原文过大时，绝不截断：参数本身的类型/空串按 `invalid_argument`，写入时 SQLite 的存储拒绝（含单值长度上限 `SQLITE_TOOBIG`）按 `unavailable`。
-- 账本不产生 `denied` 与 `timeout`：角色/可见性由 MCP 工具面校验，超时由调度核心与 ACP 客户端处理，账本没有长轮询。
+- 账本不产生 `denied` 与 `timeout`：角色/可见性由 MCP 工具面校验，超时由调度核心与 worker 适配器处理，账本没有长轮询。
+- `TaskSpec.workspace` 的允许根目录校验不在账本内：账本只校验非空、绝对路径与长度，MCP 工具面按 hub 配置的允许根目录校验，调度核心再校验 workspace 与 worker 会话绑定一致。
 
 ### 5.7 状态机与硬约束
 
@@ -451,12 +459,12 @@ worker 子任务状态与允许的迁移：
 | `queued` | `running` | 调度核心 `transition` | 校验通过并占用 worker；`assignee` 必填，`attempts` 加一 |
 | `queued` | `failed` | 调度核心 `transition` | 截止时间到期等；此时 `assignee` 为 `None` |
 | `queued` | `cancelled` | 调度核心（lead 取消） | 尚无执行者 |
-| `running` | `blocked` | 调度核心 `transition` | 权限 / elicitation 超时按拒绝并 `session/cancel` 后；保留当前 `assignee` |
-| `running` | `failed` | 调度核心 `transition` | 轮次失败、worker session 丢失 / 关闭、截止时间到期 |
+| `running` | `blocked` | 调度核心 `transition` | 权限 / 原生提问超时按拒绝并结束 worker runtime 后；保留当前 `assignee` |
+| `running` | `failed` | 调度核心 `transition` | 轮次失败、worker 无法恢复、runtime 丢失、截止时间到期、hub 重启 |
 | `running` | `cancelled` | 调度核心（lead 取消） | 撤回任务 |
 | `running` | `done` | 仅 `attach_result` | 结果、状态与事件同一事务写入；`transition` 不接受 `to_state = done` |
 | `blocked` | `queued` | 调度核心 `transition` | 账本保留的迁移边；本期没有工具触发、调度核心不调用，lead 以新的 `task.assign` 重新派发；清空 `assignee` |
-| `blocked` | `failed` | 调度核心 `transition` | 截止时间到期、worker session 丢失 / 关闭 |
+| `blocked` | `failed` | 调度核心 `transition` | 截止时间到期、worker 无法恢复、hub 重启 |
 | `blocked` | `cancelled` | 调度核心（lead 取消） | 撤回或放弃 |
 | `done` / `failed` / `cancelled` | 无 | — | 终态不可迁移；C1 |
 
@@ -465,18 +473,20 @@ worker 子任务状态与允许的迁移：
 - **C1：一个 `task_id` 只有一个终态**。终态没有出边；对终态任务做任何 `transition` 返回 `conflict`。`attach_result` 只在 `running → done` 时写入；同一任务已 `done` 且同一 worker 重复提交同一结果时只返回首次完成事件，不产生第二个终态。
 - **C2：一个 Agent 同时最多持有一个 `running` 或 `blocked` 任务**。由 `ux_tasks_active_assignee` 部分唯一索引兜底；更新撞索引时返回 `conflict` 并回滚，不做自动排队。
 - **完成只走 `attach_result`**。`transition` 拒绝 `to_state = done`，避免出现「状态是 `done` 但没有结果」的任务；`running → done` 只在 `attach_result` 中发生。
-- **轮次结束不等于完成**。worker 的 ACP 轮次结束不会自动调用 `attach_result`，也不会把任务改成 `done`；调度核心按轮次结果与超时规则决定调用 `transition` 置 `failed` / `blocked`，或保持任务等待；完成只能由 worker 的 `task.complete` 经 `attach_result` 落入。
+- **轮次结束不等于完成**。worker 的 SDK 轮次结束不会自动调用 `attach_result`，也不会把任务改成 `done`；调度核心按轮次结果与超时规则决定调用 `transition` 置 `failed` / `blocked`，或保持任务等待；完成只能由 worker 的 `task.complete` 经 `attach_result` 落入。
 - **同态迁移不允许**。`transition` 的 `to_state` 等于当前状态时返回 `conflict`，不写任务事件；派发失败留下的 `queued` 不通过重复 `transition(queued)` 记录。
 - **`assignee` 规则**：进入 `running` 时 `assignee` 必填；`blocked` 沿用当前 `assignee`；若启用保留边 `blocked → queued` 则清空 `assignee`；进入终态时保留原持有者，便于事后归因。`running` / `blocked` 必须有 `assignee` 由数据库 CHECK 兜底。
 - **`attempts` 规则**：只在进入 `running` 时加一；`blocked → queued` 不增加；`attempts` 是「进入 running 的次数」，不是派发重试次数（派发重试由调度核心另记）。
-- **`transition` 不触及其他部件**：不写 `lead_triggers`、不修改 `agents`、不释放注册表占用、不取消 ACP 轮次；这些动作分别由调度核心调用 `append_lead_trigger`、注册表接口与 ACP 客户端完成。
+- **`transition` 不触及其他部件**：不写 `lead_triggers`、不修改 `agents`、不释放注册表占用、不结束 worker runtime；这些动作分别由调度核心调用 `append_lead_trigger`、注册表接口与 worker 适配器完成。
+- **hub 重启**：账本不在打开时自行改状态；装配层 / 调度核心对上一运行 `running` / `blocked` 的任务逐条调用 `transition(failed)` 与 `append_lead_trigger(task_failed)`，终态任务保留原 `assignee`；`queued` 任务不自动派发，休眠 worker 与未投递触发保留（见 5.1、9.5）。
 
 ### 5.8 lead 触发队列语义
 
 - 账本不在 `transition` 或 `attach_result` 内自动写触发；调度核心在 worker 子任务进入终态（`done` / `failed` / `cancelled`）或出现待决策时调用 `append_lead_trigger`，账本只记录这一次调用。C7 的「至多一条」由调度核心保证。
 - `append_lead_trigger` 只在用户任务仍为 `open` 时生成；用户任务已 `done` / `cancelled` 时返回 `conflict`。
 - `pending_lead_triggers` 只返回 `delivered_at IS NULL` 且所属用户任务仍为 `open` 的行，按 `seq` 升序取前 `limit` 条；用户任务结束后未投递的行保留在表中，但不再返回、不再投递。
-- `mark_lead_trigger_delivered` 只由调度核心在 ACP prompt 返回 `delivered` 后调用；账本只填 `delivered_at`，不检查用户任务当前状态，也不发 ACP。
+- `mark_lead_trigger_delivered` 只由调度核心在 lead 注入适配器返回 `accepted`（插件已接受 / 已写入）后调用；账本只填 `delivered_at`，不检查用户任务当前状态，也不调用 lead 注入插件、不重试。
+- `delivered_at` 只表示插件已接受或已写入，不表示模型已处理；没有处理确认，也没有忙碌冲突语义。插件不可用或未连接时触发留在队列，`accepted` 之后不重试。
 - `append_lead_trigger` 的 `kind` 与任务当前状态的对应（终态三种 / 待决策）由调度核心保证；账本校验 `kind` 属于四种枚举值、任务存在且归属匹配，但不校验该对应关系，也不阻止同一任务的重复触发行。
 - 触发的载荷（`LeadNotice`）由调度核心从 `user_tasks.request`、`Task` 与 `TaskResult` 组装，账本只提供这三个查询与 `LeadTrigger` 行，不在 `lead_triggers` 中重复存原文或结果。
 
@@ -494,7 +504,7 @@ worker 子任务状态与允许的迁移：
 
 - 返回 `task_events` 中 `task_id = ?` 且 `seq > since_seq` 的行，按 `seq` 升序。
 - `seq` 只在本表递增；调用方用上一批最后一条的 `seq` 作为下一次的 `since_seq`，不能把 `lead_triggers.seq` 当作同一序列。
-- 任务不存在或没有迁移事件时返回空元组，不报 `not_found`。本期不设返回条数上限（见 12.4）。
+- 任务不存在或没有迁移事件时返回空元组，不报 `not_found`。本期不设返回条数上限。
 
 **自然幂等**：
 
@@ -616,7 +626,8 @@ create_task(user_task_id: UserTaskId, spec: TaskSpec, meta: RequestMeta,
 | `spec.goal` | `str` | 任务目标；UTF-8 ≤ 8 KiB | 无 |
 | `spec.acceptance` | `str` | 验收标准；UTF-8 ≤ 2 KiB | 无 |
 | `spec.deadline` | `Timestamp` | 截止时间；必须晚于创建时间 | 无 |
-| `spec.worker` | `str` | lead 点名的在册 worker session 名或 runtime 宿主 worker profile 名，保留原样 | 无 |
+| `spec.workspace` | `WorkspacePath` | lead 传入并经校验的绝对工作目录；UTF-8 ≤ 4096 B | 无 |
+| `spec.worker` | `str` | lead 点名的在册 worker 名或 hub 配置中的 worker profile 名，保留原样 | 无 |
 | `spec.capabilities` | `tuple[Capability, ...]` | 任务要求的能力标签 | `()` |
 | `meta` | `RequestMeta` | 追踪号与调用方 | 无 |
 | `at` | `Timestamp \| None` | 创建时间；空表示当前 UTC 毫秒时间 | `None` |
@@ -625,16 +636,16 @@ create_task(user_task_id: UserTaskId, spec: TaskSpec, meta: RequestMeta,
 
 **错误**：
 
-- `invalid_argument`：`user_task_id` 不是正整数；`spec` 字段类型错或超配额；`spec.worker` 为空或不是字符串；`deadline` 不晚于创建时间；`at` 时间格式错；`meta` 缺 `trace_id` / `actor`。
+- `invalid_argument`：`user_task_id` 不是正整数；`spec` 字段类型错或超配额；`spec.worker` 为空或不是字符串；`spec.workspace` 为空、不是绝对路径或超 4096 B；`deadline` 不晚于创建时间；`at` 时间格式错；`meta` 缺 `trace_id` / `actor`。
 - `not_found`：`user_task_id` 对应的用户任务不存在。
 - `conflict`：用户任务不是 `open`（已 `done` / `cancelled`）。
 - `unavailable` / `internal`：共享存储或未预期异常。
 
 **备注**：
 
-- 一个写事务：校验用户任务存在且 `open` → 插入 `tasks`（`state = queued`、`assignee = NULL`、`attempts = 0`、`created_at = updated_at =` 创建时间）→ 插入 `task_events`（`from_state = NULL`、`to_state = queued`、`cause = "created"`、`at = 创建时间`，`seq` 由本表自增）→ 提交。
+- 一个写事务：校验用户任务存在且 `open` → 插入 `tasks`（写入 `goal` / `acceptance` / `deadline` / `workspace` / `worker` / `capabilities`、`state = queued`、`assignee = NULL`、`attempts = 0`、`created_at = updated_at =` 创建时间）→ 插入 `task_events`（`from_state = NULL`、`to_state = queued`、`cause = "created"`、`at = 创建时间`，`seq` 由本表自增）→ 提交。
 - 不派发、不占用 worker、不写 `lead_triggers`、不调用调度核心；任务停在 `queued` 由调用方后续提交调度。
-- `spec.worker` 原样保存，不在账本里解析为在册 session 或 profile；`capabilities` 按 5.5 规范化。
+- `spec.worker` 原样保存，不在账本里解析为在册 worker 或 profile；`spec.workspace` 原样保存，允许根目录校验由 MCP 工具面完成（见 5.2.2）；`capabilities` 按 5.5 规范化。
 - 不按 `client_request_id` 去重；重复调用会建出多个任务。
 - `at` 为空时用当前 UTC 毫秒时间；非空时同时作为任务创建时间与首条事件的 `at`。
 
@@ -667,7 +678,7 @@ transition(task_id: TaskId, to_state: TaskState, cause: str, at: Timestamp,
 
 - 一个写事务：按 `task_id` 读当前行 → 用 5.7 的迁移表校验 `current_state → to_state`，并校验 `to_state ≠ done`、时间不倒退、C1 与 `assignee` 规则 → 更新 `tasks`（新状态、按 5.7 处理 `assignee`、进入 `running` 时 `attempts` 加一、`updated_at = at`）→ 追加 `task_events`（`from_state =` 当前状态、`to_state`、`cause`、`at`，`seq` 由本表自增）→ 提交。
 - 返回的 `TaskEvent` 就是刚写入的事件行；C2 由 `ux_tasks_active_assignee` 兜底，撞索引时返回 `conflict` 并回滚。
-- 不写 `lead_triggers`、不修改 `agents`、不释放注册表占用、不取消 ACP 轮次；进入终态后的触发由调度核心调用 `append_lead_trigger`。
+- 不写 `lead_triggers`、不修改 `agents`、不释放注册表占用、不结束 worker runtime；进入终态后的触发由调度核心调用 `append_lead_trigger`。
 - `to_state = running` 的 `assignee` 是否在册、能力是否覆盖由调度核心校验；账本只校验非空与 C2。
 - 同态迁移不写事件、不更新 `updated_at`，直接返回 `conflict`；派发失败与重试不通过重复 `transition(queued)` 记录。
 
@@ -820,7 +831,7 @@ append_lead_trigger(user_task_id: UserTaskId, task_id: TaskId,
 
 - 一个写事务：读用户任务状态 → 读任务所属用户任务 → 校验用户任务 `open` 且任务归属一致 → 插入 `lead_triggers`（`delivered_at = NULL`、`seq` 由本表自增）→ 提交。不修改 `user_tasks`、`tasks` 或 `agents`。
 - 用户任务登记与结束本身不生成触发；只有调度核心在 worker 子任务进入终态或出现待决策时调用本接口。C7 的「至多一条」由调度核心保证；账本不阻止重复触发行，也不校验 `kind` 与任务当前状态的对应关系。
-- 不按 `client_request_id` 去重；不组装 `LeadNotice`、不发 ACP。
+- 不按 `client_request_id` 去重；不组装 `LeadNotice`、不调用 lead 注入插件。
 
 ### 7.12 pending_lead_triggers
 
@@ -839,7 +850,7 @@ pending_lead_triggers(limit: int = 50) -> tuple[LeadTrigger, ...]
 - `invalid_argument`：`limit` 不是整数。
 - `unavailable` / `internal`：共享存储或未预期异常。
 
-**备注**：只读，不写审计、不修改 `delivered_at`；`seq` 只在本表内比较。返回的行由调度核心组装 `LeadNotice` 并调用 ACP 客户端；ACP prompt 返回 `delivered` 后再由调度核心调 `mark_lead_trigger_delivered`。
+**备注**：只读，不写审计、不修改 `delivered_at`；`seq` 只在本表内比较。返回的行由调度核心组装 `LeadNotice`，交给 lead 注入适配器渲染为 `LeadInjection` 并推给对应插件；插件返回 `accepted`（DSH）或通知已写入（Claude Code channel）后，再由调度核心调 `mark_lead_trigger_delivered`。`unavailable` 时触发保留，后续按 `seq` 重试。
 
 ### 7.13 mark_lead_trigger_delivered
 
@@ -850,7 +861,7 @@ mark_lead_trigger_delivered(seq: Seq, at: Timestamp, meta: RequestMeta) -> Ack
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `seq` | `Seq` | 要标记的 `lead_triggers.seq` | 无 |
-| `at` | `Timestamp` | ACP prompt 被宿主接受并触发下一轮的时间 | 无 |
+| `at` | `Timestamp` | lead 注入插件接受 / 写入本次触发的时间 | 无 |
 | `meta` | `RequestMeta` | 追踪号与调用方 | 无 |
 
 **返回**：`Ack`；成功时 `ok = true`、`error = None`；已投递的重复调用同样返回成功。
@@ -864,7 +875,7 @@ mark_lead_trigger_delivered(seq: Seq, at: Timestamp, meta: RequestMeta) -> Ack
 **备注**：
 
 - 一个写事务：读该 `seq` 的 `delivered_at` → 不存在返回 `not_found` → 已非 `NULL` 时返回 `Ack(ok=true)`，保留首次时间、不写库、不写审计 → 否则把 `delivered_at` 设为 `at`、提交并写审计。
-- 不检查用户任务当前状态；`delivered_at` 记录的是 ACP prompt 已被接受的事实，是否该投递由调度核心判断。账本不发 ACP、不重试、不删除触发。
+- 不检查用户任务当前状态；`delivered_at` 记录的是 lead 注入插件已接受 / 已写入的事实，不代表模型已处理，是否该投递由调度核心判断。账本不调用 lead 注入插件、不重试、不删除触发。
 - 重复调用幂等成功。`at` 只在首次写入时生效；不校验 `at` 与触发生成时间的先后。
 
 ## 8. 调用时序
@@ -981,11 +992,11 @@ sequenceDiagram
     participant A as 审计日志
 
     C->>K: create_task(user_task_id, spec, meta, at)
-    K->>K: 校验 spec 配额、worker、deadline
+    K->>K: 校验 spec 配额、workspace、worker、deadline
     K->>W: begin_immediate()
     W->>U: SELECT state FROM user_tasks WHERE user_task_id = ?
     U-->>W: state = open
-    W->>T: INSERT tasks(state=queued, assignee=NULL, attempts=0, ...)
+    W->>T: INSERT tasks(goal, acceptance, deadline, workspace, worker, capabilities, state=queued, assignee=NULL, attempts=0, ...)
     T-->>W: task_id
     W->>E: INSERT task_events(from_state=NULL, to_state=queued, cause=created)
     E-->>W: seq
@@ -995,11 +1006,11 @@ sequenceDiagram
 ```
 
 1. 输入：MCP 工具面把 `user_task_id`、`spec`、`meta` 与可选的 `at` 交给 `create_task`；输出：调用进入账本。
-2. 输入：第 1 步的 `spec` 与 `at`；处理：校验各项配额、`spec.worker` 非空、`deadline` 晚于创建时间、`at` 格式与 `meta` 完整，不通过则在开事务前返回 `invalid_argument`；输出：校验通过。
+2. 输入：第 1 步的 `spec` 与 `at`；处理：校验各项配额、`spec.worker` 非空、`spec.workspace` 非空且为绝对路径、`deadline` 晚于创建时间、`at` 格式与 `meta` 完整，不通过则在开事务前返回 `invalid_argument`；输出：校验通过。
 3. 输入：第 2 步的校验结果；处理：在共享写锁内执行 `BEGIN IMMEDIATE`；输出：`WriteTx`。
 4. 输入：第 3 步的事务与第 1 步的 `user_task_id`；处理：读取用户任务状态；输出：`state`。
 5. 输入：第 4 步的读取；处理：成功路径下仍在 `open`（不存在或已结束的回滚分支不画）；输出：允许创建。
-6. 输入：第 5 步的允许、第 1 步的 `spec` 与创建时间；处理：插入 `tasks` 行，写入 `goal` / `acceptance` / `deadline` / `worker` / `capabilities`、`state = queued`、`assignee = NULL`、`attempts = 0`、`created_at = updated_at =` 创建时间；输出：待分配的 `task_id`。
+6. 输入：第 5 步的允许、第 1 步的 `spec` 与创建时间；处理：插入 `tasks` 行，写入 `goal` / `acceptance` / `deadline` / `workspace` / `worker` / `capabilities`、`state = queued`、`assignee = NULL`、`attempts = 0`、`created_at = updated_at =` 创建时间；输出：待分配的 `task_id`。
 7. 输入：第 6 步的插入；处理：SQLite 自增分配 `task_id`；输出：新任务号。
 8. 输入：第 7 步的 `task_id` 与创建时间；处理：追加 `task_events` 行，`from_state = NULL`、`to_state = queued`、`cause = "created"`、`at =` 创建时间；输出：待分配的 `seq`。
 9. 输入：第 8 步的插入；处理：`task_events` 本表自增分配 `seq`；输出：新事件号。
@@ -1108,7 +1119,7 @@ sequenceDiagram
 3. 输入：第 2 步的读事务与第 1 步的任务号；处理：查询 `tasks` 一行；输出：行或空结果。
 4. 输入：第 3 步的查询；处理：数据库返回 `TaskRow` 或空；输出：行数据。
 5. 输入：第 4 步的结果；处理：结束读事务并归还连接；输出：快照结果。
-6. 输入：第 4、5 步的行；处理：把 `goal` / `acceptance` / `deadline` / `worker` / `capabilities` 组装为 `TaskSpec`，其余列组装为 `Task`，空结果返回 `None`；输出：返回给 MCP 工具面。
+6. 输入：第 4、5 步的行；处理：把 `goal` / `acceptance` / `deadline` / `workspace` / `worker` / `capabilities` 组装为 `TaskSpec`，其余列组装为 `Task`，空结果返回 `None`；输出：返回给 MCP 工具面。
 
 ### 8.8 result
 
@@ -1349,7 +1360,9 @@ flowchart TD
     G --> I
     F -- "其他版本" --> X
     I --> J["注册表复用同一 StorageHandle 与写锁"]
-    I --> K["不改 user_tasks / tasks 业务状态；不补投 lead_triggers"]
+    I --> K["账本打开本身不改 user_tasks / tasks 业务状态；不补投 lead_triggers"]
+    J --> L["调度核心用账本接口完成启动恢复：running / blocked 任务置 failed 并写触发"]
+    L --> M["queued 任务保持且不自动派发；休眠 worker 与未投递触发保留"]
 ```
 
 ### 9.4 用户任务结束与触发投递边界
@@ -1372,6 +1385,23 @@ flowchart TD
     H --> J["pending_lead_triggers 不再返回该用户任务的触发"]
 ```
 
+### 9.5 hub 重启时的账本调用
+
+该流程由装配层 / 调度核心在账本打开后执行，只调用 7 节既有接口；账本自身打开不改业务状态（见 5.1）。
+
+```mermaid
+flowchart TD
+    A["hub 启动，账本打开并校验完成"] --> B["调度核心读取上一运行任务"]
+    B --> C{"任务状态"}
+    C -- "running / blocked" --> D["transition(task_id, failed, cause=hub_restarted, at, meta)"]
+    D --> E["append_lead_trigger(user_task_id, task_id, task_failed, at, meta)"]
+    C -- queued --> F["保持 queued，不自动派发"]
+    E --> G["注册表把有 session_id 的 worker 置 idle + hibernated=true；offline 保持"]
+    F --> G
+    G --> H["未投递 lead_triggers 保留，插件连接后按 seq 继续投递"]
+    H --> I["不自动 resume worker runtime、不重建 lead session"]
+```
+
 ## 10. 审计
 
 账本只为自己实际写入的事务投递审计记录；读接口不写审计。审计通过审计日志的 `emit(AuditRecord)`，`layer = ledger`。
@@ -1380,7 +1410,7 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | `open_user_task` | `user_tasks` 插入提交后 | `None` | 新编号 | `state = open`、`request_bytes` |
 | `finish_user_task` | 用户任务状态更新提交后 | `None` | 目标编号 | `from_state`、`to_state` |
-| `create_task` | `tasks` 与首条 `task_events` 提交后 | 新任务号 | 所属用户任务 | `state = queued`、`task_events.seq` |
+| `create_task` | `tasks` 与首条 `task_events` 提交后 | 新任务号 | 所属用户任务 | `state = queued`、`workspace`、`worker`、`task_events.seq` |
 | `transition` | `tasks` 更新与 `task_events` 提交后 | 任务号 | 任务所属用户任务 | `from_state`、`to_state`、`cause`、`task_events.seq` |
 | `attach_result` | `tasks` 结果与 `done` 事件提交后 | 任务号 | 任务所属用户任务 | `from_state`、`to_state`、`summary_bytes`、`refs_count`、`usage_key_count`、`task_events.seq` |
 | `append_lead_trigger` | `lead_triggers` 插入提交后 | 任务号 | 用户任务号 | `kind`、`lead_triggers.seq` |
@@ -1398,18 +1428,19 @@ flowchart TD
 
 | 层次 | 用例 |
 | --- | --- |
-| 表与 schema | 新库打开时建齐 5 张表与 9 条索引并置 `user_version = 1`；版本不符、缺表、`quick_check` 失败都拒绝启动；库中不存在独立结果表、消息表、进度表、事件表、事件游标表或全局序号表 |
+| 表与 schema | 新库打开时建齐 5 张表与 10 条索引并置 `user_version = 1`；版本不符、缺表、`quick_check` 失败都拒绝启动；库中不存在独立结果表、消息表、进度表、事件表、事件游标表或全局序号表 |
 | 共享存储 | 账本与注册表打开同一文件并共用一把写锁/写连接；注册表不另开写连接；外部只读连接只读且能看到已提交状态；`agents` 业务行由注册表操作 |
-| 打开行为 | 打开含 `running` / `blocked` 任务的库时不改任务状态、不追加事件、不补投触发；不自动创建或重建会话 |
+| 打开行为 | 账本自身打开含 `running` / `blocked` 任务的库时不改任务状态、不追加事件、不补投触发；`queued` 与未投递触发保留；不自动创建或重建会话 |
+| hub 启动恢复 | 调度核心经 `transition` 与 `append_lead_trigger` 把上一运行 `running` / `blocked` 任务置 `failed` 并写 `task_failed` 触发（用户任务仍 `open` 时）；`queued` 任务保持且不自动派发；休眠 worker 与未投递触发保留；账本不新增恢复接口或表 |
 | 用户任务 | `open_user_task` 原样保存超长 `request`（含多字节字符），不截断；空串返回 `invalid_argument`；`finish_user_task` 在仍有 `queued` / `running` / `blocked` 子任务时返回 `conflict`；同 outcome 重复提交成功且不写库；不同 outcome 返回 `conflict`；结束后 `create_task` 与 `append_lead_trigger` 返回 `conflict`；读写用户任务原文逐字节一致 |
-| 建任务 | 用户任务不存在返回 `not_found`；非 `open` 返回 `conflict`；配额 8 KiB / 2 KiB 边界；`deadline` 不晚于创建时间返回 `invalid_argument`；成功时 `state = queued`、`assignee = NULL`、`attempts = 0`、三个 `result_*` 为 `NULL`，并追加一条 `NULL → queued` 事件 |
+| 建任务 | 用户任务不存在返回 `not_found`；非 `open` 返回 `conflict`；配额 8 KiB / 2 KiB / workspace 4096 B 边界；`spec.workspace` 为空或非绝对路径返回 `invalid_argument`；`deadline` 不晚于创建时间返回 `invalid_argument`；成功时 `workspace` 原样保存、`state = queued`、`assignee = NULL`、`attempts = 0`、三个 `result_*` 为 `NULL`，并追加一条 `NULL → queued` 事件 |
 | 状态机 | 5.7 的每条允许边都能走通；每条禁止边返回 `conflict`；终态不能再迁移；`to_state = done` 被 `transition` 拒绝；同态迁移返回 `conflict`；进入 `running` 时 `attempts` 加一；`blocked → queued` 清空 `assignee`；终态保留 `assignee` |
 | C1 / C2 | 终态任务再次 `attach_result` 或 `transition` 不产生第二个终态；同一 `assignee` 已有 `running` 或 `blocked` 任务时，第二个 `transition(running)` 撞唯一索引返回 `conflict`；索引在并发下仍生效 |
 | 结果 | `attach_result` 在 `running` 时把三个 `result_*`、`state = done` 与 `running → done` 事件写入同一事务；结果与状态不会只写一半；`summary` 为空或超 16 KiB、`refs` 超 32 或单项超 256 B 返回 `invalid_argument`；`meta.actor` 不是 `assignee` 返回 `conflict`；`done` 时 `result()` 返回与原值一致的 `TaskResult`，非 `done` 或任务不存在返回 `None` |
 | 结果幂等 | 同一 worker 对已完成任务重复提交等价 `summary` / `refs` / `usage` 时返回首次 `done` 事件，不新增事件、不写审计；结果不同返回 `conflict`；`failed` / `cancelled` 任务不能再交结果；`queued` / `blocked` 不能直接完成 |
 | 分页 | 同一 `updated_at` 的多行按 `task_id` 稳定排序；游标翻页不重不漏；非法游标返回 `invalid_argument`；`state` / `worker` / `user_task_id` 组合过滤为 AND；`worker` 只匹配 `assignee`；`limit` 夹到 1..200；不存在的用户任务返回空页；翻页不保证快照 |
 | 事件 | `events` 按 `task_events.seq` 升序返回 `seq > since_seq` 的增量；任务不存在返回空元组；`since_seq` 非法返回 `invalid_argument`；`task_events.seq` 与 `lead_triggers.seq` 独立，不参与跨表比较 |
-| lead 触发 | 只有用户任务 `open` 时 `append_lead_trigger` 成功；已结束返回 `conflict`；用户任务不存在或任务不存在返回 `not_found`；任务归属不匹配返回 `invalid_argument`；`kind` 只接受四种枚举；`pending_lead_triggers` 按 `seq` 升序、排除已投递与已结束用户任务的行；`limit` 夹取；`mark_lead_trigger_delivered` 写 `delivered_at`、重复调用幂等成功且不改首次时间、未知 `seq` 返回 `not_found` |
+| lead 触发 | 只有用户任务 `open` 时 `append_lead_trigger` 成功；已结束返回 `conflict`；用户任务不存在或任务不存在返回 `not_found`；任务归属不匹配返回 `invalid_argument`；`kind` 只接受四种枚举（`awaiting_decision` 覆盖权限与原生提问）；`pending_lead_triggers` 按 `seq` 升序、排除已投递与已结束用户任务的行；`limit` 夹取；`mark_lead_trigger_delivered` 写插件接受 / 写入时间、重复调用幂等成功且不改首次时间、未知 `seq` 返回 `not_found`；账本不判断插件是否处理、不等待处理确认 |
 | 时间与序列化 | 非 UTC、无 `Z`、格式错的时间被拒；`at` 早于 `updated_at` 被拒；`capabilities` / `result_refs` / `result_usage` 写入后从库中读出与规范化 JSON 一致；元组与数组互转；枚举按小写字符串存 |
 | 存储故障 | 写锁超时、磁盘满、库只读、IO 失败返回 `unavailable` 且不留下半行；`request` 写入被 SQLite 拒绝时返回 `unavailable` 而非截断；未预料异常返回 `internal` 且不泄露正文 |
 | 审计 | 每次实际写入恰好一条 `layer = ledger` 记录，`trace_id` 与调用方一致，`task_id` / `user_task_id` 正确；幂等命中与失败不追加账本审计；读接口不写审计；审计不含 `request` / `goal` / `acceptance` / `summary` / `refs` 正文；审计投递失败不回滚业务 |
@@ -1423,12 +1454,14 @@ flowchart TD
 | --- | --- |
 | 任务账本：把用户任务、子任务、状态迁移、结果与 lead 触发写入 SQLite，只存当前状态 | 1、5.2、5.7、5.8、7 |
 | 一次用户任务：`user_task.open` 登记 → `task.assign` 建任务 → `task.complete` 交结果 → lead 触发 → `user_task.finish` | 7.1、7.4、7.6、7.11、7.13、8.1、8.4、8.6、8.11、8.13、9.4 |
-| 状态、持久化与失败模式：`state/hub.db` 的 5 张表、重启不自动恢复 | 5.1、5.2、5.4、1.2 |
-| worker session 丢失或关闭：任务置 `failed` 并写 lead 触发 | 5.7 的 `running` / `blocked → failed`、7.5、7.11；调用方是调度核心 |
-| 权限与人工决策：待决策写 `awaiting_decision` 触发 | 5.8、7.11、7.12 |
+| 状态、持久化与失败模式：`state/hub.db` 的 5 张表；hub 重启时 `running` / `blocked` 任务置 `failed`、`queued` 不自动派发、休眠 worker 与未投递触发保留 | 5.1、5.2、5.4、9.5、1.2 |
+| worker 无法恢复 / runtime 丢失：任务置 `failed` 并写 lead 触发 | 5.7 的 `running` / `blocked → failed`、7.5、7.11；调用方是调度核心 |
+| 任务与会话绑定 workspace：`tasks.workspace` 非空，任务只能派给同一 workspace 的 worker | 5.2.2、5.5、5.6、7.4 |
+| 权限与人工决策：服务器权限请求或原生提问待决策写 `awaiting_decision` 触发；超时按拒绝并结束 worker runtime 后任务置 `blocked` | 5.7、5.8、7.11、7.12 |
+| lead 注入：`LeadNotice` 由 lead 注入适配器渲染为 `LeadInjection` 交给对应插件，accepted / 写入即写 `delivered_at`，无处理确认、无忙冲突 | 5.2.4、5.8、7.11 至 7.13 |
 | 审计日志：`layer = ledger` 的任务与用户任务迁移、结果记录 | 10 |
 | 当前 worker 状态由 `agents` 表直接查看，任务详情关联 `tasks` | 1.1、5.2（`agents` 归注册表）、5.3；账本不提供 `agents` 接口 |
-| 启动顺序：审计 → 任务账本 → 注册表 → ACP 客户端 → 调度核心 → MCP 工具面 | 2、5.1、9.3 |
+| 启动顺序：审计 → 任务账本 → 注册表 → worker 适配器与 lead 注入适配器 → 调度核心 → MCP 工具面；账本打开后由装配层 / 调度核心做启动恢复 | 2、5.1、9.3、9.5 |
 
 ### 12.2 top_design.md 对应
 
@@ -1441,9 +1474,12 @@ flowchart TD
 | C1 单终态、C2 一个 Agent 最多一个活动任务 | 5.7、5.6（唯一约束冲突映射） |
 | C4 各追加表自增 `seq`、不跨表比较 | 5.2.3、5.2.4、5.4、5.9 |
 | C5 同 `(actor, client_request_id)` 重复调用返回同一结果 | 5.9 的自然幂等与 13.2 的幂等键边界 |
-| C7 lead 触发至多一条、prompt 被接受后才写 `delivered_at` | 5.8、7.11、7.13；账本只记录调用，C7 由调度核心保证 |
+| C7 lead 触发至多一条、插件 accepted / 写入后才写 `delivered_at`，无处理确认 | 5.8、7.11、7.13；账本只记录调用，C7 由调度核心保证 |
 | C8 结束用户任务的条件与结束后不再接受任务/不再投递触发 | 5.7、5.8、7.2、7.4、7.11、7.12 |
 | C9 每个子任务归属用户任务、`request` 不截断 | 5.2.1、5.2.2、5.5、7.1、7.4 |
+| C10 / C12 worker 由 hub 通过 SDK 启动、休眠与恢复；恢复失败置 `offline`、任务 `failed` 并写触发 | 5.7 的 `running` / `blocked → failed`、5.8、7.5、7.11；账本只记录 `assignee` 与状态 |
+| C11 `task.assign` 必须带 `workspace`，任务绑定 workspace | 5.2.2、5.5、5.6、7.4 |
+| C13 一个 hub 同一时刻绑定一个 lead，触发由对应插件写入 lead session | 5.2.4、5.8、7.11 至 7.13 |
 | 3、4 的类型与枚举 | 4.7、5.2、5.5、7 的参数类型 |
 | top_design 8 的错误码与 9 的配额 | 5.6、5.5、7 的各接口错误 |
 
@@ -1464,62 +1500,37 @@ flowchart TD
 | `append_lead_trigger` | 7.11 | 8.11 | 5.2.4、5.8 |
 | `pending_lead_triggers` | 7.12 | 8.12 | 5.3、5.8 |
 | `mark_lead_trigger_delivered` | 7.13 | 8.13 | 5.8、5.9 |
+| hub 启动恢复（经 `transition` / `append_lead_trigger`，非账本新接口） | 5.1、5.7 | — | 9.5 |
 | 共享写事务 / 写锁（`write_tx`） | 5.4 | 8.1 至 8.6、8.11、8.13 | 9.1 |
 | 共享读事务（`read_tx`） | 5.4 | 8.3、8.7 至 8.10、8.12 | 9.2 |
-| 共享打开校验（`StorageHandle` / `open`） | 4.2、5.1 | — | 9.3 |
+| 共享打开校验（`StorageHandle` / `open`） | 4.2、5.1 | — | 9.3、9.5 |
 | 序列化（`serde`） | 5.5 | 全部读写的行互转 | 4.7 |
 | 审计投递 | 10 | 8.1、8.2、8.4、8.5、8.6、8.11、8.13 | 10 |
 
-### 12.4 与上游文档的差异与 low design 说明
-
-**已按 golden 对齐**：
-
-- 持久化只保留 5 张表；账本负责 `user_tasks` / `tasks` / `task_events` / `lead_triggers`，`agents` 归注册表并与账本共用 `state/hub.db`、打开校验与写锁（datatype D1 至 D8）。
-- 结果并入 `tasks.result_*`，不建独立结果表；删除 `tasks.refs`；`seq` 改为各追加表自增，不再有全局序号；旧版的同侪消息、外部事件、进度、事件游标与消息表不进入本期 schema 和接口。
-- 接口严格取 top_design 6.4 的 13 个，没有额外方法；`Task` / `TaskSpec` / `TaskResult` / `TaskEvent` / `TaskFilter` / `TaskListPage` / `LeadTrigger` 字段与 top_design 5.x 一致。
-- 表、字段、索引、约束按 datatype 4.1 至 4.6；配额按 top_design 9；错误码按 top_design 4.6 与 8。
-- 语义按 mcp.md 与 structure.md：`task.complete` 以 `attach_result` 落结果并置 `done`；`user_task.finish` 校验活动子任务；用户任务结束后的触发不再投递；worker 轮次结束不等于完成；不引入新状态、新工具或新错误码。
-- 不再实现重启恢复、保留期清理、进度查询、worker 间通信或外部事件（proposal）；打开只做当前 schema 的建表与校验。
-
-**low design 补充与决策**：
-
-1. **共享存储打开入口**：启动顺序要求任务账本先于注册表；本文约定账本初始化时通过共享存储层打开 `state/hub.db`，按 datatype 建齐 5 张表与索引，注册表复用同一 `StorageHandle` 与写锁。共享层可拆为独立模块，接口与行为不变。
-2. **当前 schema 版本**：采用 `PRAGMA user_version = 1` 作为当前 schema 标志，只做建表与版本/表存在性校验，不做迁移、备份、修复；版本不符或 `quick_check` 失败拒绝启动。datatype 只写了「共用 schema 版本」，具体数值由本文补充。
-3. **打开不改业务状态**：不把 `running` / `blocked` 改成别的状态，不补投触发；与注册表自己复位 `agents` 行（注册表文档负责）分开。
-4. **用户任务结束与触发**：`finish_user_task` 不删除也不标记未投递的触发，由 `pending_lead_triggers` 过滤「用户任务仍为 `open`」来兑现「结束后不再投递」。被过滤的行保留在表中，本期不做保留期清理（运维边界见 proposal）。
-5. **投递标记幂等**：`mark_lead_trigger_delivered` 对已投递的重复调用返回 `Ack(ok=true)`、保留首次 `delivered_at`、不再写审计。
-6. **结果幂等**：schema 没有结果哈希列；`attach_result` 用 `summary` / `refs` / `usage` 的规范化等价比较判断重复提交，等价时返回该任务已有的 `done` 事件。重复提交要求 `meta.actor` 等于当前 `assignee`。
-7. **状态迁移边**：5.7 是账本执行的完整迁移表；同态迁移拒绝、`transition` 不接受 `to_state = done`、`blocked → failed` 用于截止时间到期或 worker session 丢失 / 关闭。`attempts` 只在进入 `running` 时加一；终态保留 `assignee`。`blocked → queued` 是账本保留的迁移边，本期末开放（无工具触发，调度核心不调用），未来启用时清空 `assignee`。
-8. **时间顺序**：`transition.at` 与首次 `attach_result.at` 不得早于任务当前 `updated_at`；`create_task.deadline` 必须晚于创建时间。这是账本的防御性校验，调用方仍按 mcp.md 校验 `deadline` 晚于当前时间。
-9. **`page` 的 `worker` 过滤**：只匹配 `tasks.assignee`，不匹配 `tasks.worker` 的点名目标；理由是 datatype 只提供 `ix_tasks_assignee_state` 索引，`TaskFilter.worker` 的类型是 `AgentId`。`limit` 在账本层按 top_design 9 夹到 1..200；mcp.md 对工具参数越界写 `invalid_argument`，由 MCP 工具面在调用前拒绝，账本仍保留边界兜底。
-10. **`events` 上限**：本文不设单次返回条数上限（top_design 6.4 未定义），调用方按最后一条 `seq` 续取；旧设计中的 200 条批上限不再保留。
-11. **原文存储失败**：`request` 为空或类型错返回 `invalid_argument`；SQLite 写入拒绝完整原文返回 `unavailable`，绝不截断。`TaskSpec.goal` / `acceptance` 与 `TaskResult.summary` / `refs` 的超限一律返回 `invalid_argument`。
-12. **审计**：`layer = ledger`，`kind` 取接口名；只在提交且实际写入行时投递；`args` 不含正文，但保留短 `cause`；`request_bytes` / `summary_bytes` / `refs_count` 只记长度或数量。
-13. **`pending_lead_triggers` 限额**：`limit` 默认 50，账本层夹到 1..200；该限额是内部防御，不新增 MCP 参数。
-14. **错误承载**：除两个返回 `Ack` 的接口外，失败抛 `LedgerError`；`user_task` / `task` / `result` 的「不存在」用 `None` 表达，`events` 用空元组，`page` 用空页，不把查询无结果映射成 `not_found`。
-15. **事件/结果空语义**：`events` 不因任务不存在报 `not_found`；`result` 只在 `done` 时返回 `TaskResult`；`attach_result` 的 `result_summary` 必须非空，`refs` 为空时存空数组，`usage` 可为 `NULL`。
-16. **内部原因常量**：`create_task` 的创建事件 `cause` 固定为 `"created"`，`attach_result` 的完成事件 `cause` 固定为 `"result_attached"`；这些是账本内部约定的短句，不是业务枚举。`transition` 的 `cause` 由调用方传入并按 512 B 校验。
-
 ### 12.5 与 proposal.md 的边界
 
-proposal 中列出的外部事件输入、进度、专用可视化、运维管理、容灾与自动恢复、独立 ACP 子进程 worker 模式以及 worker 间通信，本文均不实现、不建表、不提供接口。本文的 5 张表与 13 个接口是本期的冻结范围；恢复其中一项前需先改 [structure.md](../structure.md) 与 [datatype.md](../datatype.md)，再同步本文。
+proposal 中列出的外部事件输入、进度、专用可视化、运维管理、容灾与自动恢复以及 worker 间通信，本文均不实现、不建表、不提供接口；worker runtime 由 hub 的 worker 适配器通过 DSH / Claude SDK 启动、恢复与结束，这不改变账本的 5 张表与 13 个接口。本文的 5 张表与 13 个接口是本期的冻结范围；恢复其中一项前需先改 [structure.md](../structure.md) 与 [datatype.md](../datatype.md)，再同步本文。
 
 ## 13. 未决问题
 
 ### 13.1 已决策
 
 - **5 张表与共享存储**：结果并入 `tasks`，不建独立结果表；不建全局序号表，各追加表自增 `seq`；`agents` 归注册表，与账本共用文件、打开校验与写锁（2026-12-27）。
-- **账本只做当前 schema**：打开时建表/校验；不做 schema 迁移、备份、恢复、保留期清理与重启恢复；打开不改业务状态（2026-12-27）。
+- **账本只做当前 schema**：打开时建表/校验；不做 schema 迁移、备份、恢复、保留期清理与自动重启恢复；打开不改业务状态（2026-12-27）。
 - **接口与契约**：采用 top_design 6.4 的 13 个接口与类型；不新增接口；`TaskFilter.worker` 只匹配 `assignee`；`events` 按 `task_events.seq` 增量（2026-12-27）。
 - **状态机**：5.7 的迁移表；同态迁移拒绝；`transition` 不接收 `to_state = done`；`attach_result` 是唯一完成入口；C1 单终态与 C2 唯一索引由数据库兜底；进入 `running` 时 `attempts` 加一（2026-12-27）。
 - **用户任务**：`request` 不截断；`finish_user_task` 先校验没有 `queued` / `running` / `blocked` 子任务，同一 outcome 重复提交幂等成功；结束后新 `create_task` 与 `append_lead_trigger` 返回 `conflict`（2026-12-27）。
 - **结果与幂等**：结果三列与 `state = done`、`running → done` 事件同一事务；无结果哈希列时以三字段规范化等价判断幂等，等价返回首次 `done` 事件；结果只允许 `done` 时非空（2026-12-27）。
 - **lead 触发**：账本不在 `transition` / `attach_result` 中自动写触发，由调度核心调用 `append_lead_trigger`；只在用户任务 `open` 时生成；`pending_lead_triggers` 按 `seq` 升序、仅取未投递且用户任务仍 `open` 的行；C7 的至多一条由调度核心保证（2026-12-27）。
 - **投递标记**：`mark_lead_trigger_delivered` 填 `delivered_at`，重复调用幂等成功、保留首次时间、不写审计；不检查用户任务状态（2026-12-27）。
+- **hub 重启恢复**：账本打开不修改任务；装配层 / 调度核心经 `transition` 将上一运行 `running` / `blocked` 任务置 `failed` 并 `append_lead_trigger(task_failed)`，`queued` 保持且不自动派发；休眠 worker 与未投递触发保留；不新增恢复接口、表或状态（2026-12-27）。
+- **workspace**：`tasks.workspace` 与 `TaskSpec.workspace` 非空，账本校验绝对路径与 4096 B 并原样保存；允许根目录校验归 MCP 工具面，会话 workspace 绑定校验归调度核心与注册表（2026-12-27）。
+- **lead 触发投递语义**：`delivered_at` 表示 lead 注入插件 accepted / 写入，不是模型处理；无处理确认、无忙碌冲突；插件按 `trigger_seq` 去重，accepted 后不重试，`unavailable` 留队列（2026-12-27）。
 - **分页**：`page` 按 `updated_at DESC, task_id DESC`，取 `limit + 1` 行判断下一页，游标不透明、解码失败返回 `invalid_argument`；`limit` 夹到 1..200（2026-12-27）。
 - **错误与审计**：错误码只用 top_design 4.6 的 `invalid_argument` / `not_found` / `conflict` / `unavailable` / `internal`，不产生 `denied` / `timeout`；审计 `layer = ledger`，只在实际写入提交后投递，不写正文（2026-12-27）。
-- **旧模型清除**：旧版的任务结果独立表、消息表、事件表、事件游标、进度表、全局序号表、任务血缘 `tasks.refs`、旧分期口径与本文件之外的同侪/事件/进度接口全部不进入本期设计（2026-12-27）。
 
 ### 13.2 仍未决
 
 - **跨重启的请求幂等**：C5 要求同 `(actor, client_request_id)` 重复调用返回同一结果，但本期 5 张表没有持久化请求键的位置，本文明确账本不按 `client_request_id` 去重；`open_user_task`、`create_task`、`append_lead_trigger` 的重复提交去重依赖 MCP 工具面的内存表。hub 重启后内存表丢失，窗口内重发可能新建用户任务、子任务或触发。是否在后续增加持久化幂等键（需要改 schema）尚未决定。
+- **启动恢复细节**：调度核心 / 装配层对上一运行活动任务调用 `transition(failed)` 与 `append_lead_trigger(task_failed)` 的执行顺序、失败任务的 `cause` 文案与并发保护，以及用户任务已结束时的触发过滤，留 low design；账本只提供既有接口。
+- **workspace 路径规范化**：账本按原样保存 `TaskSpec.workspace`，不做符号链接、相对段或大小写归一；允许根目录匹配与路径存在性校验的具体规则（是否取真实路径）需在工具面与调度核心侧确认，账本不擅自改写路径。

@@ -10,19 +10,19 @@ MCP 工具面（下称「工具面」）是 lead session 与 worker session 调�
 
 - 接收 MCP 请求，在装配层已绑定身份的连接上构造 `ToolContext`；
 - 执行公共流水线：收包、确认身份已绑定、角色权限、参数校验、幂等、分派、审计；
-- 把本期 11 个工具翻译成对任务账本、注册表、调度核心、ACP 客户端的调用，并把结果包装成统一返回；
+- 把本期 11 个工具翻译成对任务账本、注册表、调度核心、worker 适配器与 hub 配置的调用，并把结果包装成统一返回；
 - 为 `task.wait` 维护同一 turn 内等待终态的等待表，并接收调度核心的 `wake_task` 回调；
-- 在 `agent.list` 中合并注册表的在册 worker session 快照与 ACP 客户端的 worker profile 目录。
+- 在 `agent.list` 中合并注册表的在册 worker session 快照与 hub 配置的 worker profile；profile 由 hub 配置定义，不落 SQLite。
 
 不负责：
 
 - **不建立传输、不校验 `hub/hello`**：MCP 的 Unix socket、stdio shim 与 `hub/hello` 身份绑定由装配层提供（见 [structure.md](../structure.md) 的 MCP 传输与身份一节、[top_design.md](../top_design.md) 6.7）；工具面只消费已绑定身份的连接。
 - **不选人、不调度**：`task.assign` 只校验用户任务存在且为 `open`、写账本建任务，再交调度核心 `submit`；worker 目标校验、复用或创建 worker session、占用与退避重试都在调度核心。
-- **不裁决权限**：`request_permission` 与 elicitation 的规则判定、待决策保存与应答回填都在 ACP 客户端；工具面只承载 `ask.pending` / `ask.answer` 的读写。
+- **不裁决权限**：权限请求（DSH `approval/request`、Claude `can_use_tool`）与原生提问（DSH `user-question/ask`、Claude `AskUserQuestion`）的四档规则判定、待决策保存、`allow_always` 记录与应答回填都在 worker 适配器共享的待决策层；工具面只承载 `ask.pending` / `ask.answer` 的读写。不回填通用 elicitation。
 - **不推进任务状态机**：任务状态迁移与结果写入只在任务账本和调度核心；`task.cancel` 也只调调度核心 `cancel`。
-- **不投递 lead 通知**：worker 进入终态或出现待决策时，调度核心写 `lead_triggers` 并交 ACP 客户端向已有 lead session 发 `session/prompt`；工具返回不带通知计数，也不消费触发。
+- **不投递 lead 通知**：worker 进入终态或出现待决策时，调度核心写 `lead_triggers` 并交 lead 注入适配器推给对应 DSH / Claude Code 插件；插件 accepted / 写入即记 `delivered_at`，无处理确认、无忙冲突。工具返回不带通知计数，也不消费触发。
 - **不落新表**：工具面不直接读写 SQLite；持久化只经任务账本与注册表，本期只用 [datatype.md](../datatype.md) 的 5 张表。
-- **不管理 worker profile**：worker profile 由 runtime 宿主预定义，工具面只经 ACP 客户端读取并转交。
+- **不管理 worker profile**：worker profile 由 hub 配置定义（运行时类型、能力、工具、权限、模型 / preset / SDK 选项与凭据环境变量引用），工具面只经装配层注入的配置读取并转交，不提供新增 / 修改接口。
 - **不做业务重试**：失败原样返回错误码，由调用方决定重试或改派。
 
 ### 1.1 本期范围
@@ -31,7 +31,7 @@ MCP 工具面（下称「工具面」）是 lead session 与 worker session 调�
 
 | 工具 | 调用方 | 用途 |
 | --- | --- | --- |
-| `agent.list` | lead / worker | 合并返回在册 worker session 与 runtime 宿主 worker profile |
+| `agent.list` | lead / worker | 合并返回在册 worker session（含 `hibernated`、`workspace`、`runtime`）与 hub 配置的 worker profile |
 | `user_task.open` | lead | 保存用户任务完整原文，返回 `user_task_id`；不触发 lead |
 | `task.assign` | lead | 在指定用户任务下建子任务并入队 |
 | `task.status` | lead / worker | 查任务快照与最近状态变化；worker 只能查自己持有的任务 |
@@ -40,14 +40,14 @@ MCP 工具面（下称「工具面」）是 lead session 与 worker session 调�
 | `task.cancel` | lead | 取消任务并释放占用 |
 | `task.wait` | lead | 同一 turn 内等待任务终态，或重读终态结果 |
 | `user_task.finish` | lead | 以 `done` / `cancelled` 结束用户任务 |
-| `ask.pending` | lead | 查看等待回答的权限与 elicitation 请求 |
+| `ask.pending` | lead | 查看等待回答的权限请求与原生提问 |
 | `ask.answer` | lead | 回答待决策并写回发起请求的 worker |
 
 成功返回 `ok = true`；失败返回 `ok = false` 与 `error`（`ErrorEnvelope`）。`task.complete`、`task.cancel`、`user_task.finish`、`ask.answer` 只返回受理回执，不另带业务 `data`；`user_task.open` 返回 `user_task_id` 与 `state`，`task.assign` 返回 `TaskReceipt`，其余工具按 [mcp.md](../mcp.md) 的字段返回。所有工具都可能返回 `internal`，遇到时带 `trace_id` 报给 lead 并查审计，下面各接口的错误表不再重复列出。
 
 ### 1.2 非本期与提案
 
-本期不实现 [proposal.md](../proposal.md) 列出的能力：外部事件输入、任务进度、专用查看器与导出、运维管理（备份 / 恢复 / schema 迁移 / 保留期清理 / 审计轮转与查询）、容灾与自动恢复、由 hub 启动的独立 ACP 子进程 worker、可选传输与部署形态，以及 worker 间通信。工具面不提供用户入口，用户只与外部 lead session 对话。
+本期不实现 [proposal.md](../proposal.md) 列出的能力：外部事件输入、任务进度、专用查看器与导出、运维管理（备份 / 恢复 / schema 迁移 / 保留期清理 / 审计轮转与查询）、容灾与自动恢复、可选传输与部署形态，以及 worker 间通信。worker runtime 由 hub 的 worker 适配器通过 DSH / Claude SDK 启动、恢复与结束，这属于本期范围；工具面不启动 runtime、不创建或托管 lead session。**不提供通用 elicitation 的回填**，只支持两种运行时的原生提问。工具面不提供用户入口，用户只与外部 lead session 对话。
 
 MCP 传输只开本机 Unix socket `state/run/mcp.sock`（目录 `0700`、socket 文件 `0600`），不开 TCP；lead 与 worker 都经 `alpaca_agent_hub mcp --stdio` shim 接入。可选 HTTP 传输不属于本期。
 
@@ -59,14 +59,15 @@ MCP 传输只开本机 Unix socket `state/run/mcp.sock`（目录 `0700`、socket
 | 注册表 | `agent.list` 取在册 worker session：`page(AgentQuery) -> AgentPage` | 工具面 → 注册表；同步只读 |
 | 任务账本 | 用户任务与子任务：`open_user_task` / `finish_user_task` / `user_task` / `create_task` / `task` / `events` / `result` / `attach_result` / `page` | 工具面 → 任务账本；同步 |
 | 调度核心 | `task.assign` 调 `submit`，`task.complete` 调 `release_agent`，`task.cancel` 调 `cancel`；调度核心向工具面回调 `wake_task` | 工具面 → 调度核心（异步 / 通知）；调度核心 → 工具面 `wake_task` |
-| ACP 客户端 | `agent.list` 调 `worker_profiles()`，`ask.pending` 调 `pending(TaskId?)`，`ask.answer` 调 `resolve(...)` | 工具面 → ACP 客户端；同步 / 异步 |
+| worker 适配器 | `ask.pending` 调 `pending(TaskId?) -> PendingPage`，`ask.answer` 调 `resolve(question_id, answer, meta) -> Ack`；`task.complete` / `task.cancel` 不直接调适配器，由调度核心结束 runtime 进程并保留会话 | 工具面 → worker 适配器（只读写待决策）；同步 / 异步 |
+| hub 配置 | `agent.list` 调 `profiles() -> tuple[WorkerProfile, ...]`；`task.assign` 读取允许的 workspace 根目录校验 `workspace` | 工具面 → hub 配置；同步只读 |
 | 审计日志 | 每个 `tools/list`、`tools/call` 调 `emit(AuditRecord)` | 工具面 → 审计日志；入队即返回 |
 
-工具面自身不持有持久化业务状态，只在内存持有两类运行时结构：幂等缓存与 `task.wait` 等待表。任务、用户任务、结果与 worker session 状态分别以任务账本、注册表和 SQLite 为准。
+工具面自身不持有持久化业务状态，只在内存持有两类运行时结构：幂等缓存与 `task.wait` 等待表。任务、用户任务、结果与 worker session 状态分别以任务账本、注册表和 SQLite 为准；worker profile 与允许根目录来自装配层注入的 hub 配置，不在请求时读写 SQLite，不做缓存副本。
 
 ## 3. 设计结构
 
-数据从 MCP 连接进来：lead 或 worker 经装配层提供的连接发来 MCP 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向描述时另画箭头。分区按 MCP 接口划分：协议方法一个区、11 个工具各一个执行区；**公共流水线与共享资源不按接口分区**，画在工具执行区之外。`agent.list` 的 `agents` 来自注册表 `page`、`profiles` 来自 ACP 客户端 `worker_profiles()`，合并后返回。
+数据从 MCP 连接进来：lead 或 worker 经装配层提供的连接发来 MCP 请求。**图中的箭头表示数据流，标注的是流过去的数据**；返回数据沿原边反向描述时另画箭头。分区按 MCP 接口划分：协议方法一个区、11 个工具各一个执行区；**公共流水线与共享资源不按接口分区**，画在工具执行区之外。`agent.list` 的 `agents` 来自注册表 `page`、`profiles` 来自 hub 配置 `profiles()`，合并后返回；`task.assign` 从 hub 配置读取允许根目录校验 `workspace`；`ask.pending` / `ask.answer` 读写 worker 适配器共享的待决策层。
 
 ```mermaid
 flowchart TB
@@ -130,7 +131,8 @@ flowchart TB
         REG["注册表<br/>page(AgentQuery)"]
         LEDGER["任务账本"]
         SCHED["调度核心"]
-        ACP["ACP 客户端"]
+        WAD["worker 适配器<br/>pending / resolve"]
+        CFG["hub 配置<br/>worker profiles / 允许根目录"]
         IDTBL["幂等缓存（内存）"]
         WAIT["task.wait 等待表"]
         WAKE["wake_task<br/>调度核心回调"]
@@ -169,12 +171,14 @@ flowchart TB
     DISPATCH -->|"handler 调用"| T11
     T1 -->|"AgentQuery"| REG
     REG -->|"AgentPage 的 agents"| T1
-    T1 -->|"worker_profiles()"| ACP
-    ACP -->|"tuple[WorkerProfile, ...]"| T1
+    T1 -->|"profiles()"| CFG
+    CFG -->|"tuple[WorkerProfile, ...]"| T1
     T2 -->|"open_user_task(request, meta)"| LEDGER
     LEDGER -->|"UserTask"| T2
     T3 -->|"user_task / create_task"| LEDGER
     LEDGER -->|"UserTask / Task"| T3
+    T3 -->|"读取允许根目录校验 workspace"| CFG
+    CFG -->|"允许 / 不在允许根目录"| T3
     T3 -->|"submit(task, meta)"| SCHED
     SCHED -->|"TaskReceipt"| T3
     T4 -->|"task / events"| LEDGER
@@ -193,10 +197,10 @@ flowchart TB
     WAIT -->|"TaskView 或超时信号"| T8
     T9 -->|"user_task / finish_user_task"| LEDGER
     LEDGER -->|"UserTask / Ack"| T9
-    T10 -->|"pending(task_id)"| ACP
-    ACP -->|"PendingPage"| T10
-    T11 -->|"resolve(question_id, decision, text, source, meta)"| ACP
-    ACP -->|"Ack"| T11
+    T10 -->|"pending(task_id)"| WAD
+    WAD -->|"PendingPage"| T10
+    T11 -->|"resolve(question_id, answer, meta)"| WAD
+    WAD -->|"Ack"| T11
     SCHED -->|"wake_task(task_id, TaskView)"| WAKE
     WAKE -->|"完成等待项"| WAIT
     CANCEL -->|"清等待项"| WAIT
@@ -241,7 +245,7 @@ flowchart TB
 
 调用规则（设计约束）：
 
-- 处理器**只能**经任务账本、注册表、调度核心、ACP 客户端与等待表改状态；处理器之间不得互相调用，也不得直接读写 SQLite。
+- 处理器**只能**经任务账本、注册表、调度核心、worker 适配器与等待表读写状态；hub 配置只读；处理器之间不得互相调用，也不得直接读写 SQLite。
 - 所有返回都必须经过 `wrap_result` 与 `emit_audit`，包括失败与越权；JSON-RPC 协议错除外（见 5.5）。
 - 处理器的业务参数只从 `validate_args` 的返回值取，禁止再读原始 JSON；`meta` 只从 `ToolContext` 构造，不读参数里的身份字段。
 - `task.wait` 必须走等待表，由 `wake_task` 或截止时间唤醒，不得自行轮询账本；其余工具不得阻塞等待。
@@ -337,12 +341,12 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 
 - 工具面**不新增 SQLite 表**，也不直接写 SQLite；用户任务、任务、状态事件、结果、lead 触发与 worker session 状态分别由任务账本、注册表写到 [datatype.md](../datatype.md) 规定的 5 张表。
 - 工具面的运行时内存只有两类：`IdempotencyEntry` 表与 `TaskWaitEntry` 表。hub 关闭或重启时两者清空，不跨重启恢复在途等待与幂等结果。
-- 工具面只在内存保留幂等缓存与等待表，不缓存任务快照、用户任务或 worker profile；`agent.list` 不缓存注册表结果与 profile 列表。
+- 工具面只在内存保留幂等缓存与等待表，不缓存任务快照、用户任务或 worker profile；`agent.list` 不缓存注册表结果与 profile 列表；worker profile 与允许根目录来自启动时注入的 hub 配置。
 
 ### 5.2 传输与连接契约
 
-- hub 在 `state/run/mcp.sock` 监听本机 Unix 域套接字（目录 `0700`、socket 文件 `0600`），不开 TCP。lead 与 worker 都经 `alpaca_agent_hub mcp --stdio` shim 接入；worker 的 shim 由 runtime 宿主在 `session/new` 时注入同一 hub 配置。
-- 连接先发 `hub/hello`（`agent_id` + `role`）绑定身份：lead 必须匹配配置里的 lead；worker 必须在注册表里。绑定校验、连接建立与失败重试由装配层完成（见 [top_design.md](../top_design.md) 6.7）；工具面收到的连接已经绑定身份。
+- hub 在 `state/run/mcp.sock` 监听本机 Unix 域套接字（目录 `0700`、socket 文件 `0600`），不开 TCP。lead 与 worker 都经 `alpaca_agent_hub mcp --stdio` shim 接入；worker session 的 shim 由 worker 适配器在启动 / 恢复 worker runtime 时按 profile 注入，指向同一 hub。
+- 连接先发 `hub/hello`（`agent_id` + `role`）绑定身份：lead 必须匹配配置里的 lead；worker 必须在注册表里。绑定校验、连接建立与失败重试由装配层完成（见 [top_design.md](../top_design.md) 6.8）；工具面收到的连接已经绑定身份。
 - 工具面的 `receive_call` 只消费已绑定连接；每次 `tools/call` 由该连接绑定的 `agent_id` 与 `role` 构造 `ToolContext`。请求参数里出现的身份字段一律忽略，不参与判定。
 - 本机同 uid 与 socket 文件权限是本期信任边界；MCP 方法只用 `initialize`、`tools/list`、`tools/call`、`notifications/cancelled`。
 
@@ -361,7 +365,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 
 - 每次 `tools/call` 可带请求元信息 `client_request_id`（幂等键）与 `trace_id`；缺省 `trace_id` 由工具面生成。内部调用带 `RequestMeta` 时，`actor` 取 `ToolContext.agent_id`，`trace_id` 取 `ToolContext.trace_id`，`client_request_id` 取 `ToolContext.client_request_id`；没有 `meta` 参数的账本只读接口不强行传。
 - 按设计约束 C5，`user_task.open`、`task.assign`、`task.complete`、`user_task.finish`、`ask.answer` 对同一 `(actor, client_request_id)` 的重复调用返回同一结果。工具面在参数校验通过、分派处理器之前查 `IdempotencyEntry`：键为 `(actor, client_request_id)`，同时记下 `tool` 与 `args_fingerprint`；命中且工具名与参数摘要一致时直接返回 `result`，不再进处理器、不重复改状态。
-- 命中同一键但工具名或参数摘要不同，按 [top_design.md](../top_design.md) 第 8 节的通用语义返回 `conflict`；[mcp.md](../mcp.md) 只在 `task.assign` 的错误表里显式列出这一条，其余四个 C5 工具沿用同一判定（属 low design 补充，见 12.4）。
+- 命中同一键但工具名或参数摘要不同，按 [top_design.md](../top_design.md) 第 8 节的通用语义返回 `conflict`；[mcp.md](../mcp.md) 只在 `task.assign` 的错误表里显式列出这一条，其余四个 C5 工具沿用同一判定（属 low design 补充）。
 - 不带 `client_request_id` 时不去重，按普通调用执行。其余 6 个工具不是 C5 工具：可接收 `client_request_id` 并透传到 `meta` 与审计，但不短路、不写缓存，不新增去重语义。
 - 幂等缓存只在内存、默认保留 24 小时；hub 重启后缓存清空，跨重启的重复请求无法被缓存拦截。跨重启是否需要在账本落唯一键留到 13.2。
 
@@ -373,7 +377,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | 业务错 | `result.structuredContent.ok = false` 并带 `ErrorEnvelope` | `conflict` 任务已终态、`denied` 越权 |
 | 参数语义错 | 业务错里的 `invalid_argument` | 字段超长、`deadline` 已过、`outcome` 非法 |
 
-规则：**结构不合法**才用 JSON-RPC 错；JSON 结构正确但参数语义或业务不成立，一律走业务错，保证 Agent 能读到错误码。`task.wait` 到点不是错误，用 `timed_out = true` 表示；`unavailable` 只在账本、调度核心或 ACP 客户端不可用及 hub 正在关闭时使用。所有业务错也走 `emit_audit`，`result` 记为 `error:<code>` 或 `denied`。
+规则：**结构不合法**才用 JSON-RPC 错；JSON 结构正确但参数语义或业务不成立，一律走业务错，保证 Agent 能读到错误码。`task.wait` 到点不是错误，用 `timed_out = true` 表示；`unavailable` 只在账本、调度核心或 worker 适配器不可用及 hub 正在关闭时使用。所有业务错也走 `emit_audit`，`result` 记为 `error:<code>` 或 `denied`。
 
 ### 5.6 task.wait 等待表与 wake_task
 
@@ -383,6 +387,23 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 - 等待项到截止时间仍未终态时，重新读账本当前 `task` / `events` / `result`，返回当前快照并置 `timed_out = true`。等待项在响应、取消或超时后立即注销，避免 `wake_task` 写到已经结束的等待。
 - 等待表不写任务状态、不写 `task_events`、不消费 lead 触发；hub 关闭时清空等待表，进行中的等待以 `unavailable` 结束（见 7.8）。
 
+### 5.7 配额与参数校验
+
+工具面按 [mcp.md](../mcp.md) 与 [top_design.md](../top_design.md) 9 在调用内部接口前校验并补默认值；超限返回 `invalid_argument`，不静默截断。校验通过的规范化参数进入处理器，账本与 worker 适配器仍做各自的防御性校验。
+
+| 工具 | 字段 | 上限 / 约束 | 超限或非法时 |
+| --- | --- | --- | --- |
+| `user_task.open` | `request` | 不设业务上限，不摘要、不截断 | 缺失、非字符串或为空返回 `invalid_argument`；传输 / SQLite 失败返回 `unavailable` |
+| `task.assign` | `goal` / `acceptance` / `workspace` | 8 KiB / 2 KiB / 4096 B；`workspace` 必须是存在的绝对路径且位于 hub 配置的允许根目录内；`deadline` 必须晚于当前时间 | `invalid_argument` |
+| `task.assign` | `worker` / `capabilities` | `worker` 非空字符串（在册 worker 名或 hub 配置的 profile 名）；`capabilities` 为能力标签元组 | `invalid_argument` |
+| `task.complete` | `summary` / `refs` / `usage` | 16 KiB；32 项、每项 256 B；`usage` 值为非负整数 | `invalid_argument` |
+| `task.cancel` | `reason` | 512 B | `invalid_argument` |
+| `task.wait` | `timeout_s` | 1..60，越界夹到边界（非整数返回 `invalid_argument`） | 夹取 / `invalid_argument` |
+| `task.list` | `limit` / `cursor` | `limit` 1..200、`cursor` 为上一页返回的字符串；越界 `limit` 由工具面返回 `invalid_argument` | `invalid_argument` |
+| `ask.answer` | `decision` / `answers` / `text` / `source` | `decision` 取 `allow_once` / `allow_always` / `reject`；`answers` 为 `QuestionAnswer` 元组（`id` / `selected` / `custom`，`custom` ≤ 2 KiB）；`text` ≤ 4 KiB；`source` 只取 `lead` / `user` | `invalid_argument` |
+
+权限请求与原生提问的答案分开校验：走 `decision` 时不能同时给 `answers`；走 `answers` 时必须逐项对应当前待决策的 `QuestionItem.id`，`selected` 必须是该问题选项标签（多选按运行时要求给出），自由文本放进 `custom` 或 `text`。问题是否存在、是否已答或已超时由 worker 适配器的待决策层判定，分别映射 `not_found` / `conflict`；答案是否满足运行时选项由该层按待决策记录校验并以 `invalid_argument` 返回。工具面不解释 SDK 的权限或提问选项映射。
+
 ## 6. 身份与权限
 
 ### 6.1 身份来源
@@ -390,7 +411,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 - 连接建立时由 shim 发 `hub/hello`（`agent_id` + `role`），装配层校验后绑定连接；工具面只从连接读取绑定的 `agent_id` 与 `role`，不重新校验 hello。
 - `role = lead` 的 `agent_id` 必须等于配置中的 lead；lead 不登记、不进入注册表，也不出现在 `agent.list` 的 `agents` 中。`role = worker` 的 `agent_id` 必须在注册表中，对应一个在册 worker session；worker profile 名不是身份，不能冒充 worker。
 - 请求参数与请求元信息里的 `actor` / `role` / `agent_id` 不参与身份判定，按未知字段忽略并保留在审计的原始参数中。
-- `trace_id` 可由调用方提供，缺省由工具面生成；一次调用内的账本、调度核心与 ACP 调用使用同一个 `trace_id`。审计用 `agent_id` + `trace_id` 串联，不依赖 ACP 会话号。
+- `trace_id` 可由调用方提供，缺省由工具面生成；一次调用内的账本、调度核心与 worker 适配器调用使用同一个 `trace_id`。审计用 `agent_id` + `trace_id` 串联，不依赖 worker 会话号。
 
 ### 6.2 权限矩阵
 
@@ -408,7 +429,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | `ask.pending` | ✅ | ❌ | 查看待决策只属 lead |
 | `ask.answer` | ✅ | ❌ | 回答待决策只属 lead |
 
-矩阵与 [structure.md](../structure.md) 的工具表、[mcp.md](../mcp.md) 的调用方列一致；`tools/list` 返回全部 11 个工具，角色限制在 `tools/call` 的 `check_role` 处执行（见 12.4）。
+矩阵与 [structure.md](../structure.md) 的工具表、[mcp.md](../mcp.md) 的调用方列一致；`tools/list` 返回全部 11 个工具，角色限制在 `tools/call` 的 `check_role` 处执行。
 
 ### 6.3 越权与归属校验
 
@@ -416,11 +437,13 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 - `task.status` 对 worker 额外做归属校验：读取任务快照后，若任务不存在或 `assignee` 不是调用方 worker，按 [mcp.md](../mcp.md) 返回 `not_found`，不泄露其他 worker 的任务。
 - `task.complete` 由 worker 调用时，任务必须存在、由该 worker 持有且状态允许；校验规则见 7.6。
 - `ask.answer` 的 `source` 只接受 `lead` 或 `user`；`rule` 与 `timeout` 不是 MCP 调用方可填的来源，填入时返回 `invalid_argument`。
+- `ask.answer` 按待决策类型校验回答：权限请求必须给 `decision`，原生提问必须给与 `QuestionItem` 对齐的 `answers`；类型不匹配或缺项返回 `invalid_argument`。`decision_source = rule` 的自动放行由 hub 在 worker 会话内记录 `allow_always` 后产生，不由 MCP 调用方传入。
+- `task.assign` 的 `workspace` 由 lead 传入，工具面校验其存在且位于 hub 配置的允许根目录内；worker 会话绑定 `workspace`，目标在册 worker 的绑定必须与任务一致，换 workspace 只能新建 worker。
 - lead 不登记、worker profile 不登记；工具面不提供用户入口，也不把 lead 放进 `agent.list` 的候选。
 
 ## 7. 接口规格
 
-每个工具给出调用方、参数表、返回、错误与备注。所有处理器的 `meta` 都从 `ToolContext` 构造（`trace_id`、`actor`、`client_request_id`），不来自业务参数；调用任务账本、调度核心与 ACP 客户端时按各自的 `meta` 参数传下去。参数表沿用「名称 / 类型 / 功能 / 默认值」四列。
+每个工具给出调用方、参数表、返回、错误与备注。所有处理器的 `meta` 都从 `ToolContext` 构造（`trace_id`、`actor`、`client_request_id`），不来自业务参数；调用任务账本、调度核心与 worker 适配器时按各自的 `meta` 参数传下去。参数表沿用「名称 / 类型 / 功能 / 默认值」四列。
 
 ### 7.1 agent.list
 
@@ -430,14 +453,14 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | --- | --- | --- | --- |
 | `capability` | `Capability \| None` | 只返回具备该能力标签的 worker session；profile 目录不按此过滤 | `None` |
 
-- 返回：`ok`；`data.agents`（`tuple[AgentDescriptor, ...]`，来自注册表 `page(AgentQuery)`，默认 `()`）；`data.profiles`（`tuple[WorkerProfile, ...]`，来自 ACP 客户端 `worker_profiles()`，默认 `()`）；`error`。
+- 返回：`ok`；`data.agents`（`tuple[AgentDescriptor, ...]`，来自注册表 `page(AgentQuery)`，默认 `()`；含 `profile`、`runtime`、`workspace`、`state`、`hibernated`、`current_task`、`session_id`）；`data.profiles`（`tuple[WorkerProfile, ...]`，来自 hub 配置 `profiles()`，默认 `()`）；`error`。
 - 错误：
 
 | 错误码 | 触发条件 | 处理 |
 | --- | --- | --- |
 | `invalid_argument` | `capability` 不是字符串 | 修正参数后重试 |
 
-- 备注：工具面先以 `AgentQuery(capability=...)` 调注册表 `page` 取在册 worker session，再调 ACP 客户端 `worker_profiles()` 取 runtime 宿主提供的只读 profile，最后合并为 `AgentPage` 返回。`capability` 只过滤 `agents`，不过滤 `profiles`；结果不缓存，注册表与 profile 目录变化立即可见。`agents` 的 `profile` / `session_id` / `state` 等字段以 `AgentDescriptor` 原样返回。
+- 备注：工具面先以 `AgentQuery(capability=...)` 调注册表 `page` 取在册 worker session，再读取 hub 配置的 worker profile，最后合并为 `AgentPage` 返回。`capability` 只过滤 `agents`，不过滤 `profiles`；结果不缓存。`agents` 的 `profile` / `runtime` / `workspace` / `state` / `hibernated` / `current_task` / `session_id` 以 `AgentDescriptor` 原样返回：`state = idle` 且 `hibernated = true` 表示 runtime 进程已结束、会话可恢复，lead 点名它时由调度核心先恢复同一会话。worker profile 由 hub 配置定义，工具面不提供新增 / 修改工具。
 
 ### 7.2 user_task.open
 
@@ -468,7 +491,8 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | `goal` | `str` | 任务目标，UTF-8 不超过 8 KiB | 无 |
 | `acceptance` | `str` | 验收标准，UTF-8 不超过 2 KiB | 无 |
 | `deadline` | `Timestamp` | 截止时间，必须晚于当前时间 | 无 |
-| `worker` | `str` | lead 点名的在册 worker session 名或 runtime 宿主 worker profile 名 | 无 |
+| `workspace` | `str` | 绝对工作目录；必须存在且在 hub 配置的允许根目录内；UTF-8 不超过 4096 B | 无 |
+| `worker` | `str` | lead 点名的在册 worker 名或 hub 配置的 worker profile 名 | 无 |
 | `capabilities` | `tuple[Capability, ...]` | 要求的能力标签，供调度校验覆盖 | `()` |
 
 - 返回：`ok`；`data.task_id`（`TaskId`）；`data.state`（`TaskState`，通常为 `queued`）；`data.accepted`（`bool`）；`data.error`（`ErrorEnvelope \| None`，不受理的原因）；`error`。
@@ -476,13 +500,13 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 
 | 错误码 | 触发条件 | 处理 |
 | --- | --- | --- |
-| `invalid_argument` | 缺参、字段超长、`deadline` 已过、`user_task_id` 不是正整数 | 修正参数后重试 |
+| `invalid_argument` | 缺参、字段超长、`deadline` 已过、`user_task_id` 不是正整数、`workspace` 不是绝对路径 / 不存在 / 不在允许根目录内、`worker` 为空 | 修正参数后重试 |
 | `not_found` | `user_task_id` 对应的用户任务不存在 | 先 `user_task.open`，或使用正确编号 |
 | `conflict` | 用户任务已 `done` / `cancelled`，或同一 `client_request_id` 的重试参数不同 | 换用户任务 / 请求键，或按首次结果处理 |
 | `unavailable` | 账本或调度核心不可用 | 退避重试 |
 | `denied` | worker 调用 | 交给 lead |
 
-- 备注：处理器先调账本 `user_task(user_task_id)` 校验用户任务存在且为 `open`（不存在映射 `not_found`，非 `open` 映射 `conflict`），再调账本 `create_task(user_task_id, spec, meta)` 得到 `Task`，最后调调度核心 `submit(task, meta)` 取得 `TaskReceipt` 并放入 `data`。`submit` 返回的 `accepted = false` 属业务结果：外层仍 `ok = true`，由 `data.error` 说明不受理原因；账本或调度核心本身不可用时外层返回 `unavailable`。派发在返回后异步进行，worker 目标不在册、profile 无法创建或正忙不在这里同步报错，由调度核心按退避重试，重试耗尽或不可重试时再经 lead 触发链路通知 lead。任务不存在、用户任务已终态等错误严格按上表映射。
+- 备注：处理器校验 `workspace` 存在且位于 hub 配置的允许根目录内（参数形态在 `validate_args` 校验，目录存在性与根目录匹配在处理器内、建任务前完成），随后调账本 `user_task(user_task_id)` 校验用户任务存在且为 `open`（不存在映射 `not_found`，非 `open` 映射 `conflict`），再调账本 `create_task(user_task_id, spec, meta)` 得到 `Task`（`TaskSpec.workspace` 随任务落库），最后调调度核心 `submit(task, meta)` 取得 `TaskReceipt` 并放入 `data`。`submit` 返回的 `accepted = false` 属业务结果：外层仍 `ok = true`，由 `data.error` 说明不受理原因；账本或调度核心本身不可用时外层返回 `unavailable`。派发在返回后异步进行：点名的在册 worker 必须存在、与任务同 workspace 才会被占用；点名 profile 时调度核心按同 profile、同 workspace 复用空闲或休眠 worker，没有才通过 worker 适配器拉起新 runtime；目标不在册、profile 无法创建、正忙、workspace 不匹配或恢复失败在调度阶段处理，重试耗尽或不可重试时经 lead 触发链路通知 lead。worker 会话绑定 `workspace`，可跨 `user_task` 复用，换 workspace 必须新建 worker。
 
 ### 7.4 task.status
 
@@ -492,7 +516,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | --- | --- | --- | --- |
 | `task_id` | `TaskId` | 要查的任务 | 无 |
 
-- 返回：`ok`；`data.task`（`Task`，含 `user_task_id` 与当前占用者）；`data.last_events`（`tuple[TaskEvent, ...]`，默认 `()`）；`error`。
+- 返回：`ok`；`data.task`（`Task`，含 `user_task_id`、`spec.workspace` 与当前占用者）；`data.last_events`（`tuple[TaskEvent, ...]`，默认 `()`）；`error`。
 - 错误：
 
 | 错误码 | 触发条件 | 处理 |
@@ -522,7 +546,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | `invalid_argument` | 状态值非法、`limit` 越界、`user_task_id` 非法 | 修正参数后重试 |
 | `denied` | worker 调用 | 交给 lead |
 
-- 备注：处理器把参数组装成 `TaskFilter` 后调账本 `page(filter)`，`cursor` 原样下传，返回 `TaskListPage`。`limit` 越界按 [mcp.md](../mcp.md) 返回 `invalid_argument`，不在 MCP 层夹到边界；账本若对 `TaskFilter.limit` 再做夹边界处理，只作为内部防御，不改写对外错误码（见 12.4）。
+- 备注：处理器把参数组装成 `TaskFilter` 后调账本 `page(filter)`，`cursor` 原样下传，返回 `TaskListPage`；每条 `Task` 带 `spec.workspace` 与当前占用者。`limit` 越界按 [mcp.md](../mcp.md) 返回 `invalid_argument`，不在 MCP 层夹到边界；账本若对 `TaskFilter.limit` 再做夹边界处理，只作为内部防御，不改写对外错误码。
 
 ### 7.6 task.complete
 
@@ -545,7 +569,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | `invalid_argument` | `summary` 或 `refs` 超限 | 截短后重试 |
 | `denied` | lead 调用 | 由 worker 交付结果 |
 
-- 备注：处理器先读账本 `task(task_id)` 校验存在、归属与状态：不存在返回 `not_found`；任务已 `done` 且由同一 worker 持有，按幂等成功返回 `Ack`，此时不读取或比较结果内容，也不调用 `attach_result`；账本 `attach_result` 的等价结果判定只在直接内部调用时生效，不改变这里的幂等成功口径。其他非 `running` 或非该 worker 持有返回 `conflict`。通过后调账本 `attach_result(result, meta, at)` 把结果写进任务并转为 `done`，再调调度核心 `release_agent(agent_id, meta)` 释放占用。任务进入终态后，只要用户任务仍 `open`，调度核心会写 `lead_triggers` 并交 ACP 客户端向已有 lead session 发 `session/prompt`；该通知不在本工具返回中，也不通过通知计数传给 lead。轮次结束不触发完成，`task.complete` 是 worker 子任务完成的唯一入口。
+- 备注：处理器先读账本 `task(task_id)` 校验存在、归属与状态：不存在返回 `not_found`；任务已 `done` 且由同一 worker 持有，按幂等成功返回 `Ack`，此时不读取或比较结果内容，也不调用 `attach_result`；账本 `attach_result` 的等价结果判定只在直接内部调用时生效，不改变这里的幂等成功口径。其他非 `running` 或非该 worker 持有返回 `conflict`。通过后调账本 `attach_result(result, meta, at)` 把结果写进任务并转为 `done`，再调调度核心 `release_agent(agent_id, meta)` 释放占用。任务进入终态后，只要用户任务仍 `open`，调度核心会写 `lead_triggers` 并经 lead 注入适配器交给对应 DSH / Claude Code 插件；该通知不在本工具返回中，也不通过通知计数传给 lead。`release_agent` 只释放占用；调度核心在该 worker 轮次空闲且没有新任务时，让 worker 适配器结束 runtime 进程并置 `hibernated = true`，会话保留、可恢复。轮次结束不触发完成，`task.complete` 是 worker 子任务完成的唯一入口。
 
 ### 7.7 task.cancel
 
@@ -566,7 +590,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | `invalid_argument` | `reason` 超长 | 截短后重试 |
 | `denied` | worker 调用 | 交给 lead |
 
-- 备注：处理器只调调度核心 `cancel(task_id, reason, meta)` 一次并把 `Ack` 返回；取消当前轮次、状态迁移、释放 worker 与 lead 触发都由调度核心内部完成，工具面不直接调账本 `transition`，也不直接调 ACP 客户端。被取消任务没有暂停后续跑。
+- 备注：处理器只调调度核心 `cancel(task_id, reason, meta)` 一次并把 `Ack` 返回；对正在执行或 `blocked` 的任务，调度核心通过 worker 适配器结束占用的 worker runtime 进程但保留会话，再完成状态迁移、释放占用与 lead 触发；之后 worker 可显示为空闲 + 休眠并可恢复。工具面不直接调账本 `transition`，也不直接调 worker 适配器。被取消任务没有暂停后续跑。
 
 ### 7.8 task.wait
 
@@ -627,7 +651,7 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | `invalid_argument` | `task_id` 不是正整数 | 修正参数后重试 |
 | `denied` | worker 调用 | 交给 lead |
 
-- 备注：处理器调 ACP 客户端 `pending(task_id)` 取 `PendingPage`，把 `questions` 原样返回；`PendingQuestion.kind` 为 `permission` 或 `elicitation`，`permission` / `elicitation` 二选一填入，`remaining_s` 为剩余秒数；数据形态以 [top_design.md](../top_design.md) 5.20 为准。工具面只读，不删除问题、不修改待决策。
+- 备注：处理器调 worker 适配器 `pending(task_id)` 取 `PendingPage`，把 `questions` 原样返回；`PendingQuestion.kind` 为 `permission` 或 `question`，`permission`（`PermissionAsk`：工具、命令、路径、选项）与 `question`（`QuestionAsk`：逐项 `QuestionItem` 与选项）二选一填入，`remaining_s` 为剩余秒数；数据形态以 [top_design.md](../top_design.md) 5.18 至 5.21 为准。只保留两种运行时的原生提问，不存在 elicitation 类型；工具面只读，不删除问题、不修改待决策。
 
 ### 7.11 ask.answer
 
@@ -636,8 +660,9 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
 | `question_id` | `QuestionId` | 要回答的问题 | 无 |
-| `decision` | `PermissionDecision` | `allow_once` 本次放行、`allow_always` 本会话放行或 `reject` | 无 |
-| `text` | `str` | 权限请求时是理由；elicitation 时是答案正文，不超过 4 KiB | 无 |
+| `decision` | `PermissionDecision \| None` | 权限请求的答案：`allow_once` 本次放行、`allow_always` 本会话放行或 `reject`；原生提问不传 | `None` |
+| `answers` | `tuple[QuestionAnswer, ...]` | 原生提问的逐项答案：`QuestionAnswer(id, selected, custom)`，`custom` 不超过 2 KiB；权限请求为空 | `()` |
+| `text` | `str` | 权限请求时是理由；原生提问时是补充自由文本，不超过 4 KiB | `""` |
 | `source` | `DecisionSource` | 决策来源，只接受 `lead` 或 `user` | 无 |
 
 - 返回：`ok`；`error`。
@@ -647,10 +672,10 @@ C5 幂等缓存的一行，仅驻内存；只对 `user_task.open`、`task.assign
 | --- | --- | --- |
 | `not_found` | 问题不存在 | 用 `ask.pending` 刷新 |
 | `conflict` | 问题已答或已超时 | 刷新待决策列表，不重复回答 |
-| `invalid_argument` | `decision` 不在允许选项内、`text` 超长、`source` 不是 `lead` / `user` | 修正参数后重试 |
+| `invalid_argument` | 权限请求缺 `decision` 或不在允许选项内；原生提问缺 `answers`、漏问题、问题 id 重复或选项标签无效；`custom` / `text` 超长；`source` 不是 `lead` / `user`；权限与提问答案混填 | 修正参数后重试 |
 | `denied` | worker 调用 | 交给 lead |
 
-- 备注：处理器校验 `decision` 取 `allow_once` / `allow_always` / `reject`、`text` 不超过 4 KiB、`source` 只取 `lead` / `user`；随后调 ACP 客户端 `resolve(question_id, decision, text, source, meta)` 并返回 `Ack`。工具面不翻译 ACP 选项，`text` 在权限请求时是理由、elicitation 时是答案正文；`source` 供审计区分 lead 自治与用户拍板。待决策被答、超时或问题不存在时按上表映射，不在工具面改任务状态。
+- 备注：处理器先校验基本形状：`decision` 取 `allow_once` / `allow_always` / `reject`、`answers` 每项为 `QuestionAnswer`、`text` 不超过 4 KiB、`custom` 不超过 2 KiB、`source` 只取 `lead` / `user`；随后调 worker 适配器 `resolve(question_id, answer, meta)` 并返回 `Ack`。权限请求用 `decision`，原生提问用逐项 `answers`，两类答案不混填；`text` 在权限请求时是理由、原生提问时是补充自由文本。问题是否存在、是否已答或已超时由待决策层按 `not_found` / `conflict` 返回；缺项、重复 id 或无效选项标签由待决策层按 `invalid_argument` 返回，工具面不解释运行时选项映射。`allow_always` 由 hub 记录在该 worker 会话内，后续同类权限请求自动放行并记 `decision_source = rule`。`source` 供审计区分 lead 自治与用户拍板；待决策被答、超时或问题不存在时按上表映射，不在工具面改任务状态。
 
 ## 8. 调用时序
 
@@ -671,7 +696,7 @@ sequenceDiagram
     participant T as 公共流水线
     participant H as agent_list
     participant G as 注册表
-    participant A as ACP 客户端
+    participant CFG as hub 配置
 
     C->>T: tools/call agent.list + capability
     T->>T: 收包并按已绑定连接构造 ToolContext
@@ -681,8 +706,8 @@ sequenceDiagram
     T->>H: dispatch_tool → agent_list(AgentQuery, meta)
     H->>G: page(AgentQuery) -> AgentPage
     G-->>H: AgentPage(agents)
-    H->>A: worker_profiles() -> tuple[WorkerProfile, ...]
-    A-->>H: profiles
+    H->>CFG: profiles() -> tuple[WorkerProfile, ...]
+    CFG-->>H: profiles
     H->>H: 合并 agents 与 profiles → AgentPage
     H-->>T: AgentPage
     T->>T: emit_audit(AuditRecord) → 入队
@@ -697,8 +722,8 @@ sequenceDiagram
 6. `dispatch_tool` 按清单取处理器，调用 `agent_list(AgentQuery, meta)`。
 7. `agent_list` 调注册表 `page(AgentQuery)`，取在册 worker session 的 `agents`。
 8. 注册表返回 `AgentPage` 的 `agents` 部分；`profiles` 不由注册表填写。
-9. `agent_list` 调 ACP 客户端 `worker_profiles()`，取 runtime 宿主提供的只读 worker profile。
-10. ACP 客户端返回 `tuple[WorkerProfile, ...]`。
+9. `agent_list` 调 hub 配置 `profiles()`，取 hub 配置定义的只读 worker profile。
+10. hub 配置返回 `tuple[WorkerProfile, ...]`。
 11. `agent_list` 把 `agents` 与原样取得的 `profiles` 合并成完整 `AgentPage`。
 12. `agent_list` 把合并后的 `AgentPage` 交回公共流水线。
 13. 公共流水线调用 `emit_audit`，按 `ToolContext` 写一条 `layer = mcp` 的调用记录。
@@ -755,44 +780,49 @@ sequenceDiagram
     participant H as task_assign
     participant K as 任务账本
     participant S as 调度核心
+    participant CFG as hub 配置
 
     C->>T: tools/call task.assign + user_task_id + TaskSpec
     T->>T: 收包并按已绑定连接构造 ToolContext
     T->>T: check_role → 放行（仅 lead）
-    T->>T: validate_args → user_task_id + TaskSpec
+    T->>T: validate_args → user_task_id + TaskSpec（含 workspace 形态与长度）
     T->>T: idempotency_lookup → 未命中（C5）
     T->>H: dispatch_tool → task_assign(user_task_id, spec, meta)
     H->>K: user_task(user_task_id) -> UserTask | None
     K-->>H: UserTask | None
     H->>H: 校验用户任务存在且 open
+    H->>CFG: 校验 workspace 存在且在允许根目录内
+    CFG-->>H: 允许 / invalid_argument
     H->>K: create_task(user_task_id, spec, meta) -> Task
-    K-->>H: Task(task_id, queued)
+    K-->>H: Task(task_id, queued, workspace)
     H->>S: submit(task, meta) -> TaskReceipt
     S-->>H: TaskReceipt
     H-->>T: TaskReceipt
     T->>T: 记录幂等结果（若带 client_request_id）
     T->>T: emit_audit(AuditRecord) → 入队
     T-->>C: ToolResultEnvelope(ok=true, data=TaskReceipt)
-    Note over S: 派发、目标校验、复用或创建 worker session 与重试在调度核心异步进行，不占编号
+    Note over S: 派发、目标与 workspace 绑定校验、复用 / 恢复 / 创建 worker 与重试在调度核心异步进行，不占编号
 ```
 
 1. lead 把 `task.assign` 请求、`user_task_id` 与任务字段交给公共流水线。
 2. 公共流水线按连接绑定构造 `ToolContext`。
 3. `check_role` 确认调用方是 lead；worker 调用转 `denied`。
-4. `validate_args` 校验 `user_task_id` 为正整数、必填字段类型、长度上限、`deadline` 晚于当前时间与 `capabilities`，输出规范化参数。
+4. `validate_args` 校验 `user_task_id` 为正整数、必填字段类型、长度上限、`workspace` 为绝对路径且不超过 4096 B、`deadline` 晚于当前时间与 `capabilities`，输出规范化参数。
 5. `idempotency_lookup` 查 C5 缓存，输出未命中。
 6. `dispatch_tool` 调用 `task_assign(user_task_id, spec, meta)`。
 7. 处理器调账本 `user_task(user_task_id)` 查用户任务。
 8. 账本返回 `UserTask` 或 `None`。
 9. 处理器校验用户任务存在且 `state = open`：不存在按 `not_found`，已 `done` / `cancelled` 按 `conflict`；通过后继续。
-10. 处理器调账本 `create_task(user_task_id, spec, meta)` 建任务记录。
-11. 账本返回 `Task(task_id, state = queued)`。
-12. 处理器调调度核心 `submit(task, meta)` 交任务入队。
-13. 调度核心返回 `TaskReceipt`；`accepted = false` 时由 `data.error` 说明不受理原因。
-14. 处理器把 `TaskReceipt` 交回公共流水线。
-15. 公共流水线按需把首次结果写入幂等缓存。
-16. 公共流水线调用 `emit_audit` 写一条 `tools/call` 记录。
-17. 公共流水线返回 `ToolResultEnvelope(ok = true, data = TaskReceipt)`；异步派发不在本次返回内。
+10. 处理器以第 1 步的 `spec.workspace` 调 hub 配置校验存在性与允许根目录匹配。
+11. hub 配置返回允许，或返回 `invalid_argument`（不存在 / 不在允许根目录内）。
+12. 处理器调账本 `create_task(user_task_id, spec, meta)` 建任务记录。
+13. 账本返回 `Task(task_id, state = queued, workspace)`。
+14. 处理器调调度核心 `submit(task, meta)` 交任务入队。
+15. 调度核心返回 `TaskReceipt`；`accepted = false` 时由 `data.error` 说明不受理原因。
+16. 处理器把 `TaskReceipt` 交回公共流水线。
+17. 公共流水线按需把首次结果写入幂等缓存。
+18. 公共流水线调用 `emit_audit` 写一条 `tools/call` 记录。
+19. 公共流水线返回 `ToolResultEnvelope(ok = true, data = TaskReceipt)`；异步派发不在本次返回内。
 
 ### 8.4 task.status
 
@@ -904,7 +934,7 @@ sequenceDiagram
     T->>T: 记录幂等结果（若带 client_request_id）
     T->>T: emit_audit(AuditRecord) → 入队
     T-->>C: ToolResultEnvelope(ok=true)
-    Note over S,K: 调度核心随后读结果、写 lead_triggers 并交 ACP 客户端注入 lead session，同时 wake_task；本图不展开
+    Note over S,K: 调度核心随后读结果、写 lead_triggers 并交 lead 注入适配器与对应插件，同时 wake_task；轮次空闲后结束 runtime 进程并保留会话，本图不展开
 ```
 
 1. worker 把 `task.complete` 请求与结果字段交给公共流水线。
@@ -927,7 +957,7 @@ sequenceDiagram
 
 ### 8.7 task.cancel
 
-过程：一次 `task.cancel` 调用；调用方：lead；输入：`task_id` 与 `reason`；输出：`ToolResultEnvelope(Ack)`；迁移、中断轮次与释放占用都在调度核心内部完成。
+过程：一次 `task.cancel` 调用；调用方：lead；输入：`task_id` 与 `reason`；输出：`ToolResultEnvelope(Ack)`；结束 worker runtime、迁移与释放占用都在调度核心内部完成。
 
 ```mermaid
 sequenceDiagram
@@ -957,7 +987,7 @@ sequenceDiagram
 5. `idempotency_lookup` 判定该工具不属 C5，不短路。
 6. `dispatch_tool` 调用 `task_cancel(task_id, reason, meta)`。
 7. 处理器调调度核心 `cancel(task_id, reason, meta)`；任务不存在、已终态分别由调度核心映射为 `not_found` / `conflict`。
-8. 调度核心返回 `Ack`；取消当前轮次、状态迁移、释放占用与 lead 触发都在其内部完成。
+8. 调度核心返回 `Ack`；结束占用的 worker runtime（保留会话）、状态迁移、释放占用与 lead 触发都在其内部完成。
 9. 处理器把 `Ack` 交回公共流水线。
 10. 公共流水线调用 `emit_audit` 记录本次取消。
 11. 公共流水线返回 `ToolResultEnvelope(ok = true)`。
@@ -1095,7 +1125,7 @@ sequenceDiagram
     participant C as lead
     participant T as 公共流水线
     participant H as ask_pending
-    participant A as ACP 客户端
+    participant A as worker 适配器
 
     C->>T: tools/call ask.pending + task_id?
     T->>T: 收包并按已绑定连接构造 ToolContext
@@ -1116,8 +1146,8 @@ sequenceDiagram
 4. `validate_args` 校验 `task_id` 为 `None` 或正整数，输出规范参数。
 5. `idempotency_lookup` 判定该工具不属 C5。
 6. `dispatch_tool` 调用 `ask_pending(task_id, meta)`。
-7. 处理器调 ACP 客户端 `pending(task_id)` 读取待决策。
-8. ACP 客户端返回 `PendingPage`：每条含 `kind`、`PermissionAsk` 或 `ElicitationAsk` 与 `remaining_s`。
+7. 处理器调 worker 适配器 `pending(task_id)` 读取待决策。
+8. worker 适配器返回 `PendingPage`：每条含 `kind`、`PermissionAsk` 或 `QuestionAsk` 与 `remaining_s`；只含权限与原生提问两类。
 9. 处理器把 `PendingPage` 交回公共流水线。
 10. 公共流水线调用 `emit_audit` 记录本次查询；工具面不删除待决策。
 11. 公共流水线返回 `ToolResultEnvelope(ok = true, data = PendingPage)`。
@@ -1132,15 +1162,15 @@ sequenceDiagram
     participant C as lead
     participant T as 公共流水线
     participant H as ask_answer
-    participant A as ACP 客户端
+    participant A as worker 适配器
 
     C->>T: tools/call ask.answer + DecisionAnswer
     T->>T: 收包并按已绑定连接构造 ToolContext
     T->>T: check_role → 放行（仅 lead）
-    T->>T: validate_args → DecisionAnswer（source 只接受 lead / user）
+    T->>T: validate_args → DecisionAnswer（decision / answers / text / source 基本形状）
     T->>T: idempotency_lookup → 未命中（C5）
     T->>H: dispatch_tool → ask_answer(answer, meta)
-    H->>A: resolve(question_id, decision, text, source, meta) -> Ack
+    H->>A: resolve(question_id, answer, meta) -> Ack
     A-->>H: Ack
     H-->>T: Ack
     T->>T: 记录幂等结果（若带 client_request_id）
@@ -1151,11 +1181,11 @@ sequenceDiagram
 1. lead 把 `ask.answer` 请求与 `DecisionAnswer` 交给公共流水线。
 2. 公共流水线按连接绑定构造 `ToolContext`。
 3. `check_role` 只允许 lead；worker 调用返回 `denied`。
-4. `validate_args` 校验 `question_id`、`decision` 允许选项、`text` 不超过 4 KiB、`source` 只取 `lead` / `user`，输出 `DecisionAnswer`。
+4. `validate_args` 校验 `question_id`、`decision` 允许选项、`answers` 每项为 `QuestionAnswer` 且 `custom` 不超过 2 KiB、`text` 不超过 4 KiB、`source` 只取 `lead` / `user`，输出 `DecisionAnswer`。
 5. `idempotency_lookup` 查 C5 缓存，输出未命中。
 6. `dispatch_tool` 调用 `ask_answer(answer, meta)`。
-7. 处理器调 ACP 客户端 `resolve(question_id, decision, text, source, meta)`；四项业务参数原样传递。
-8. ACP 客户端返回 `Ack`；问题不存在、已答或已超时由 ACP 客户端按错误返回。
+7. 处理器调 worker 适配器 `resolve(question_id, answer, meta)`；把 `DecisionAnswer` 交给待决策层。
+8. worker 适配器返回 `Ack`；问题不存在、已答或已超时，以及原生提问缺项 / id 重复 / 选项标签无效由待决策层按错误返回。
 9. 处理器把 `Ack` 交回公共流水线。
 10. 公共流水线按需把首次结果写入幂等缓存。
 11. 公共流水线调用 `emit_audit` 记录本次调用。
@@ -1168,21 +1198,22 @@ sequenceDiagram
 | lead session | 8.1–8.11 | 调用方或仅 lead 工具 |
 | worker session | 8.1、8.4、8.6 | `agent.list`、`task.status`、`task.complete` 的调用方 |
 | 公共流水线 | 8.1–8.11 | 每次调用固定走收包、身份、角色、校验、幂等、分派、审计 |
-| agent_list | 8.1 | 合并注册表 `agents` 与 ACP `profiles` |
+| agent_list | 8.1 | 合并注册表 `agents` 与 hub 配置 `profiles` |
 | user_task_open | 8.2 | 保存用户任务原文 |
-| task_assign | 8.3 | 校验用户任务、建任务、交调度核心入队 |
+| task_assign | 8.3 | 校验用户任务与 `workspace` 允许根目录、建任务、交调度核心入队 |
 | task_status | 8.4 | 账本任务快照与状态事件 |
 | task_list | 8.5 | 账本分页 |
 | task_complete | 8.6 | `attach_result` 后 `release_agent` |
 | task_cancel | 8.7 | 只调调度核心 `cancel` |
 | task_wait | 8.8 | 等待表、`wake_task` 与到点快照 |
 | user_task_finish | 8.9 | 账本结束用户任务 |
-| ask_pending | 8.10 | ACP 客户端 `pending` |
-| ask_answer | 8.11 | ACP 客户端 `resolve` |
+| ask_pending | 8.10 | worker 适配器 `pending` |
+| ask_answer | 8.11 | worker 适配器 `resolve` |
 | 注册表 | 8.1 | `page(AgentQuery)` 取 `agents` |
 | 任务账本 | 8.2–8.6、8.8、8.9 | 用户任务、任务、事件、结果 |
 | 调度核心 | 8.3、8.6、8.7、8.8 | `submit`、`release_agent`、`cancel`、`wake_task` |
-| ACP 客户端 | 8.1、8.10、8.11 | `worker_profiles`、`pending`、`resolve` |
+| worker 适配器 | 8.10、8.11 | `pending`、`resolve` |
+| hub 配置 | 8.1、8.3 | `profiles`、允许根目录校验 |
 | 审计日志 | 8.1–8.11 | 每次 `tools/call` 一条记录 |
 
 ## 9. 处理流程
@@ -1241,7 +1272,7 @@ flowchart TD
 | `direction` | `in`（收到的工具调用） |
 | `method` | 工具名，如 `task.complete`；`tools/list` 时为 `tools/list` |
 | `args_hash` | 审计按脱敏后参数重算的 `sha256`；工具面不自行计算 |
-| `args` | 脱敏后的参数：正文类字段只留哈希与长度，`refs` 原样保留；`tools/list` 只含 `role` 与工具数 |
+| `args` | 脱敏后的参数：`request` / `goal` / `acceptance` / `summary` 等正文只留哈希与长度，`refs` 与 `task.assign` 的 `workspace` 原样保留用于追溯，`tools/list` 只含 `role` 与工具数 |
 | `result` | `ok` / `error:<code>` / `denied` / `timeout`；`task.wait` 到点或取消记 `timeout` |
 | `duration_ms` | 从 `received_at` 到返回；`task.wait` 含等待时长 |
 
@@ -1251,21 +1282,25 @@ flowchart TD
 - **`tools/list` 也留痕**：按当前连接绑定的角色返回工具清单后写一条 `layer = mcp`、`kind = tools/list`；只记角色、工具数与耗时，不记工具清单正文。
 - **`task.wait` 只写一条**：它只读账本与等待表，不改账本、不写业务状态；到点或取消时用 `result = timeout` 表示，不额外写一条审计。
 - **身份字段不入业务参数**：请求里出现的 `actor` / `role` 只作为未知参数保留在审计中，不作为身份来源。
+- **工作目录与目标可追溯**：`task.assign` 的 `workspace` 与 `worker`（在册 worker 名或 profile 名）保留在 `args` 中，便于把任务与后续调度记录关联；`ask.answer` 的 `source` 与回答摘要（`decision` 或无正文的 `answers` 数量）也记入 `args`，完整 `answers` 正文只记哈希与长度。
 - **写盘失败不归工具面处理**：工具面只调用 `emit`，入队即返回；写盘失败不得静默丢失记录，由审计层显式报错或记录，具体降级方式见 [proposal.md](../proposal.md) 的运维管理部分。
 
 ## 11. 测试要点
 
 | 层次 | 用例 |
 | --- | --- |
-| 单元 | 参数边界：`goal` 8 KiB、`acceptance` 2 KiB、`summary` 16 KiB、`refs` 32 项与每项 256 B、`reason` 512 B、`text` 4 KiB、`limit` 1..200、`timeout_s` 夹到 1..60；枚举与正整数校验；错误码映射 |
-| 契约 | 每个工具的返回字段与 [mcp.md](../mcp.md) 一致；受理类工具无业务 `data`；`ok` / `error` 结构稳定；`task.wait` 到点用 `timed_out` 而非错误 |
-| 权限 | worker 调用 lead 工具返回 `denied`；lead 调用 `task.complete` 返回 `denied`；worker `task.status` 查非自己任务返回 `not_found`；请求参数里的身份字段不改变身份 |
+| 单元 | 参数边界：`goal` 8 KiB、`acceptance` 2 KiB、`workspace` 4096 B、`summary` 16 KiB、`refs` 32 项与每项 256 B、`reason` 512 B、`text` 4 KiB、答案 `custom` 2 KiB、`limit` 1..200、`timeout_s` 夹到 1..60；枚举与正整数校验；`decision` / `answers` 不混填；错误码映射 |
+| 契约 | 每个工具的返回字段与 [mcp.md](../mcp.md) 一致；受理类工具无业务 `data`；`ok` / `error` 结构稳定；`task.wait` 到点用 `timed_out` 而非错误；`agent.list` 的 `agents` 含 `workspace` / `runtime` / `hibernated`，`profiles` 来自 hub 配置；`ask.pending` 只给 `permission` / `question` 两类 |
+| 权限 | worker 调用 lead 工具返回 `denied`；lead 调用 `task.complete` 返回 `denied`；worker `task.status` 查非自己任务返回 `not_found`；请求参数里的身份字段不改变身份；worker profile 名不是 worker 身份，不能在注册表之外凭 profile 名调用工具 |
 | 幂等 | C5 五个工具同一 `(actor, client_request_id)` 重复调用返回同一结果且不重复改状态；同键不同工具或参数返回 `conflict`；无 `client_request_id` 不去重；其余工具不短路；重启后缓存清空 |
-| 合并 | `agent.list` 的 `agents` 来自注册表 `page`，`profiles` 来自 ACP `worker_profiles()`；`capability` 只过滤 `agents` |
+| 合并 | `agent.list` 的 `agents` 来自注册表 `page`，`profiles` 来自 hub 配置 `profiles()`；`capability` 只过滤 `agents`；`hibernated = true` 的 idle worker 可被 lead 点名后恢复 |
+| workspace | `task.assign` 缺 `workspace`、相对路径、不存在或不在允许根目录内返回 `invalid_argument` 且不建任务；允许根目录内的路径原样写入 `TaskSpec.workspace`；worker 会话与任务 workspace 不同由调度核心在下发阶段拒绝 / 重试，工具面不自动改写 |
+| 生命周期 | `task.complete` 只交结果并释放占用，调度核心在轮次空闲后结束进程、保留会话并置 `hibernated`；`task.cancel` 结束占用的 worker runtime 但保留会话、释放占用；二者都在用户任务仍 `open` 时由调度核心写 lead 触发，工具返回不带通知 |
 | 等待 | 已终态立即返回，`done` 带结果；未终态登记等待；`wake_task` 后返回终态快照与结果；到点返回当前快照并置 `timed_out = true`；`blocked` 不唤醒；同一任务第二个等待者返回 `conflict`；取消清掉等待项 |
-| 集成 | `user_task.open` → `task.assign` → 账本建任务 → 调度核心 `submit`；`task.complete` → `attach_result` → `release_agent`；`task.cancel` 经调度核心完成；`user_task.finish` 在活动子任务存在时 `conflict`；`ask.pending` / `ask.answer` 经 ACP 客户端；lead 触发由调度核心写并注入，不通过工具返回 |
-| 异常 | 账本、调度核心或 ACP 客户端不可用返回 `unavailable`；`internal` 带 `trace_id`；JSON-RPC 结构错误与业务错分层；`task.wait` 超时不是错误 |
-| 审计 | 每次 `tools/call` 与 `tools/list` 恰好一条记录；`trace_id` 与内部调用一致；`args_hash` 由审计按脱敏后参数重算；正文不出现在 `args` 中；`task.wait` 含等待时长且只写一条 |
+| 集成 | `user_task.open` → `task.assign`（带 `workspace`、校验允许根目录）→ 账本建任务 → 调度核心 `submit`（异步复用 / 恢复 / 创建 worker）；`task.complete` → `attach_result` → `release_agent`；`task.cancel` 经调度核心完成；`user_task.finish` 在活动子任务存在时 `conflict`；`ask.pending` / `ask.answer` 经 worker 适配器待决策层；lead 触发由调度核心写并经 lead 注入适配器交插件，不通过工具返回 |
+| 原生提问 | `ask.pending` 返回 `kind = question` 的 `QuestionAsk`（逐项 `QuestionItem`）；`ask.answer` 用 `answers` 按 `id`/`selected`/`custom` 回填；权限用 `decision`；缺项 / 重复 id / 无效选项标签返回 `invalid_argument`；`allow_always` 由 hub 在 worker 会话内记录并在后续同类请求自动放行（`decision_source = rule`） |
+| 异常 | 账本、调度核心或 worker 适配器不可用返回 `unavailable`；`internal` 带 `trace_id`；JSON-RPC 结构错误与业务错分层；`task.wait` 超时不是错误；hub 重启后工具面不自动重派旧任务（由调度核心启动恢复置活动任务为 `failed`） |
+| 审计 | 每次 `tools/call` 与 `tools/list` 恰好一条记录；`trace_id` 与内部调用一致；`args_hash` 由审计按脱敏后参数重算；正文不出现在 `args` 中，`workspace` / `worker` / `source` 可追溯；`task.wait` 含等待时长且只写一条 |
 
 ## 12. 覆盖与对应
 
@@ -1278,25 +1313,29 @@ flowchart TD
 | 公共流水线、分派与错误分层 | 3、5.5、9 |
 | 用户任务登记与结束 | 7.2、7.9 |
 | 派活、交付、取消与等待 | 7.3、7.6、7.7、7.8 |
-| worker 状态与 profile 查看 | 7.1 |
-| 权限与人工确认 | 6、7.10、7.11 |
-| lead 触发与注入（不经工具返回） | 1、7.6、7.9、10 |
+| worker 状态、休眠恢复与 profile 查看 | 7.1、7.3、7.6、7.7 |
+| workspace 与允许根目录校验 | 5.7、6.3、7.3 |
+| 权限与人工确认（权限与原生提问） | 6、7.10、7.11；待决策与 `allow_always` 由 worker 适配器共享待决策层负责 |
+| lead 触发与注入（不经工具返回） | 1、7.6、7.7、7.9、10 |
 | MCP 层审计 | 10 |
-| 对任务账本、注册表、调度核心、ACP 客户端的调用 | 2、7、8 |
+| 对任务账本、注册表、调度核心、worker 适配器与 hub 配置的调用 | 2、7、8 |
 
 ### 12.2 top_design.md 对应
 
 | top_design.md 内容 | 本文对应 |
 | --- | --- |
-| 1 范围与设计约束（尤其 C5、C8） | 1、5.4、7.2、7.3、7.6、7.9、7.11 |
+| 1 范围与设计约束（尤其 C5、C8、C10–C13） | 1、5.4、7.2、7.3、7.6、7.9、7.11 |
 | 5 数据结构（`ToolContext` 相关领域类型） | 4、7 |
 | 6.1 MCP 工具面接口 | 7.1–7.11 |
 | 6.2 调度核心接口 | 7.3、7.6、7.7、5.6 |
 | 6.3 注册表接口 | 7.1 |
 | 6.4 任务账本接口 | 7.2–7.6、7.8、7.9 |
-| 6.5 ACP 客户端接口 | 7.1、7.10、7.11 |
+| 6.5 worker 适配器接口（`pending` / `resolve`） | 7.10、7.11；`task.complete` / `task.cancel` 的 runtime 结束与保留会话由调度核心完成，工具面不直接调用 |
+| 6.6 lead 注入适配器 | 1、7.6、7.7、7.9（触发投递不由工具面调用，只经调度核心） |
+| 6.7 审计日志接口 | 10 |
+| 6.8 装配、CLI 与 hub 配置 | 2、5.2、7.1、7.3、8.1、8.3 |
 | 8 错误码语义 | 5.5、7.1–7.11 |
-| 9 数据量与配额 | 7.2–7.9、7.11 |
+| 9 数据量与配额 | 5.7、7.2–7.9、7.11 |
 | 10 接口与时序图 | 3、8 |
 
 ### 12.3 函数覆盖表
@@ -1305,12 +1344,12 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | `receive_call` | 收包与路由 | 已绑定连接、请求帧 | 解析后的请求 | 3、5.2、9 |
 | `initialize_handler` | 握手 | `initialize` 请求 | `InitializeResult` | 3、5.3 |
-| `list_tools` | 返回 11 个工具与 schema | 无 | 工具清单 | 3、5.3、12.4 |
+| `list_tools` | 返回 11 个工具与 schema | 无 | 工具清单 | 3、5.3 |
 | `handle_tools_call` | 一次调用入口 | 连接、`tools/call` 帧 | `ToolResultEnvelope` | 3、9 |
 | `handle_cancel` | 取消挂起请求 | 请求号 | `Ack` | 3、5.3、5.6 |
 | `context_from_connection` | 构造 `ToolContext` | 连接、请求 | `ToolContext` | 4.1、6.1 |
 | `check_role` | 角色权限 | `ToolContext`、工具名 | 放行或 `denied` | 6.2、6.3 |
-| `validate_args` | 参数校验 | 工具名、原始参数 | 规范化参数或 `invalid_argument` | 7.1–7.11 |
+| `validate_args` | 参数校验（含 `workspace` 形态与长度、`ask.answer` 形状） | 工具名、原始参数 | 规范化参数或 `invalid_argument` | 5.7、7.1–7.11 |
 | `idempotency_lookup` | C5 幂等查重 | `ToolContext`、工具名、参数 | 首次结果或 `None` | 5.4、7.2、7.3、7.6、7.9、7.11 |
 | `dispatch_tool` | 工具分派 | 工具名 | 处理器引用 | 3、7 |
 | `wrap_result` | 封装返回 | 数据、错误 | `ToolResultEnvelope` | 3、4.4 |
@@ -1318,23 +1357,7 @@ flowchart TD
 | `wait_register` | 登记等待项 | 任务号、等待项 | 等待句柄或 `conflict` | 5.6、7.8 |
 | `wake_task` | 调度核心回调 | 任务号、`TaskView` | 无 | 5.6、7.8 |
 | `wait_clear` | 注销等待项 | 任务号 | 无 | 5.6、7.8 |
-| 11 个工具处理器 | 各工具的账本 / 注册表 / 调度核心 / ACP 调用 | 规范化参数、`meta` | 工具结果 | 7.1–7.11、8.1–8.11 |
-
-### 12.4 与上游文档的差异与 low design 补充
-
-已按 golden 对齐：本文的部件职责与工具面边界以 [structure.md](../structure.md) 为准，类型与接口以 [top_design.md](../top_design.md) 为准，11 个工具的参数、返回与错误以 [mcp.md](../mcp.md) 为准，表与字段以 [datatype.md](../datatype.md) 为准，非本期边界以 [proposal.md](../proposal.md) 为准。旧版中超出本期工具面的通知计数、收件箱式长轮询、事件唤醒、worker 间通信、启动配置里的命令与环境字段、管理端导出与查询、可选 HTTP 传输、进程式 worker 与旧分级口径均已移除，不再作为本期功能描述。
-
-low design 补充与剩余问题：
-
-1. **C5 幂等缓存落内存**：`IdempotencyEntry` 只驻内存，键为 `(actor, client_request_id)`，另存工具名与参数摘要；默认 24 小时后过期。hub 重启缓存清空，跨重启重复调用可能再次执行。datatype 没有幂等表，因此本期不落库；是否需要账本唯一键留到 13.2。
-2. **同键不同参的冲突**：[mcp.md](../mcp.md) 只在 `task.assign` 的错误表显式列出「同一 `client_request_id` 的重试参数不同」，其余四个 C5 工具沿用 [top_design.md](../top_design.md) 第 8 节的通用 `conflict` 语义；本文按同一规则处理。
-3. **`tools/list` 的角色可见性**：本期按 [mcp.md](../mcp.md)「返回本期 11 个工具及各自 schema」对 lead 与 worker 统一返回 11 个工具，角色限制在 `tools/call` 的 `check_role` 处执行；不按角色隐藏工具。
-4. **任务清单的 `limit`**：[top_design.md](../top_design.md) 第 9 节写 `TaskFilter.limit` 越界夹到边界，[mcp.md](../mcp.md) 的 `task.list` 错误表写 `limit` 越界返回 `invalid_argument`。本文按逐项契约优先，MCP 层越界返回 `invalid_argument`，账本内部若再夹边界只作为防御。
-5. **`agent.list` 的 profile 读取失败**：[mcp.md](../mcp.md) 的错误表未单列 `worker_profiles()` 失败；low design 暂按 `unavailable` 返回并写审计，保留为 13.2 的待确认项。
-6. **`notifications/cancelled`**：按 JSON-RPC 请求号定位等待表中的 `task.wait`，清掉等待项并结束该请求，不迁移任务状态、不写 `task_events`；该次调用审计记 `result = timeout`。取消后是否再向客户端返回快照属实现细节，记在 13.2。
-7. **`task.wait` 的并发与竞态**：同一任务只允许一个等待项；到点与 `wake_task` 同时发生时以先完成等待项的一路为准；到点路径重读当前快照，若此时任务已终态，仍以返回的 `task` 状态与 `timed_out` 表示本次结果。
-8. **审计范围**：`tools/call` 与 `tools/list` 各写一条；`initialize` 不单独写业务审计；`tools/list` 只记角色与工具数；`notifications/cancelled` 不另写独立审计，只影响对应 `tools/call` 的 `result`。
-9. **剩余的 low design 问题**：C5 跨重启语义、取消后响应形态、`tools/list` 的 schema 生成细节、shim 背压 / 断线重连 / 连接上限、传输与 SQLite 失败到 `invalid_argument` / `unavailable` 的映射，见 13.2。
+| 11 个工具处理器 | 各工具的账本 / 注册表 / 调度核心 / worker 适配器 / hub 配置调用 | 规范化参数、`meta` | 工具结果 | 7.1–7.11、8.1–8.11 |
 
 ## 13. 未决问题
 
@@ -1345,7 +1368,10 @@ low design 补充与剩余问题：
 - **`task.wait` 等待表**：按 `task_id` 只允许一个等待项；只等待终态；`blocked` 不唤醒；`wake_task` 是进程内回调，不是 MCP 工具；到点不是错误，用 `timed_out` 表示。
 - **`tools/list` 返回口径**：统一返回 11 个工具与 schema，角色限制在 `tools/call` 校验。
 - **错误分层**：JSON 结构错误归 JSON-RPC 协议错，参数语义与业务不成立归业务错；`internal` 带 `trace_id` 并写审计。
-- **`agent.list` 合并口径**：`agents` 来自注册表 `page(AgentQuery)`，`profiles` 来自 ACP 客户端 `worker_profiles()`；`capability` 只过滤 `agents`。
+- **`agent.list` 合并口径**：`agents` 来自注册表 `page(AgentQuery)`（含 `workspace`、`runtime`、`hibernated`），`profiles` 来自 hub 配置 `profiles()`；`capability` 只过滤 `agents`。
+- **workspace 校验**：`task.assign` 必带 `workspace`；工具面校验它存在且位于 hub 配置的允许根目录内，允许根目录外 / 不存在返回 `invalid_argument`；`TaskSpec.workspace` 随任务落库，调度核心再校验目标 worker 的 workspace 绑定。
+- **原生提问与权限**：只支持 DSH `user-question/ask` 与 Claude `AskUserQuestion` 两种原生提问；权限用 `decision`、原生提问用 `answers`（`QuestionAnswer` 逐项 `id`/`selected`/`custom`）；`allow_always` 由 hub 在 worker 会话内记录；不回填通用 elicitation。
+- **生命周期与配置**：worker profile 与允许根目录来自 hub 配置；worker 由 hub 的 worker 适配器启动 / 恢复 / 结束。任务完成后等 worker 轮次空闲结束 runtime 进程并保留会话、置 `hibernated`；取消、超时、权限 / 提问超时、runtime 崩溃等异常结束同样保留会话；恢复失败置 worker `offline`、任务 `failed` 并写 lead 触发；hub 重启不恢复在途任务，保留休眠会话与未投递触发。工具面不直接操作 worker runtime。
 - **`task.list` 的 `limit` 口径**：MCP 层越界返回 `invalid_argument`，账本内部夹边界只作防御。
 - **审计落点**：`tools/call` 与 `tools/list` 各一条 `layer = mcp` 记录，脱敏与哈希由审计层统一做；工具面不处理写盘失败。
 
@@ -1355,7 +1381,9 @@ low design 补充与剩余问题：
 - **`notifications/cancelled` 的响应形态**：服务端清掉等待项后是返回当前快照，还是按 MCP 取消语义不再发送响应，以及对应 `tools/call` 的审计结果如何固定，需按 MCP 客户端实现确认。
 - **`task.wait` 到点与 `wake_task` 竞态**：两者同时到达时以先完成等待项为准；若到点路径重读时任务已终态，`timed_out` 是否应保持调用方预期还需确认。
 - **`task.complete` 的重复提交**：同一 worker 对已 `done` 任务用不同 `client_request_id` 再提交时，工具面直接按幂等成功返回且不覆盖首次结果（与 mcp.md 一致），不调用账本 `attach_result`；账本 `attach_result` 的等价结果判定只在直接内部调用时生效，两者不冲突。
-- **`agent.list` 的 profile 读取失败**：`worker_profiles()` 不可用时按 `unavailable` 还是返回空 `profiles`，以及 profile 目录刷新时机，仍需确认。
+- **`agent.list` 的 profile 刷新时机**：hub 配置中的 worker profile 与允许根目录是否要求重启 hub 生效，以及配置修改后 `agent.list` 是否立即反映，留待实现与配置重载策略确认；工具面不做运行期目录刷新。
+- **workspace 路径规范化**：工具面已在 `create_task` 前校验并原样保存路径，调度核心再校验 worker 会话绑定；是否存在符号链接、`..` 或大小写导致的允许根目录边界歧义（匹配前是否取真实路径），需按实现确认。
+- **原生提问答案的细节**：多选答案的 `selected` 顺序 / 数量、自由文本放 `custom` 还是 `text`、`answers` 与 `QuestionItem` 的校验失败如何映射为 `invalid_argument`，需按两种 SDK 的实际回调字段在 low design 定稿。
 - **`task.wait` 取消与等待表并发**：取消通知到达与 `wake_task` 同时发生时的线程安全与清理顺序，需在实现层定稿。
 - **MCP 协议细节**：`tools/list` 的 schema 生成方式、`initialize` 的能力声明、stdio shim 的背压、断线重连与每 Agent 连接数上限，仍需按 [top_design.md](../top_design.md) 12 的剩余问题在 low design 阶段确认。
 - **错误映射边界**：`user_task.open` 的完整原文在传输或 SQLite 层失败时，如何映射为 `invalid_argument` / `unavailable` 且不静默裁剪，需结合实际存储层确认。

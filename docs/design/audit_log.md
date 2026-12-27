@@ -1,6 +1,6 @@
 # design spec：审计日志
 
-> 组件级设计：把 [top_design.md](../top_design.md) 6.6 的 `emit` / `flush` / `last_hash` 细化到「一条记录怎么校验、脱敏、取号、接链、追加落盘、写盘失败如何显式暴露」，并按 [structure.md](../structure.md)「审计日志」一节的记录范围落地。
+> 组件级设计：把 [top_design.md](../top_design.md) 6.7 的 `emit` / `flush` / `last_hash` 细化到「一条记录怎么校验、脱敏、取号、接链、追加落盘、写盘失败如何显式暴露」，并按 [structure.md](../structure.md)「审计日志」一节的记录范围落地。
 > 上游依赖：数据类型见 top_design 3–5（`AuditRecord`、`Ack`、`ErrorEnvelope`、`Sha256`）；记录范围与边界见 structure 的审计表与非本期说明；本期不做的审计运维见 [proposal.md](../proposal.md)。审计不写 SQLite，[datatype.md](../datatype.md) 的持久化表不含审计。
 > 本文只写行为契约、文件格式与调用时序，不含 Python 实现。
 
@@ -12,7 +12,7 @@
 
 负责：
 
-- **接收与校验**：从 MCP 工具面、ACP 客户端、调度核心、任务账本、注册表与人工决策路径接收 `AuditRecord`，校验必填字段、枚举、时间格式、标量配额与行配额，输出一条可追加的记录或 `invalid_argument`；
+- **接收与校验**：从 MCP 工具面、worker 适配器、`LeadInjector`、装配层、调度核心、任务账本、注册表与人工决策路径接收 `AuditRecord`，校验必填字段、枚举、时间格式、标量配额与行配额，输出一条可追加的记录或 `invalid_argument`；
 - **脱敏与摘要**：按字段名与文本规则把密钥、令牌、密码类内容替换为 `<redacted>`；正文类字段默认只留哈希与长度；按脱敏后的参数重算 `args_hash`；
 - **取号与接链**：在链锁内为每行分配 `seq`、覆盖 `prev_hash`、规范化整行并计算 `hash`；`seq` 在本审计文件内递增，缺口可疑；
 - **单写者追加**：内存队列交给唯一的写线程，按 `seq` 顺序追加到一份 JSON Lines 文件；写线程是唯一能写这份文件的一方；
@@ -46,13 +46,13 @@
 | 专用查看器与运行状态导出 | 直接读 JSON Lines | proposal 第 3 节 |
 | 外部事件输入及其审计层 | 层枚举不含外部事件来源；外部变化由用户或 lead 转成任务 | proposal 第 1 节 |
 
-因此第 7 节只列 top_design 6.6 的三个接口；旧设计中的写批、写盘失败重放、命令行查询与完整性校验不作为本期对外接口。
+因此第 7 节只列 top_design 6.7 的三个接口；旧设计中的写批、写盘失败重放、命令行查询与完整性校验不作为本期对外接口。
 
 ## 2. 依赖与调用方向
 
 | 调用方 / 被调方 | 调用 | 方向 | 说明 |
 | --- | --- | --- | --- |
-| MCP 工具面、ACP 客户端、调度核心、任务账本、注册表 | `emit(AuditRecord)` | 单向投递 | 在成功改变状态或完成一次信息传递后调用；入队即返回；审计失败不回滚业务 |
+| MCP 工具面、worker 适配器、`LeadInjector`、装配层、调度核心、任务账本、注册表 | `emit(AuditRecord)` | 单向投递 | 在成功改变状态或完成一次信息传递后调用；入队即返回；审计失败不回滚业务 |
 | 装配层、测试、关闭流程 | `flush()` | 同步调用 | 关闭流程、测试断言或需要确认文件内容时调用 |
 | 装配层、测试 | `last_hash()` | 同步调用 | 读取逻辑链尾 |
 | 写线程 | 文件追加、`fsync` | 内部调用 | 唯一写文件者，只在单条线程上串行执行 |
@@ -60,7 +60,7 @@
 | 审计 → 应用日志 | `observability.get_logger("audit")` | 单向输出 | 只记 `seq`、错误码与计数，不记正文与密钥 |
 | 审计 → 文件系统 | `state/audit/audit.jsonl`、`state/audit/writer.lock` | 持久化 | 唯一的外部依赖；不写 SQLite、不开端口 |
 
-审计只依赖状态目录文件系统、`domain` 里的 `AuditRecord` / `Ack` / `ErrorEnvelope` / `Sha256` 等纯数据类型、`observability` 的 logger。它**不** import `acp`、`mcp_server`、`hub`、`gui`，也不 import 数据库驱动；业务部件单向依赖审计，避免形成环。
+审计只依赖状态目录文件系统、`domain` 里的 `AuditRecord` / `Ack` / `ErrorEnvelope` / `Sha256` 等纯数据类型、`observability` 的 logger。它**不** import `runtime`、`lead`、`mcp_server`、`hub`，也不 import 数据库驱动；业务部件单向依赖审计，避免形成环。
 
 ## 3. 设计结构
 
@@ -68,7 +68,7 @@
 
 ```mermaid
 flowchart TB
-    SRC["生产者部件<br/>MCP 工具面 / ACP 客户端 / 调度核心 / 任务账本 / 注册表"]
+    SRC["生产者部件<br/>MCP 工具面 / worker 适配器 / LeadInjector / 装配层 / 调度核心 / 任务账本 / 注册表"]
     OPS["装配层 / 测试 / 关闭流程<br/>调 flush 与 last_hash"]
     READER["只读文件消费者<br/>本机直接读 JSON Lines"]
 
@@ -290,7 +290,7 @@ flowchart TB
 
 ### 5.6 启动、关闭与写盘失败
 
-**启动**（装配顺序见 top_design 6.7：审计 → 任务账本 → 注册表 → ACP 客户端 → 调度核心 → MCP 工具面）：
+**启动**（装配顺序见 top_design 6.8：审计 → 任务账本 → 注册表 → 启动恢复 → worker 适配器与 `LeadInjector` → 调度核心 → MCP 工具面与 lead 桥接服务）：
 
 1. 解析并校验审计配置；建 `state/audit/`（`0700`）并对 `writer.lock` 取排他锁，拿不到返回 `conflict`；
 2. 打开 `state/audit/audit.jsonl`（不存在则创建，`0600`），定位最后一条完整行；
@@ -329,11 +329,12 @@ flowchart TB
 | 调用方 | 可调接口 | 身份来源 | 说明 |
 | --- | --- | --- | --- |
 | MCP 工具面 | `emit` | 连接绑定的 `agent_id` / role 写入 `record.actor` | 每次 `tools/call` 一条；记录调用方身份、工具名、脱敏参数、返回状态、耗时 |
-| ACP 客户端 | `emit` | 会话绑定的 Agent 名 | 协议帧、权限决策、elicitation |
+| worker 适配器 | `emit` | 适配器持有的 worker / session | SDK 事件、进程启动 / 结束 / prompt / resume / stop、轮次 / 空闲 / 丢失、审批 / 原生提问请求 |
+| `LeadInjector` | `emit` | 已绑定的 lead 插件连接与 `lead_id` | lead 插件握手、`lead/inject` 请求与 `LeadDelivery` |
 | 调度核心 | `emit` | 调度核心自身 | session 复用 / 创建、任务入队、下发、超时、lead 触发 |
 | 任务账本 | `emit` | 各自 `meta.actor` | 用户任务与子任务状态迁移成功后的摘要 |
 | 注册表 | `emit` | 各自 `meta.actor` | 注册、占用、释放、离线 |
-| 人工决策路径（ACP 客户端 / MCP 工具面） | `emit` | 回答方身份与 `decision_source` | 权限与 elicitation 的档位、理由 |
+| 人工决策路径（worker 适配器 / `PendingDecisionLayer` / MCP 工具面） | `emit` | 回答方身份与 `decision_source` | 权限与原生提问的档位、理由 |
 | 装配层、测试 | `emit`、`flush`、`last_hash` | 测试 / 装配进程 | 测试用临时目录；装配层控制启动与关闭 |
 | 写线程 | 文件追加、屏障完成 | 进程内固定线程 | 唯一能写文件的一方 |
 | 只读文件消费者 | 直接读文件 | 本机 OS 用户 | 不经过 hub 接口 |
@@ -345,7 +346,7 @@ flowchart TB
 
 ### 6.2 线程与调用纪律
 
-- **`emit`**：可从 MCP 工具面、ACP 客户端、调度核心、任务账本、注册表等线程调用；内部用一把链锁保护 `seq`、链尾与入队。队列满时阻塞等待空位；`closed` 或已锁存 `fault` 时抛 `unavailable`。不允许在写线程上调用。
+- **`emit`**：可从 MCP 工具面、worker 适配器、`LeadInjector`、装配层、调度核心、任务账本、注册表等线程调用；内部用一把链锁保护 `seq`、链尾与入队。队列满时阻塞等待空位；`closed` 或已锁存 `fault` 时抛 `unavailable`。不允许在写线程上调用。
 - **`flush`**：可从装配层、测试、关闭流程调用；内部投屏障并等待写线程处理到屏障；不允许在写线程上调用。
 - **`last_hash`**：只读链状态，取一次链锁；任何线程可调，测试与诊断常用。
 - **写线程**：单条，串行执行取行、追加、`fsync`、处理屏障与故障；它不回调 `emit`，避免递归。
@@ -355,7 +356,7 @@ flowchart TB
 
 ## 7. 接口规格
 
-约定：本期只有 top_design 6.6 的三个接口，全部不带 `meta`：审计不改变业务状态，也不写自己的审计；`trace_id` 已在 `AuditRecord` 里。错误以 `AuditError`（携带 `ErrorEnvelope`）抛出，或由 `Ack` 返回；错误码只取 top_design 第 8 节已定义的集合。
+约定：本期只有 top_design 6.7 的三个接口，全部不带 `meta`：审计不改变业务状态，也不写自己的审计；`trace_id` 已在 `AuditRecord` 里。错误以 `AuditError`（携带 `ErrorEnvelope`）抛出，或由 `Ack` 返回；错误码只取 top_design 第 8 节已定义的集合。
 
 ### 7.1 emit
 
@@ -368,7 +369,7 @@ emit(record: AuditRecord) -> None
 | `record.ts` | `Timestamp` | 发生时间，ISO 8601 UTC 毫秒 | 无 |
 | `record.seq` | `Seq` | 占位，忽略并由审计覆盖 | 无 |
 | `record.schema_version` | `int` | 日志格式版本，必须为 `1` | `1` |
-| `record.layer` | `str` | 所属层：`acp` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub` | 无 |
+| `record.layer` | `str` | 所属层：`worker` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub` | 无 |
 | `record.kind` | `str` | 层内事件名 | 无 |
 | `record.actor` | `str` | 发起方 | 无 |
 | `record.target` | `str` | 接收方 | 无 |
@@ -388,13 +389,13 @@ emit(record: AuditRecord) -> None
 
 | 名称 | 类型 | 功能 | 默认值 |
 | --- | --- | --- | --- |
-| `acp` | `str` | ACP 协议层 | `"acp"` |
+| `worker` | `str` | worker 适配器（SDK 事件、runtime 进程启动 / 结束、会话、权限 / 提问请求） | `"worker"` |
 | `mcp` | `str` | MCP 工具面 | `"mcp"` |
 | `sched` | `str` | 调度核心 | `"sched"` |
 | `ledger` | `str` | 任务账本 | `"ledger"` |
 | `lead` | `str` | lead 触发与注入 | `"lead"` |
-| `decision` | `str` | 人工决策（权限与 elicitation） | `"decision"` |
-| `hub` | `str` | hub 内部其他固定部件（含注册表） | `"hub"` |
+| `decision` | `str` | 人工决策（权限与原生提问的四档处理） | `"decision"` |
+| `hub` | `str` | hub 内部其他固定部件（注册表、装配层、配置与生命周期） | `"hub"` |
 
 方向与结果取值：
 
@@ -666,7 +667,7 @@ flowchart TD
 | `ts` | 必填，ISO 8601 UTC 毫秒 | 只校验，不重排 | 事件时间，不是落盘时间 |
 | `seq` | 占位 | 覆盖为链锁内分配的序号 | 本审计文件内递增，缺口可疑 |
 | `schema_version` | 必填 `1` | 校验必须为 `1` | 其他值拒绝 |
-| `layer` | 必填，七层之一 | 校验枚举 | `acp` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub` |
+| `layer` | 必填，七层之一 | 校验枚举 | `worker` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub` |
 | `kind` | 必填，层内事件名 | 校验非空与长度 | 见下方分层表 |
 | `actor` | 必填，发起方 | 校验非空与长度 | 记录内容，不用于授权 |
 | `target` | 必填，接收方 | 校验非空与长度 | 记录内容 |
@@ -674,7 +675,7 @@ flowchart TD
 | `user_task_id` | 可选，关联用户任务号 | 校验正整数或 `None` | 不查用户任务是否存在 |
 | `trace_id` | 可选，追踪号 | 校验格式与长度 | 同一请求的审计行共用 |
 | `direction` | 必填，`in` / `out` / `internal` | 校验枚举 | 传递方向 |
-| `method` | 可选，方法或工具名 | 校验长度 | 如 `tools/call`、`session/prompt` |
+| `method` | 可选，方法或工具名 | 校验长度 | 如 `tools/call`、`approval/request`、`lead/inject` |
 | `args_hash` | 占位 | 按脱敏后、收缩前的 `args` 重算 | 调用方填值不生效 |
 | `args` | 可选，未脱敏参数 | 脱敏、算摘要、按 8 KiB 收缩 | 保留脱敏后的参数 |
 | `result` | 必填，`ok` / `error:<code>` / `denied` / `timeout` | 校验形态 | `<code>` 取 top_design 第 8 节的错误码 |
@@ -686,13 +687,13 @@ flowchart TD
 
 | `layer` | 生产部件 | 传递内容 | 典型 `kind` 与记录字段 |
 | --- | --- | --- | --- |
-| `acp` | ACP 客户端 | `initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/update`、`session/request_permission`、elicitation | 方法名写入 `method`；记会话、任务、方向、脱敏参数、应答与耗时；prompt 正文默认只记哈希与长度 |
+| `worker` | worker 适配器 | SDK 事件；runtime 进程启动 / 恢复 / 结束；轮次 / 空闲 / 丢失；`approval/request`、`user-question/ask` 与 `can_use_tool` | 如 `worker.open`、`worker.resume`、`worker.prompt`、`worker.stop`、`worker.round`、`worker.idle`、`worker.lost`、`worker.approval`、`worker.question`、`worker.process_start`、`worker.process_exit`；记运行时、会话、任务、方向、脱敏参数、结果与耗时；prompt 正文默认只记哈希与长度 |
 | `mcp` | MCP 工具面 | `tools/list`、`tools/call`（`task.*`、`ask.*`、`agent.list`、`user_task.open`、`user_task.finish`） | `tools/list`、`tools/call`；记调用方身份、工具名、脱敏参数、返回状态、耗时 |
-| `sched` | 调度核心 | worker session 复用 / 创建请求、任务入队、占用、下发、超时 | 如 `sched.submit`、`sched.dispatch`、`sched.requeue`、`sched.release`、`sched.fail`、`sched.block`、`sched.timeout`、`sched.round`；记任务号、`agent_id`、`profile`、状态、原因 |
+| `sched` | 调度核心 | worker 复用 / 恢复 / 创建请求、任务入队、占用、下发、休眠回收、超时 | 如 `sched.submit`、`sched.dispatch`、`sched.resume`、`sched.reclaim`、`sched.release`、`sched.fail`、`sched.block`、`sched.timeout`、`sched.round`、`sched.lost`；记任务号、`agent_id`、`profile`、workspace、状态、原因 |
 | `ledger` | 任务账本 | 用户任务与子任务的状态迁移、结果 | 如 `open_user_task`、`finish_user_task`、`create_task`、`transition`、`attach_result`、`append_lead_trigger`、`mark_lead_trigger_delivered`（kind 取账本接口名）；记 `task_id` / `user_task_id`、前后状态、原因 |
-| `lead` | 调度核心与 ACP 客户端 | 状态变化触发的写入；对已有 lead session 发 ACP `session/prompt` 并启动一轮 | 如 `lead.trigger.write`、`lead.inject`；记 `user_task_id`、`task_id`、触发 `kind`、是否被 ACP prompt 接受 |
-| `decision` | ACP 客户端、MCP 工具面 | 权限与 elicitation 的四档处理 | `decision.question_decision`；记任务号、工具、档位、`decision_source`、理由 |
-| `hub` | 注册表等 hub 固定部件 | 注册、占用、释放、离线等内部动作 | 如 `registry.register`、`registry.occupy`、`registry.release`、`registry.offline`；记 `agent_id`、状态、原因 |
+| `lead` | 调度核心、`LeadInjector` | 状态变化触发的写入；lead 插件握手、`lead/inject` 与 `LeadDelivery` | 如 `lead.trigger.write`、`lead.hello`、`lead.inject`、`lead.delivery`；记 lead 运行时、`lead_id`、`user_task_id`、`task_id`、触发 `kind`、`trigger_seq`、accepted / unavailable |
+| `decision` | `PendingDecisionLayer`（worker 适配器）、MCP 工具面 | 权限与原生提问的四档处理、`allow_always`、超时 | 如 `decision.permission`、`decision.question`；记任务号、工具、档位、`decision_source`、理由与耗时 |
+| `hub` | 注册表、装配层 | 注册、占用、释放、离线；配置装载、启动恢复与连接关闭 | 如 `registry.register`、`registry.occupy`、`registry.release`、`registry.offline`、`hub.start`、`hub.recover`、`hub.stop`；记 `agent_id`、状态、原因与计数 |
 
 规则：
 
@@ -702,7 +703,7 @@ flowchart TD
 - **保留可定位信息**：路径、命令、`diff` 摘要保留；命令里的内联凭据按正则打码。
 - **失败也留痕，但不由审计补写**：`emit` 自身失败（`invalid_argument`）由调用方决定是否写应用日志；审计不替生产者补一条「审计写入失败」的审计，避免递归。
 - **不写模型原始输出**：只记哈希、长度与最终 `result`；要看内容去任务结果或任务账本。
-- **层归属**：lead 触发写入与注入统一记 `lead` 层；调度核心其余动作记 `sched` 层；注册表动作记 `hub` 层；同一传递只记一条，不重复记（见 13.1）。
+- **层归属**：SDK 事件、runtime 进程启动 / 结束、会话与权限 / 提问请求记 `worker` 层；lead 触发写入、插件握手与注入记 `lead` 层；权限 / 原生提问的四档决策（含 `allow_always` 与超时）记 `decision` 层；调度核心其余动作记 `sched` 层；注册表、装配层与 hub 生命周期记 `hub` 层；同一传递只记一条，不重复记（见 13.1）。
 
 ## 11. 测试要点
 
@@ -719,7 +720,8 @@ flowchart TD
 | 写盘失败 | 注入追加或 `fsync` 失败：锁存故障、失败批保留在内存、应用日志有 `seq` 范围与错误摘要、`flush` 返回错误、后续 `emit` 抛 `unavailable`；不假装成功、不静默丢弃 |
 | 启动与关闭 | 装配层按「审计最先启、最后停」验证；关闭时先停生产者再 `flush`；锁被占用返回 `conflict`；关闭后 `emit` 抛 `unavailable` |
 | 权限边界 | 只有进程内固定部件能调 `emit`；不开放 MCP 查询、不提供查询命令行、不开端口；文件 `0600`、目录 `0700`；审计不写自己的审计 |
-| 契约 | 三个接口返回类型与 top_design 6.6 一致；`AuditRecord` 字段与 top_design 5.23 一致；错误码只来自 top_design 第 8 节 |
+| 分层 | `worker` 记录 SDK 事件、runtime 进程启动 / 退出、轮次 / 空闲 / 丢失、`approval/request`、`user-question/ask` 与 `can_use_tool`；`lead` 记录 lead 插件握手、`lead/inject` 与 `LeadDelivery`；`decision` 记录四档决策、`allow_always` 与超时；`hub` 记录注册表与装配层动作 |
+| 契约 | 三个接口返回类型与 top_design 6.7 一致；`AuditRecord` 字段与 top_design 5.23 一致；错误码只来自 top_design 第 8 节 |
 
 ## 12. 覆盖与对应
 
@@ -728,7 +730,7 @@ flowchart TD
 | structure.md 的部件或链路 | 本文对应 |
 | --- | --- |
 | 审计原则：每次信息传递留痕、只记不改、不参与业务判定、不用于重建状态 | 1.1、5.6、10 |
-| 记录层面：ACP、MCP 工具面、调度核心、任务账本、lead 触发与注入、人工决策 | 5.5、10 |
+| 记录层面：worker（SDK 事件 / runtime 进程 / 会话 / 权限与提问请求）、MCP 工具面、调度核心、任务账本、lead 触发与插件注入、人工决策、hub 生命周期与装配 | 5.5、10 |
 | 脱敏与边界：密钥 / 令牌 / 密码替换、prompt 与工具参数正文默认只记哈希、直接读 JSON Lines | 5.4、5.7、10 |
 | 写入路径：只追加 JSON Lines、每行 `prev_hash` / `hash` 链、与 SQLite 分开 | 5.1、5.2、8.1、8.2 |
 | 写盘失败：不静默丢失记录；具体降级方式见 proposal | 1.2、5.6、8.4、13.2 |
@@ -739,13 +741,13 @@ flowchart TD
 
 | top_design 的条目 | 本文 | 说明 |
 | --- | --- | --- |
-| 6.6 `emit(record: AuditRecord) -> None` | 7.1、8.1 | 一致；明确 `seq` / `prev_hash` / `hash` / `args_hash` 被覆盖、返回只代表入队 |
-| 6.6 `flush() -> Ack` | 7.2、8.2 | 一致；补充屏障范围与写盘失败时的 `Ack(ok = false)` |
-| 6.6 `last_hash() -> Sha256` | 7.3、8.3 | 一致；澄清是逻辑链尾、不保证落盘 |
-| 5.23 `AuditRecord` 字段 | 7.1、10 | 一致；含 `user_task_id`；层取值为 `acp` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub` |
+| 6.7 `emit(record: AuditRecord) -> None` | 7.1、8.1 | 一致；明确 `seq` / `prev_hash` / `hash` / `args_hash` 被覆盖、返回只代表入队 |
+| 6.7 `flush() -> Ack` | 7.2、8.2 | 一致；补充屏障范围与写盘失败时的 `Ack(ok = false)` |
+| 6.7 `last_hash() -> Sha256` | 7.3、8.3 | 一致；澄清是逻辑链尾、不保证落盘 |
+| 5.23 `AuditRecord` 字段 | 7.1、10 | 一致；含 `user_task_id`；层取值为 `worker` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub` |
 | 5.23 内部字段的覆盖责任 | 7.1、8.1 | `emit` 覆盖 `seq` / `prev_hash` / `hash`，并按脱敏参数重算 `args_hash` |
 | 9 审计单行 8 KiB、参数超限只留哈希与键名 | 5.3 | 一致；`args` 收缩不拒绝整条记录 |
-| 6.6 本期不开放 MCP 查询、不提供查询 CLI、不实现轮转 / 保留期 / 完整性校验 / 写盘失败兜底 | 1.2、5.7、7.3 | 一致；均列为非本期或留给 proposal |
+| 6.7 本期不开放 MCP 查询、不提供查询 CLI、不实现轮转 / 保留期 / 完整性校验 / 写盘失败兜底 | 1.2、5.7、7.3 | 一致；均列为非本期或留给 proposal |
 
 ### 12.3 函数覆盖表
 
@@ -757,33 +759,11 @@ flowchart TD
 | 启动尾部处理 / 关闭 | 5.6、9.3 |
 | 写盘失败与故障暴露 | 5.6、8.4、9.2 |
 
-### 12.4 与上游文档的差异
-
-**已按 golden 对齐**：
-
-- `AuditRecord` 字段与 top_design 5.23 完全一致，包含 `user_task_id`；`layer` 取 `acp` / `mcp` / `sched` / `ledger` / `lead` / `decision` / `hub`，不再包含旧的 `proc` / `event` 层。
-- 接口严格按 top_design 6.6，只保留 `emit` / `flush` / `last_hash`；旧设计中的写批、写盘失败重放、查询与完整性校验不作为本期接口，已移到 1.2 的非本期说明。
-- 记录范围、脱敏与正文哈希按 structure 的审计表执行；写盘失败的最低行为按「显式暴露、不静默丢弃」写明，兜底方案明确为未定、非本期。
-- 重复调用表、任务状态、持久化表与错误码均未新增；审计不写 SQLite，持久化只落在 `state/audit/` 文件。
-
-**low design 补充（golden 未规定、由本文确定）**：
-
-- 单文件命名 `state/audit/audit.jsonl`、单写者锁 `state/audit/writer.lock`、首行 `GENESIS` 常量与链哈希公式、`args_hash` 公式；
-- 规范化序列化的细节、脱敏键名与文本正则清单、正文类键清单、`args` 收缩步骤、标量字段长度约束；
-- 单写线程加内存有界队列的内部结构、写线程失败时锁存 `AuditFault` 的最小降级行为；
-- 内部异常类型 `AuditError` 与 `flush` 失败时通过 `Ack.error` 映射 `unavailable`；
-- `lead` 触发写入与注入统一记 `lead` 层，调度核心其余动作记 `sched` 层（golden 的分层表与调度职责有交叠，见 13.1）。
-
-**剩余问题**：
-
-- 写盘失败后的兜底与恢复形态尚未确定，见 13.2；本期只有显式错误。
-- 审计文件的增长管理、只读查询与完整性校验的后续形态依赖 proposal 的推进，见 13.2。
-
 ## 13. 未决问题
 
 ### 13.1 已决策
 
-- **接口与字段（按 golden）**：本期只有 `emit` / `flush` / `last_hash`；`AuditRecord` 字段与层取值严格按 top_design 5.23；`seq` / `prev_hash` / `hash` / `args_hash` 由审计覆盖或重算。理由：对外接口以 top_design 6.6 为准，详情在本文，避免设计文档各自扩张接口。
+- **接口与字段（按 golden）**：本期只有 `emit` / `flush` / `last_hash`；`AuditRecord` 字段与层取值严格按 top_design 5.23；`seq` / `prev_hash` / `hash` / `args_hash` 由审计覆盖或重算。理由：对外接口以 top_design 6.7 为准，详情在本文，避免设计文档各自扩张接口。
 - **在 `emit` 内算链**：`emit` 在链锁内分配 `seq`、算 `prev_hash` 与 `hash`、更新链状态并入队；写线程只追加已规范化的行。这样入队顺序、`seq` 顺序与链顺序一致，`last_hash` 返回的逻辑链尾包含已入队未写盘的行。代价是 `emit` 需要持有链锁做规范化与哈希计算，但换来了 `flush` 屏障与链尾的一致性。
 - **单写者与串行追加**：一个写线程、一把链锁、一份文件的只追加模型；启动时取单写者锁，第二个 hub 返回 `conflict`。理由：两个写者交叉追加会破坏链；串行写让每批写入与屏障语义简单。
 - **启动尾部处理**：只检查末尾一行能否续链；不完整半行截断后继续；完整行 `hash` 或 `seq` 不连续则拒绝启动并交人工处理。不做全量校验。理由：半行是崩溃的预期残留，完整行不连续更像删改，静默截断会销毁证据。
@@ -792,7 +772,7 @@ flowchart TD
 - **单行 8 KiB 收缩**：`args` 超限时逐级换成哈希与键名，不拒绝整条记录；只有不可收缩字段或整行仍超限才报 `invalid_argument`。理由：拒绝整条记录会丢事件，收缩仍保留可定位信息。
 - **写盘失败的最低行为**：锁存故障，失败批与队列保留在内存，应用日志与 `flush` 的 `Ack` 显式报错，后续 `emit` 抛 `unavailable`；不做兜底与自动恢复。理由：本期不能用静默丢弃换取简单；具体降级方式留给 proposal 决定。
 - **业务回滚边界**：业务先提交、再投审计；审计失败不回滚业务、不反过来改变任务判定；审计不用于重建状态。理由：审计是观察设施，不是业务真相源。
-- **层归属**：lead 触发写入与注入统一记 `lead` 层，权限 / elicitation 决策记 `decision` 层，调度核心其余动作记 `sched` 层，注册表动作记 `hub` 层；同一传递只记一条。理由：structure 的分层表把「人工决策」与「lead 触发与注入」列为独立行，分别归 `decision` 与 `lead` 可避免重复。
+- **层归属**：SDK 事件、runtime 进程启动 / 结束、会话与权限 / 提问请求记 `worker` 层，lead 触发写入、插件握手与注入记 `lead` 层，权限 / 原生提问决策记 `decision` 层，调度核心其余动作记 `sched` 层，注册表、装配层与 hub 生命周期记 `hub` 层；同一传递只记一条。理由：structure 的分层表把「worker」「人工决策」「lead 触发与注入」「hub」列为独立行，分别记入可避免重复。
 - **只读追溯方式**：只通过直接读 `state/audit/audit.jsonl` 追溯；不开放 MCP 查询、不提供命令行、不开放 socket。理由：本期不新增查询面，文件权限作为边界。
 
 ### 13.2 仍未决
@@ -803,3 +783,4 @@ flowchart TD
 - **只读查询与完整性校验的后续形态**：直接读文件之外是否提供命令行、过滤参数、校验报告与保留期，top_design 第 12 节列为 low design 问题；本期明确不做，后续形态未定。
 - **全文模式与脱敏清单**：`audit.payload = "full"` 不在本期；未来打开全文时如何审批、如何限定期限、脱敏键名与正则清单是否配置化，尚未确定。
 - **同一 OS 用户下的读取**：`0600` 只挡其他 OS 用户；同一用户的其他进程仍可读审计文件。是否需要应用层加密或更强的隔离，本期不做，尚未决定。
+- **SDK 事件与 lead 握手的字段映射**：DSH / Claude 各类 SDK 事件的 `method` 与 `args` 字段、`LeadHello` 的协议版本 / 重连记录、runtime 进程启动 / 退出事件的 kind 与计数口径，尚未与 [runtime_adapters.md](runtime_adapters.md) 逐项对齐；本文只固定层、脱敏与链规则。
